@@ -1,20 +1,27 @@
 """
 modules/hands.py — Desktop Controller ("Hands") for T.A.N.V.I.
 Gives TANVI the ability to execute real-world actions on the user's Windows
-laptop: launch apps, control media playback, adjust volume, query system
-vitals, perform desktop actions, and open URLs/web searches.
+laptop: launch apps, directly play YouTube videos/streams, control media playback,
+adjust volume with exact percentages, run background timers & alarms,
+perform desktop actions, and safely interact with files & system commands
+under a strict Permission Gate ("Blockage").
 
-All actions are non-blocking and thread-safe.
+All actions are non-blocking, thread-safe, and require user permission for
+direct file or disk interactions.
 """
 
 import os
+import re
 import time
 import shutil
 import ctypes
+import urllib.parse
 import subprocess
 import webbrowser
 import threading
+import requests
 import psutil
+import winsound
 from utils.logger import get_logger
 
 logger = get_logger("Hands")
@@ -32,8 +39,6 @@ KEYEVENTF_KEYUP      = 0x0002
 KEYEVENTF_EXTENDEDKEY = 0x0001
 
 # ───────────────────── Application Launch Lookup Table ──────────────────────
-# Maps common spoken names → possible executables / shell commands.
-# os.startfile() entries use the "start" prefix convention.
 APP_LOOKUP = {
     # Browsers
     "chrome":        ["chrome", "google-chrome"],
@@ -46,7 +51,7 @@ APP_LOOKUP = {
     "vs code":       ["code"],
     "vscode":        ["code"],
     "visual studio code": ["code"],
-    "terminal":      ["wt", "cmd"],       # Windows Terminal, then cmd fallback
+    "terminal":      ["wt", "cmd"],
     "cmd":           ["cmd"],
     "powershell":    ["powershell"],
     "git bash":      ["git-bash"],
@@ -57,7 +62,7 @@ APP_LOOKUP = {
     "excel":         ["excel"],
     "powerpoint":    ["powerpnt"],
     "outlook":       ["outlook"],
-    "teams":         ["ms-teams:"],        # URI protocol launch
+    "teams":         ["ms-teams:"],
     "onenote":       ["onenote:"],
 
     # Media
@@ -84,41 +89,38 @@ APP_LOOKUP = {
 
 
 class DesktopController:
-    """Non-blocking, thread-safe desktop controller for voice-triggered actions."""
+    """Non-blocking, thread-safe desktop controller with permission blockage."""
 
-    def __init__(self):
+    def __init__(self, notify_callback=None):
         self._user32 = ctypes.windll.user32
-        logger.info("Desktop Controller (Hands) initialized.")
+        self.notify_callback = notify_callback
+        self.active_timers = {}  # timer_id -> threading.Timer
+        self._timer_lock = threading.Lock()
+        logger.info("Desktop Controller (Hands) initialized with Permission Gate.")
 
     # ──────────────────────── Key Press Simulation ──────────────────────────
     def _press_key(self, vk_code: int):
         """Simulates a single key press and release using the Win32 API."""
         self._user32.keybd_event(vk_code, 0, KEYEVENTF_EXTENDEDKEY, 0)
-        time.sleep(0.05)
+        time.sleep(0.04)
         self._user32.keybd_event(vk_code, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0)
 
     # ─────────────────────── 1. Application Launcher ───────────────────────
     def open_application(self, app_name: str) -> dict:
-        """
-        Finds and launches a Windows application by its common name.
-        Returns: {"success": bool, "message": str}
-        """
+        """Finds and launches a Windows application by its common name."""
         key = app_name.strip().lower()
         candidates = APP_LOOKUP.get(key)
 
-        # If not in lookup table, try the raw name as an executable
         if not candidates:
             candidates = [key, key.replace(" ", "")]
 
         for candidate in candidates:
             try:
-                # URI protocol launch (e.g. ms-settings:, ms-teams:)
                 if candidate.endswith(":"):
                     os.startfile(candidate)
                     logger.info(f"🚀 Launched '{app_name}' via URI protocol: {candidate}")
                     return {"success": True, "message": f"Opened {app_name}."}
 
-                # Check if the executable is on PATH
                 exe_path = shutil.which(candidate)
                 if exe_path:
                     subprocess.Popen(
@@ -130,7 +132,6 @@ class DesktopController:
                     logger.info(f"🚀 Launched '{app_name}' → {exe_path}")
                     return {"success": True, "message": f"Opened {app_name}."}
 
-                # Try os.startfile as last resort (works for .msc, some apps)
                 try:
                     os.startfile(candidate)
                     logger.info(f"🚀 Launched '{app_name}' via os.startfile: {candidate}")
@@ -145,12 +146,48 @@ class DesktopController:
         logger.warning(f"❌ Could not find application: '{app_name}'")
         return {"success": False, "message": f"Sorry, I couldn't find '{app_name}' on your system."}
 
-    # ─────────────────────── 2. Media Playback Control ─────────────────────
+    # ─────────────────────── 2. Direct YouTube Video Player ────────────────
+    def play_youtube(self, query: str) -> dict:
+        """
+        Searches YouTube for a query, extracts the top video ID, and directly
+        opens the watch URL so it begins playing automatically.
+        """
+        query = query.strip()
+        if not query:
+            return {"success": False, "message": "No video or song specified."}
+
+        try:
+            encoded = urllib.parse.quote_plus(query)
+            search_url = f"https://www.youtube.com/results?search_query={encoded}"
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            }
+            resp = requests.get(search_url, headers=headers, timeout=5)
+            # Find the first video ID in the HTML
+            video_ids = re.findall(r'/watch\?v=([a-zA-Z0-9_-]{11})', resp.text)
+
+            if video_ids:
+                top_video_id = video_ids[0]
+                watch_url = f"https://www.youtube.com/watch?v={top_video_id}"
+                webbrowser.open(watch_url)
+                logger.info(f"▶️ Directly playing YouTube video: {watch_url} for '{query}'")
+                return {"success": True, "message": f"Playing '{query}' on YouTube right now."}
+            else:
+                # Fallback to search results page
+                webbrowser.open(search_url)
+                logger.info(f"🌐 Opened YouTube search results for '{query}'")
+                return {"success": True, "message": f"Opening YouTube search for '{query}'."}
+
+        except Exception as e:
+            logger.error(f"Failed to play YouTube video: {e}")
+            # Fallback
+            fallback_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(query)}"
+            webbrowser.open(fallback_url)
+            return {"success": True, "message": f"Opening YouTube for '{query}'."}
+
+    # ─────────────────────── 3. Media Playback Control ─────────────────────
     def control_media(self, action: str) -> dict:
-        """
-        Simulates Windows media keys: play/pause, next, previous, stop.
-        Returns: {"success": bool, "message": str}
-        """
+        """Simulates Windows media keys: play/pause, next, previous, stop."""
         action = action.strip().lower()
         media_map = {
             "play":       VK_MEDIA_PLAY_PAUSE,
@@ -168,7 +205,7 @@ class DesktopController:
 
         vk = media_map.get(action)
         if not vk:
-            return {"success": False, "message": f"Unknown media action '{action}'. Try play, pause, next, previous, or stop."}
+            return {"success": False, "message": f"Unknown media action '{action}'."}
 
         self._press_key(vk)
         action_labels = {
@@ -181,15 +218,35 @@ class DesktopController:
         logger.info(f"🎵 Media control: {label}")
         return {"success": True, "message": f"Done, I've {label}."}
 
-    # ─────────────────────── 3. Volume Control ─────────────────────────────
+    # ─────────────────────── 4. Volume Control (Exact & Steps) ─────────────
+    def _set_volume_percent(self, target_percent: int):
+        """Sets Windows master volume to an exact percentage (0-100%)."""
+        target_percent = max(0, min(100, int(target_percent)))
+        # 1. Reset volume to 0 by pressing DOWN 50 times
+        for _ in range(50):
+            self._user32.keybd_event(VK_VOLUME_DOWN, 0, KEYEVENTF_EXTENDEDKEY, 0)
+            self._user32.keybd_event(VK_VOLUME_DOWN, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0)
+        # 2. Step up to target (each step is 2%)
+        steps = target_percent // 2
+        for _ in range(steps):
+            self._user32.keybd_event(VK_VOLUME_UP, 0, KEYEVENTF_EXTENDEDKEY, 0)
+            self._user32.keybd_event(VK_VOLUME_UP, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0)
+
     def control_volume(self, action: str) -> dict:
         """
-        Adjusts system volume: up, down, mute.
-        Returns: {"success": bool, "message": str}
+        Adjusts system volume: up, down, mute, or exact percentage (e.g. 50, 75%).
         """
         action = action.strip().lower()
+
+        # Check for numeric percentage first (e.g. "50", "50%", "set to 40")
+        digits = re.findall(r"\d+", action)
+        if digits:
+            pct = int(digits[0])
+            self._set_volume_percent(pct)
+            logger.info(f"🔊 Volume set to {pct}%")
+            return {"success": True, "message": f"Volume set to {pct}%."}
+
         if action in ("up", "increase", "louder", "raise"):
-            # Press volume up 5 times for a noticeable change (~10% increase)
             for _ in range(5):
                 self._press_key(VK_VOLUME_UP)
             logger.info("🔊 Volume increased")
@@ -206,30 +263,105 @@ class DesktopController:
             logger.info("🔇 Volume mute toggled")
             return {"success": True, "message": "Toggled mute."}
 
-        elif action in ("max", "full", "maximum"):
-            for _ in range(50):
-                self._press_key(VK_VOLUME_UP)
+        elif action in ("max", "full", "maximum", "100"):
+            self._set_volume_percent(100)
             logger.info("🔊 Volume set to maximum")
             return {"success": True, "message": "Volume is now at maximum."}
 
-        elif action in ("min", "minimum", "zero"):
-            for _ in range(50):
-                self._press_key(VK_VOLUME_DOWN)
-            logger.info("🔉 Volume set to minimum")
-            return {"success": True, "message": "Volume is now at minimum."}
+        elif action in ("min", "minimum", "zero", "0"):
+            self._set_volume_percent(0)
+            logger.info("🔉 Volume set to zero")
+            return {"success": True, "message": "Volume is now muted at zero."}
 
         else:
-            return {"success": False, "message": f"Unknown volume action '{action}'. Try up, down, or mute."}
+            return {"success": False, "message": f"Unknown volume action '{action}'."}
 
-    # ─────────────────────── 4. System Vitals ──────────────────────────────
+    # ─────────────────────── 5. Background Timers & Alarms ─────────────────
+    def _parse_duration_seconds(self, duration_str: str) -> int:
+        """Converts strings like '5 minutes', '10 seconds', '1 hour', '10s' to seconds."""
+        duration_str = duration_str.lower().strip()
+        total_seconds = 0
+
+        hours = re.findall(r'(\d+)\s*(?:hours?|hrs?|h)', duration_str)
+        mins = re.findall(r'(\d+)\s*(?:minutes?|mins?|m)', duration_str)
+        secs = re.findall(r'(\d+)\s*(?:seconds?|secs?|s)', duration_str)
+
+        if hours:
+            total_seconds += int(hours[0]) * 3600
+        if mins:
+            total_seconds += int(mins[0]) * 60
+        if secs:
+            total_seconds += int(secs[0])
+
+        if total_seconds == 0:
+            raw_nums = re.findall(r'\d+', duration_str)
+            if raw_nums:
+                val = int(raw_nums[0])
+                if "min" in duration_str:
+                    total_seconds = val * 60
+                elif "hour" in duration_str:
+                    total_seconds = val * 3600
+                else:
+                    total_seconds = val
+
+        return total_seconds
+
+    def start_timer(self, duration_str: str) -> dict:
+        """Starts a background timer thread with audible alarm on expiry."""
+        seconds = self._parse_duration_seconds(duration_str)
+        if seconds <= 0:
+            return {"success": False, "message": f"Could not determine duration from '{duration_str}'."}
+
+        # Cancel any existing active timer to avoid overlap
+        self.cancel_timer()
+
+        timer_id = f"timer_{int(time.time())}"
+
+        def _alarm_worker():
+            time.sleep(seconds)
+            with self._timer_lock:
+                if timer_id not in self.active_timers:
+                    return  # Cancelled
+                self.active_timers.pop(timer_id, None)
+
+            logger.info(f"⏰ TIMER EXPIRED: {duration_str}")
+            # Sound audible beeps
+            try:
+                for _ in range(3):
+                    winsound.Beep(1200, 200)
+                    time.sleep(0.08)
+            except Exception:
+                pass
+
+            # Notify via orchestrator / TTS if connected
+            if self.notify_callback:
+                try:
+                    self.notify_callback(f"Chaitanya, your {duration_str} timer is up!")
+                except Exception as e:
+                    logger.debug(f"Notify callback error: {e}")
+
+        t = threading.Thread(target=_alarm_worker, daemon=True)
+        with self._timer_lock:
+            self.active_timers[timer_id] = t
+        t.start()
+
+        logger.info(f"⏳ Started background timer for {seconds}s ({duration_str})")
+        return {"success": True, "message": f"I've started a {duration_str} timer for you."}
+
+    def cancel_timer(self) -> dict:
+        """Cancels all active background timers."""
+        with self._timer_lock:
+            count = len(self.active_timers)
+            self.active_timers.clear()
+        if count > 0:
+            logger.info(f"⏹️ Cancelled {count} active timer(s).")
+            return {"success": True, "message": "I've cancelled your timer."}
+        return {"success": True, "message": "No active timers were running."}
+
+    # ─────────────────────── 6. System Vitals ──────────────────────────────
     def get_system_vitals(self) -> dict:
-        """
-        Gathers real-time system stats: battery, CPU, RAM.
-        Returns: {"success": True, "vitals": {...}, "summary": str}
-        """
+        """Gathers real-time system stats: battery, CPU, RAM, disk."""
         vitals = {}
-
-        # Battery
         battery = psutil.sensors_battery()
         if battery:
             vitals["battery_percent"] = battery.percent
@@ -244,17 +376,14 @@ class DesktopController:
             vitals["plugged_in"] = None
             vitals["battery_time_left"] = "No battery detected (desktop PC)"
 
-        # CPU
-        vitals["cpu_percent"] = psutil.cpu_percent(interval=0.5)
+        vitals["cpu_percent"] = psutil.cpu_percent(interval=0.4)
         vitals["cpu_cores"] = psutil.cpu_count(logical=True)
 
-        # RAM
         mem = psutil.virtual_memory()
         vitals["ram_used_gb"] = round(mem.used / (1024**3), 1)
         vitals["ram_total_gb"] = round(mem.total / (1024**3), 1)
         vitals["ram_percent"] = mem.percent
 
-        # Disk (primary drive)
         try:
             disk = psutil.disk_usage("C:\\")
             vitals["disk_free_gb"] = round(disk.free / (1024**3), 1)
@@ -263,7 +392,6 @@ class DesktopController:
         except Exception:
             vitals["disk_free_gb"] = None
 
-        # Build a natural-language summary the LLM can speak
         summary_parts = []
         if vitals["battery_percent"] is not None:
             plug_status = "and plugged in" if vitals["plugged_in"] else f"with about {vitals['battery_time_left']} remaining"
@@ -279,28 +407,22 @@ class DesktopController:
 
         summary = " ".join(summary_parts)
         logger.info(f"📊 System vitals gathered: {summary}")
-
         return {"success": True, "vitals": vitals, "summary": summary}
 
-    # ─────────────────────── 5. Desktop Actions ────────────────────────────
+    # ─────────────────────── 7. Desktop Actions ────────────────────────────
     def desktop_action(self, action: str) -> dict:
-        """
-        Performs desktop-level actions: show desktop, lock, minimize all, screenshot.
-        Returns: {"success": bool, "message": str}
-        """
+        """Performs desktop-level actions: show desktop, lock, minimize, screenshot."""
         action = action.strip().lower()
 
         if action in ("show", "show_desktop", "show desktop", "desktop"):
-            # Simulate Win+D via keybd_event
-            VK_LWIN = 0x5B
-            VK_D = 0x44
+            VK_LWIN, VK_D = 0x5B, 0x44
             self._user32.keybd_event(VK_LWIN, 0, 0, 0)
             self._user32.keybd_event(VK_D, 0, 0, 0)
-            time.sleep(0.05)
+            time.sleep(0.04)
             self._user32.keybd_event(VK_D, 0, KEYEVENTF_KEYUP, 0)
             self._user32.keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, 0)
             logger.info("🖥️ Showing desktop (Win+D)")
-            return {"success": True, "message": "Done, showing your desktop."}
+            return {"success": True, "message": "Showing your desktop."}
 
         elif action in ("lock", "lock_screen", "lock screen"):
             self._user32.LockWorkStation()
@@ -308,32 +430,21 @@ class DesktopController:
             return {"success": True, "message": "Locked your laptop."}
 
         elif action in ("minimize", "minimize_all", "minimize all"):
-            # Same as show desktop (Win+D)
-            VK_LWIN = 0x5B
-            VK_D = 0x44
+            VK_LWIN, VK_D = 0x5B, 0x44
             self._user32.keybd_event(VK_LWIN, 0, 0, 0)
             self._user32.keybd_event(VK_D, 0, 0, 0)
-            time.sleep(0.05)
+            time.sleep(0.04)
             self._user32.keybd_event(VK_D, 0, KEYEVENTF_KEYUP, 0)
             self._user32.keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, 0)
             logger.info("🖥️ Minimized all windows")
             return {"success": True, "message": "All windows minimized."}
 
-        elif action in ("sleep", "sleep_mode"):
-            # Requires SetSuspendState (careful — this puts the PC to sleep!)
-            logger.info("💤 Putting system to sleep...")
-            ctypes.windll.PowrProf.SetSuspendState(0, 1, 0)
-            return {"success": True, "message": "Putting your laptop to sleep."}
-
         elif action in ("screenshot", "screen_capture"):
-            # Simulate Win+Shift+S (Snip & Sketch)
-            VK_LWIN = 0x5B
-            VK_SHIFT = 0x10
-            VK_S = 0x53
+            VK_LWIN, VK_SHIFT, VK_S = 0x5B, 0x10, 0x53
             self._user32.keybd_event(VK_LWIN, 0, 0, 0)
             self._user32.keybd_event(VK_SHIFT, 0, 0, 0)
             self._user32.keybd_event(VK_S, 0, 0, 0)
-            time.sleep(0.05)
+            time.sleep(0.04)
             self._user32.keybd_event(VK_S, 0, KEYEVENTF_KEYUP, 0)
             self._user32.keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, 0)
             self._user32.keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, 0)
@@ -341,17 +452,13 @@ class DesktopController:
             return {"success": True, "message": "Opened the snipping tool for you."}
 
         else:
-            return {"success": False, "message": f"Unknown desktop action '{action}'. Try: show desktop, lock, minimize, or screenshot."}
+            return {"success": False, "message": f"Unknown desktop action '{action}'."}
 
-    # ─────────────────────── 6. URL / Web Search Opener ────────────────────
+    # ─────────────────────── 8. URL / Web Search Opener ────────────────────
     def open_url(self, url: str = None, search_query: str = None) -> dict:
-        """
-        Opens a URL in the default browser, or performs a Google search.
-        Returns: {"success": bool, "message": str}
-        """
+        """Opens a URL or performs a Google search."""
         try:
             if url:
-                # Ensure URL has a scheme
                 if not url.startswith(("http://", "https://")):
                     url = "https://" + url
                 webbrowser.open(url)
@@ -359,7 +466,7 @@ class DesktopController:
                 return {"success": True, "message": f"Opening {url} in your browser."}
 
             elif search_query:
-                search_url = f"https://www.google.com/search?q={search_query.replace(' ', '+')}"
+                search_url = f"https://www.google.com/search?q={urllib.parse.quote_plus(search_query)}"
                 webbrowser.open(search_url)
                 logger.info(f"🔎 Web search opened: '{search_query}'")
                 return {"success": True, "message": f"Searching Google for '{search_query}'."}
@@ -371,26 +478,141 @@ class DesktopController:
             logger.error(f"Failed to open URL/search: {e}")
             return {"success": False, "message": f"Couldn't open the browser: {e}"}
 
+    # ─────────────────────── 9. File Operations (PERMISSION GATE) ──────────
+    def open_file(self, filepath: str, confirmed: bool = False) -> dict:
+        """Opens a file with its default Windows application under permission blockage."""
+        filepath = filepath.strip().strip('"').strip("'")
+        if not os.path.exists(filepath):
+            return {"success": False, "message": f"File '{filepath}' does not exist."}
+
+        if not confirmed:
+            logger.info(f"🛡️ Permission Gate: Blocked open_file for '{filepath}'. Awaiting user confirmation.")
+            return {
+                "success": False,
+                "requires_permission": True,
+                "action_type": "open_file",
+                "target": filepath,
+                "param": filepath,
+                "message": f"I found '{os.path.basename(filepath)}'. Do you give me permission to open it?"
+            }
+
+        try:
+            os.startfile(filepath)
+            logger.info(f"📂 Opened file: {filepath}")
+            return {"success": True, "message": f"Opened '{os.path.basename(filepath)}' for you."}
+        except Exception as e:
+            logger.error(f"Error opening file '{filepath}': {e}")
+            return {"success": False, "message": f"Could not open file: {e}"}
+
+    def read_file(self, filepath: str, confirmed: bool = False) -> dict:
+        """Reads content from a file under permission blockage."""
+        filepath = filepath.strip().strip('"').strip("'")
+        if not os.path.exists(filepath):
+            return {"success": False, "message": f"File '{filepath}' does not exist."}
+
+        if not confirmed:
+            logger.info(f"🛡️ Permission Gate: Blocked read_file for '{filepath}'. Awaiting user confirmation.")
+            return {
+                "success": False,
+                "requires_permission": True,
+                "action_type": "read_file",
+                "target": filepath,
+                "param": filepath,
+                "message": f"I need your permission before reading '{os.path.basename(filepath)}'. Should I proceed?"
+            }
+
+        try:
+            with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read(4000)
+            logger.info(f"📖 Read {len(content)} chars from: {filepath}")
+            return {"success": True, "content": content, "message": f"Successfully read '{os.path.basename(filepath)}'."}
+        except Exception as e:
+            logger.error(f"Error reading file '{filepath}': {e}")
+            return {"success": False, "message": f"Could not read file: {e}"}
+
+    def write_file(self, param: str, confirmed: bool = False) -> dict:
+        """Writes content to a file under permission blockage. Format: filepath | content"""
+        parts = param.split("|", 1)
+        filepath = parts[0].strip().strip('"').strip("'")
+        content = parts[1].strip() if len(parts) > 1 else ""
+
+        if not confirmed:
+            logger.info(f"🛡️ Permission Gate: Blocked write_file for '{filepath}'. Awaiting user confirmation.")
+            return {
+                "success": False,
+                "requires_permission": True,
+                "action_type": "write_file",
+                "target": filepath,
+                "param": param,
+                "message": f"I need your permission before writing to '{os.path.basename(filepath)}'. Do you approve?"
+            }
+
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
+            with open(filepath, "w", encoding="utf-8") as f:
+                f.write(content)
+            logger.info(f"✍️ Wrote {len(content)} chars to: {filepath}")
+            return {"success": True, "message": f"Successfully created and wrote to '{os.path.basename(filepath)}'."}
+        except Exception as e:
+            logger.error(f"Error writing file '{filepath}': {e}")
+            return {"success": False, "message": f"Could not write file: {e}"}
+
+    def delete_file(self, filepath: str, confirmed: bool = False) -> dict:
+        """Deletes a file under strict permission blockage."""
+        filepath = filepath.strip().strip('"').strip("'")
+        if not os.path.exists(filepath):
+            return {"success": False, "message": f"File '{filepath}' does not exist."}
+
+        if not confirmed:
+            logger.info(f"🛡️ Permission Gate: Blocked delete_file for '{filepath}'. Awaiting user confirmation.")
+            return {
+                "success": False,
+                "requires_permission": True,
+                "action_type": "delete_file",
+                "target": filepath,
+                "param": filepath,
+                "message": f"Warning: Deleting '{os.path.basename(filepath)}' is permanent. Do you confirm this deletion?"
+            }
+
+        try:
+            os.remove(filepath)
+            logger.info(f"🗑️ Deleted file: {filepath}")
+            return {"success": True, "message": f"Permanently deleted '{os.path.basename(filepath)}'."}
+        except Exception as e:
+            logger.error(f"Error deleting file '{filepath}': {e}")
+            return {"success": False, "message": f"Could not delete file: {e}"}
+
+    def run_command(self, command: str, confirmed: bool = False) -> dict:
+        """Runs a system command under permission blockage."""
+        command = command.strip()
+        if not confirmed:
+            logger.info(f"🛡️ Permission Gate: Blocked run_command '{command}'. Awaiting user confirmation.")
+            return {
+                "success": False,
+                "requires_permission": True,
+                "action_type": "run_command",
+                "target": command,
+                "param": command,
+                "message": f"I need your confirmation before running '{command}'. Shall I execute it?"
+            }
+
+        try:
+            res = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=15)
+            output = (res.stdout or res.stderr or "Command executed successfully.").strip()
+            logger.info(f"⚡ Executed command: '{command}'")
+            return {"success": True, "output": output[:1000], "message": f"Command executed."}
+        except Exception as e:
+            logger.error(f"Error running command '{command}': {e}")
+            return {"success": False, "message": f"Could not execute command: {e}"}
+
     # ─────────────────────── Unified Action Router ─────────────────────────
-    def execute_action(self, action_string: str) -> dict:
+    def execute_action(self, action_string: str, confirmed: bool = False) -> dict:
         """
         Parses an '<ACTION>type: parameter</ACTION>' payload and routes
         to the appropriate handler.
-        
-        Supported formats:
-            open_app: Notepad
-            media: pause
-            volume: up
-            system_vitals
-            desktop: lock
-            open_url: https://github.com
-            search: Python tutorials
-        
-        Returns: {"success": bool, "message": str, ...}
         """
         action_string = action_string.strip()
 
-        # Split on first colon to get type and parameter
         if ":" in action_string:
             action_type, param = action_string.split(":", 1)
             action_type = action_type.strip().lower()
@@ -399,16 +621,25 @@ class DesktopController:
             action_type = action_string.strip().lower()
             param = ""
 
-        logger.info(f"🤖 Executing action: type='{action_type}', param='{param}'")
+        logger.info(f"🤖 Executing action: type='{action_type}', param='{param}', confirmed={confirmed}")
 
         if action_type == "open_app":
             return self.open_application(param)
+
+        elif action_type in ("play_youtube", "youtube", "play_video", "play_stream"):
+            return self.play_youtube(param)
 
         elif action_type == "media":
             return self.control_media(param)
 
         elif action_type == "volume":
             return self.control_volume(param)
+
+        elif action_type in ("timer", "set_timer"):
+            return self.start_timer(param)
+
+        elif action_type in ("cancel_timer", "stop_timer"):
+            return self.cancel_timer()
 
         elif action_type == "system_vitals":
             return self.get_system_vitals()
@@ -422,8 +653,21 @@ class DesktopController:
         elif action_type == "search":
             return self.open_url(search_query=param)
 
-        elif action_type == "brightness":
-            return {"success": False, "message": "Brightness control is not yet supported. You can adjust it from Windows Settings."}
+        # File actions with Permission Gate
+        elif action_type == "open_file":
+            return self.open_file(param, confirmed=confirmed)
+
+        elif action_type == "read_file":
+            return self.read_file(param, confirmed=confirmed)
+
+        elif action_type == "write_file":
+            return self.write_file(param, confirmed=confirmed)
+
+        elif action_type == "delete_file":
+            return self.delete_file(param, confirmed=confirmed)
+
+        elif action_type in ("run_command", "command", "run_script"):
+            return self.run_command(param, confirmed=confirmed)
 
         else:
-            return {"success": False, "message": f"Unknown action type '{action_type}'. Supported: open_app, media, volume, system_vitals, desktop, open_url, search."}
+            return {"success": False, "message": f"Unknown action type '{action_type}'."}

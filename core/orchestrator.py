@@ -103,10 +103,16 @@ class TanviOrchestrator:
         # 7. Vision (Screen Capture)
         self.vision = ScreenVision()
         
-        # 8. Hands (Desktop Control)
-        self.hands = DesktopController()
+        # 8. Hands (Desktop Control with Permission Gate & Timer Alerts)
+        self.pending_permission = None
+        self.hands = DesktopController(notify_callback=self._on_timer_alert)
         
         logger.info("All systems online and ready.")
+
+    def _on_timer_alert(self, message):
+        """Asynchronous callback fired when a background timer expires."""
+        logger.info(f"⏰ TIMER ALERT: {message}")
+        self.tts.speak(message)
 
     # ------------------------------------------------------------------
     # Helper methods for clean speech output and history management
@@ -233,6 +239,38 @@ class TanviOrchestrator:
                     
                 logger.info(f"User asked: '{user_text}'")
                 
+                # --------------------------------------------------
+                # PERMISSION GATE: Handle Pending File/Command Approvals
+                # --------------------------------------------------
+                if self.pending_permission:
+                    clean_ans = user_text.lower().strip().rstrip(".!?,")
+                    affirmatives = {"yes", "yeah", "yep", "sure", "proceed", "go ahead", "confirm", "do it", "approved", "ok", "okay", "please do", "grant"}
+                    negatives = {"no", "nope", "cancel", "don't", "stop", "never mind", "abort", "reject", "do not"}
+                    
+                    is_affirmative = any(word in clean_ans.split() for word in affirmatives) or clean_ans in affirmatives
+                    is_negative = any(word in clean_ans.split() for word in negatives) or clean_ans in negatives
+                    
+                    if is_affirmative:
+                        perm = self.pending_permission
+                        self.pending_permission = None
+                        logger.info(f"🛡️ User GRANTED permission for {perm['action_type']} on '{perm['target']}'")
+                        action_str = f"{perm['action_type']}: {perm['param']}"
+                        res = self.hands.execute_action(action_str, confirmed=True)
+                        reply = res.get("message", "Permission granted. Action executed.")
+                        self.tts.speak(reply)
+                        self.tts.wait_until_finished()
+                        continue
+                    elif is_negative:
+                        perm = self.pending_permission
+                        self.pending_permission = None
+                        logger.info(f"🛡️ User DENIED permission for {perm['action_type']} on '{perm['target']}'")
+                        self.tts.speak("Understood, action cancelled. I won't touch that file.")
+                        self.tts.wait_until_finished()
+                        continue
+                    else:
+                        logger.info("🛡️ User superseded pending permission with a new query.")
+                        self.pending_permission = None
+                
                 # ==========================================
                 # STATE 3: THINKING & SPEAKING (Agentic Loop)
                 # ==========================================
@@ -358,10 +396,17 @@ class TanviOrchestrator:
                         if action_match:
                             action_payload = action_match.group(1).strip()
                             logger.info(f"🤖 AI triggered system action: '{action_payload}'")
-                            result = self.hands.execute_action(action_payload)
+                            result = self.hands.execute_action(action_payload, confirmed=False)
+                            
+                            # If this action is blocked by the Permission Gate, save it and ask the user
+                            if result.get("requires_permission"):
+                                self.pending_permission = result
+                                perm_msg = result.get("message", "I need your permission before proceeding.")
+                                audio_q.put(perm_msg)
+                                audio_was_spoken = True
                             
                             # For system_vitals: re-prompt the LLM with the data so she speaks it naturally
-                            if "system_vitals" in action_payload.lower() and result.get("success"):
+                            elif "system_vitals" in action_payload.lower() and result.get("success"):
                                 vitals_summary = result.get("summary", "")
                                 audio_q.put(None)
                                 tts_thread.join()
@@ -371,6 +416,21 @@ class TanviOrchestrator:
                                     f"System Note: Here are the user's current system vitals:\n\n{vitals_summary}\n\n"
                                     f"Now report these stats to the user in a natural, conversational way. "
                                     f"Be concise and friendly. Do NOT use markdown or tool tags."
+                                )
+                                agent_loop = True
+                                audio_was_spoken = False
+                                continue
+
+                            # For read_file: feed contents back to LLM to summarize/read
+                            elif "read_file" in action_payload.lower() and result.get("success") and "content" in result:
+                                file_content = result.get("content", "")
+                                audio_q.put(None)
+                                tts_thread.join()
+                                self.tts.wait_until_finished()
+                                
+                                llm_prompt = (
+                                    f"System Note: Content read from file '{result.get('target', '')}':\n\n{file_content}\n\n"
+                                    f"Now provide a helpful, natural summary or answer to the user based on this file content. Do NOT use markdown or tool tags."
                                 )
                                 agent_loop = True
                                 audio_was_spoken = False

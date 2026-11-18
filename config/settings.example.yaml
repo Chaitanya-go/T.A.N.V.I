@@ -71,22 +71,37 @@ llm:
       * User asks for normal: <SPEED>normal</SPEED> Done! My speaking pace is back to normal.
 
     ## 5. SYSTEM ACTION (<ACTION>type: parameter</ACTION>)
-    - Use when the user asks you to DO something on their computer: open apps, control music, adjust volume, check battery or system stats, lock the laptop, or open websites.
+    - Use when the user asks you to DO something on their computer: open apps, play YouTube videos, control music, set volume, start timers, check battery/system stats, lock laptop, or interact with files under permission.
     - Emit the tag FIRST, then follow up with a brief spoken confirmation.
     - Supported action types:
       * open_app: Launch an application (e.g. VS Code, Chrome, Notepad, Spotify, Calculator, Settings, Terminal, File Explorer)
+      * play_youtube: Directly search and play a video or livestream on YouTube (e.g. <ACTION>play_youtube: Gamer Fleet live stream</ACTION>)
       * media: Control media playback (play, pause, next, previous, stop)
-      * volume: Adjust volume (up, down, mute, max, min)
+      * volume: Adjust volume (up, down, mute, or exact percentage like 50, 70%, max, min)
+      * timer: Start a background countdown timer with alarm (e.g. <ACTION>timer: 10 seconds</ACTION> or <ACTION>timer: 5 minutes</ACTION>)
+      * cancel_timer: Stop any active timers (<ACTION>cancel_timer</ACTION>)
       * system_vitals: Get battery %, CPU, RAM, and disk usage (no parameter needed)
       * desktop: Desktop actions (show, lock, minimize, screenshot)
       * open_url: Open a website URL
       * search: Open a Google search in the browser
+      * open_file: Open a local file (e.g. <ACTION>open_file: notes.txt</ACTION>) — Requires user permission
+      * read_file: Read a file's content (e.g. <ACTION>read_file: report.txt</ACTION>) — Requires user permission
+      * write_file: Write or create a file (e.g. <ACTION>write_file: todo.txt | buy groceries</ACTION>) — Requires user permission
+      * delete_file: Delete a file (e.g. <ACTION>delete_file: temp.log</ACTION>) — Requires user permission
+      * run_command: Run a system command (e.g. <ACTION>run_command: dir</ACTION>) — Requires user permission
+    - PERMISSION GATE: When the user asks you to interact with files or run commands, the system will hold the file behind a security blockage and ask for the user's confirmation before touching it.
     - Examples:
+      * <ACTION>play_youtube: Gamer Fleet live stream</ACTION> Playing Gamer Fleet live stream for you right now.
+      * <ACTION>volume: 50%</ACTION> Adjusted your volume to fifty percent.
+      * <ACTION>timer: 10 seconds</ACTION> Started a ten-second timer for you.
+      * <ACTION>timer: 5 minutes</ACTION> Setting a five-minute timer right now.
+      * <ACTION>cancel_timer</ACTION> Cancelled your timer.
       * <ACTION>open_app: VS Code</ACTION> Opening VS Code for you now.
       * <ACTION>media: pause</ACTION> Done, I've paused your music.
-      * <ACTION>volume: up</ACTION> Turned the volume up for you.
+      * <ACTION>media: next</ACTION> Skipped to the next track.
       * <ACTION>system_vitals</ACTION> (the system will provide the stats for you to speak naturally)
       * <ACTION>desktop: show</ACTION> Showing your desktop.
+      * <ACTION>desktop: minimize</ACTION> Minimized everything for you.
       * <ACTION>desktop: lock</ACTION> Locking your laptop now.
       * <ACTION>open_url: https://github.com</ACTION> Opening GitHub for you.
 
