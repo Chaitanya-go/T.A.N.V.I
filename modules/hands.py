@@ -181,14 +181,17 @@ class DesktopController:
     def resolve_filepath(self, filepath: str) -> str:
         """
         Intelligently resolves a filename or partial path across standard folders
-        (workspace, Downloads, Desktop, Documents) and common extensions.
+        (workspace, Downloads, Desktop, Documents), common extensions, and fuzzy matching.
         """
         if not filepath:
             return None
-        filepath = filepath.strip().strip('"').strip("'")
+        import difflib
 
+        filepath = filepath.strip().strip('"').strip("'")
+        # Handle spoken artifacts like "underscore"
+        clean_name = re.sub(r'\bunderscore\b', '_', filepath, flags=re.IGNORECASE).strip()
         # Strip prefixes like "Tanvi/" or "T.A.N.V.I/" if referring to project directory
-        clean_name = re.sub(r'^(?:tanvi|t\.a\.n\.v\.i)[\\/]', '', filepath, flags=re.IGNORECASE)
+        clean_name = re.sub(r'^(?:tanvi|t\.a\.n\.v\.i)[\\/]', '', clean_name, flags=re.IGNORECASE)
 
         # 1. Direct or expanded check
         expanded = os.path.expanduser(clean_name)
@@ -210,6 +213,25 @@ class DesktopController:
                 cand = os.path.join(folder, base_name + ext)
                 if os.path.exists(cand):
                     return os.path.abspath(cand)
+
+        # 4. Fuzzy search across common folders (handles speech typos like text_delete vs test_delete)
+        for folder in COMMON_DIRS:
+            if not os.path.exists(folder):
+                continue
+            try:
+                entries = os.listdir(folder)
+                matches = difflib.get_close_matches(base_name, entries, n=1, cutoff=0.55)
+                if matches:
+                    matched_cand = os.path.abspath(os.path.join(folder, matches[0]))
+                    logger.info(f"🔍 Fuzzy matched '{filepath}' -> '{matched_cand}'")
+                    return matched_cand
+                matches = difflib.get_close_matches(base_name + '.txt', entries, n=1, cutoff=0.55)
+                if matches:
+                    matched_cand = os.path.abspath(os.path.join(folder, matches[0]))
+                    logger.info(f"🔍 Fuzzy matched '{filepath}' -> '{matched_cand}'")
+                    return matched_cand
+            except Exception:
+                continue
 
         return None
 

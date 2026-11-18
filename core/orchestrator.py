@@ -119,25 +119,28 @@ class TanviOrchestrator:
         Checks if user input is an affirmative confirmation or negative cancellation.
         Returns: 'affirmative', 'negative', or None
         """
-        clean_lower = text.lower()
-        words = set(re.findall(r"\b[a-z]+\b", clean_lower))
+        clean_lower = text.lower().strip()
+        clean_no_apos = clean_lower.replace("'", "")
+        words = set(re.findall(r"\b[a-z]+\b", clean_no_apos))
 
         affirmatives = {
             "yes", "yeah", "yep", "sure", "proceed", "confirm",
             "confirmed", "approved", "ok", "okay", "execute", "executed",
-            "grant", "granted", "fine", "yup", "alright"
+            "grant", "granted", "fine", "yup", "alright", "absolutely",
+            "definitely", "positive"
         }
         negatives = {
-            "no", "nope", "cancel", "don't", "stop", "never", "mind", "abort",
-            "reject", "negative", "wait", "hold"
+            "no", "nope", "cancel", "dont", "stop", "never", "mind", "abort",
+            "reject", "negative", "wait", "hold", "not", "deny", "denied"
         }
 
         has_affirmative_word = bool(words & affirmatives)
         has_negative_word = bool(words & negatives)
 
         phrase_matches = any(phrase in clean_lower for phrase in [
-            "do it", "go ahead", "make it happen", "run it", "delete it", "trash it",
-            "move it", "yes please", "sure thing", "yeah executed", "please do"
+            "do it", "go ahead", "go for it", "make it happen", "run it", "delete it", "trash it",
+            "move it", "yes please", "sure thing", "yeah executed", "please do", "send it", "take it",
+            "permission is granted", "permission granted", "you can execute", "you can do it", "go on"
         ])
 
         if (has_affirmative_word or phrase_matches) and not has_negative_word:
@@ -454,13 +457,17 @@ class TanviOrchestrator:
                             if result.get("requires_permission"):
                                 self.pending_permission = result
                                 perm_msg = result.get("message", "I need your permission before proceeding.")
-                                # Drain any contradictory "Done!" claims from audio_q
+                                # Clear sentence buffer so trailing speculative text is discarded
+                                sentence_buffer = ""
+                                # Drain any contradictory claims from audio_q
                                 while not audio_q.empty():
                                     try:
                                         audio_q.get_nowait()
                                         audio_q.task_done()
                                     except Exception:
                                         break
+                                self.tts.interrupt()
+                                self.tts.reset_turn_tracking()
                                 audio_q.put(perm_msg)
                                 audio_was_spoken = True
                             
