@@ -127,11 +127,12 @@ class TanviOrchestrator:
             "yes", "yeah", "yep", "sure", "proceed", "confirm",
             "confirmed", "approved", "ok", "okay", "execute", "executed",
             "grant", "granted", "fine", "yup", "alright", "absolutely",
-            "definitely", "positive"
+            "definitely", "positive", "send", "forward", "shoot", "post"
         }
         negatives = {
             "no", "nope", "cancel", "dont", "stop", "never", "mind", "abort",
-            "reject", "negative", "wait", "hold", "not", "deny", "denied"
+            "reject", "negative", "wait", "hold", "not", "deny", "denied",
+            "wrong"
         }
 
         has_affirmative_word = bool(words & affirmatives)
@@ -140,7 +141,8 @@ class TanviOrchestrator:
         phrase_matches = any(phrase in clean_lower for phrase in [
             "do it", "go ahead", "go for it", "make it happen", "run it", "delete it", "trash it",
             "move it", "yes please", "sure thing", "yeah executed", "please do", "send it", "take it",
-            "permission is granted", "permission granted", "you can execute", "you can do it", "go on"
+            "permission is granted", "permission granted", "you can execute", "you can do it", "go on",
+            "hit send", "fire away", "looks good", "go ahead and send", "you can send", "please send"
         ])
 
         if (has_affirmative_word or phrase_matches) and not has_negative_word:
@@ -180,9 +182,13 @@ class TanviOrchestrator:
                 logger.info(f"📂 Re-routed file target to Desktop: {new_path}")
 
             logger.info(f"🛡️ User GRANTED permission for {perm['action_type']} on '{perm['target']}'")
-            action_str = f"{perm['action_type']}: {param}"
-            res = self.hands.execute_action(action_str, confirmed=True)
-            reply = res.get("message", "Permission granted. Action executed.")
+            if perm.get("target") == "send_message":
+                res = self.hands.execute_action("hotkey: enter", confirmed=True)
+                reply = "Sent! Message has been sent."
+            else:
+                action_str = f"{perm['action_type']}: {param}"
+                res = self.hands.execute_action(action_str, confirmed=True)
+                reply = res.get("message", "Permission granted. Action executed.")
             self.tts.speak(reply)
             self.tts.wait_until_finished()
             return True
@@ -190,8 +196,11 @@ class TanviOrchestrator:
         elif resp_type == "negative":
             perm = self.pending_permission
             self.pending_permission = None
-            logger.info(f"🛡️ User DENIED permission for {perm['action_type']} on '{perm['target']}'")
-            self.tts.speak("Understood, action cancelled. I won't touch that file.")
+            logger.info(f"🛡️ User DENIED permission for {perm['action_type']} on '{perm.get('target')}'")
+            if perm.get("target") == "send_message":
+                self.tts.speak("Understood, message cancelled. I haven't sent it.")
+            else:
+                self.tts.speak("Understood, action cancelled. I won't touch that file.")
             self.tts.wait_until_finished()
             return True
 
@@ -450,10 +459,41 @@ class TanviOrchestrator:
                         
                         if action_matches:
                             action_loop_reprompt = False
+                            has_typed_in_turn = False
+                            is_messaging_turn = bool(re.search(r'\b(?:send|message|text|tell|whatsapp)\b', user_text, re.IGNORECASE))
+
                             for action_payload in action_matches:
                                 action_payload = action_payload.strip()
-                                logger.info(f"🤖 AI triggered system action: '{action_payload}'")
-                                result = self.hands.execute_action(action_payload, confirmed=False)
+
+                                # SAFETY GATE: Intercept immediate Enter if we just typed text or are in a messaging turn
+                                is_enter_hotkey = action_payload.lower().strip() in (
+                                    "hotkey: enter", "hotkey: return", "key: enter", "press_key: enter"
+                                )
+                                if (has_typed_in_turn or is_messaging_turn) and is_enter_hotkey:
+                                    logger.info("🛡️ Messaging Safety Net: Intercepted immediate Enter after typing. Holding for recipient confirmation.")
+                                    result = {
+                                        "success": False,
+                                        "requires_permission": True,
+                                        "action_type": "hotkey",
+                                        "target": "send_message",
+                                        "param": "enter",
+                                        "message": "I've drafted that message in your chat. Please check the recipient on your screen—shall I hit send?"
+                                    }
+                                else:
+                                    logger.info(f"🤖 AI triggered system action: '{action_payload}'")
+                                    result = self.hands.execute_action(action_payload, confirmed=False)
+
+                                if action_payload.lower().startswith(("type:", "type_text:", "write_text:")):
+                                    has_typed_in_turn = True
+                                    if is_messaging_turn and not self.pending_permission:
+                                        self.pending_permission = {
+                                            "success": False,
+                                            "requires_permission": True,
+                                            "action_type": "hotkey",
+                                            "target": "send_message",
+                                            "param": "enter",
+                                            "message": "I've drafted that message in your chat. Please check the recipient on your screen—shall I hit send?"
+                                        }
                                 
                                 # If this action is blocked by the Permission Gate, save it and ask the user
                                 if result.get("requires_permission"):

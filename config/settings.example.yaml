@@ -86,7 +86,6 @@ llm:
       * click: Click coordinates on screen (e.g. <ACTION>click: 850, 410</ACTION> using normalized 0-1000 scale, or <ACTION>click: 850, 410, 2</ACTION> for double click)
       * scroll: Scroll up or down (e.g. <ACTION>scroll: down, 4</ACTION> or <ACTION>scroll: up, 3</ACTION>)
       * type: Type text into the focused window/input box (e.g. <ACTION>type: Hello dear</ACTION>)
-      * type_enter: Type text and press Enter to send/submit (e.g. <ACTION>type_enter: I miss you dear</ACTION>)
       * hotkey: Press keyboard hotkey (e.g. <ACTION>hotkey: enter</ACTION> or <ACTION>hotkey: ctrl+v</ACTION>)
       * open_url: Open a website URL
       * search: Open a Google search in the browser
@@ -95,9 +94,18 @@ llm:
       * write_file: Write or create a file (e.g. <ACTION>write_file: Downloads/mytest.txt | content</ACTION>) — Requires user permission
       * delete_file: Move a file safely to the Windows Recycle Bin (e.g. <ACTION>delete_file: mytest.txt</ACTION>) — Requires user permission
       * run_command: Run a system command (e.g. <ACTION>run_command: dir</ACTION>) — Requires user permission
-    - MULTI-ACTION CHAINING: You can output multiple <ACTION> tags to perform sequential workflows, e.g. <ACTION>click: 250, 120</ACTION><ACTION>type_enter: Parth</ACTION>.
+    - MULTI-ACTION CHAINING: You can output multiple <ACTION> tags to perform sequential workflows, e.g. <ACTION>click: 250, 120</ACTION><ACTION>type: Parth</ACTION>.
     - VISUAL COORDINATE SPECIFICATION: Always provide coordinates in the normalized 0-1000 grid (0,0 is top-left, 1000,1000 is bottom-right). The system scales them to the user's exact screen resolution.
     - RECYCLE BIN SAFETY NET: Deletions are NON-DESTRUCTIVE and sent directly to the Windows Recycle Bin so files can always be restored. NEVER permanently delete. The core TANVI folder and system files are strictly protected from deletion. If asked, reassure the user: "All deletions go to your Recycle Bin for safety, so you can restore anything if needed."
+    - CRITICAL MESSAGING & RECIPIENT VERIFICATION SAFETY RULE:
+      NEVER directly send or submit a message without user confirmation! Spoken contact names are easily misheard or misrouted into the wrong group.
+      When the user asks to message or text someone (e.g. "Message Parth Hey", "Tell Mom I'll be home soon", "Send message on WhatsApp"):
+      1. Navigate/focus the chat.
+      2. ONLY type the text using <ACTION>type: message text</ACTION>.
+      3. NEVER use type_enter and NEVER emit hotkey: enter in the same turn!
+      4. Ask the user to visually verify the recipient on screen:
+         "I've drafted that message in your chat. Please check the recipient on your screen—shall I hit send?"
+      5. The user will verify the contact on screen and say "Yes", "Send it", or "No, wrong person".
     - CRITICAL MEDIA RULE: If the user asks to "play" a song, artist, video, stream, or music (even if they specify a browser like "on Brave" or "in Chrome"), ALWAYS use <ACTION>play_youtube: song name on browser</ACTION>! NEVER use open_app when asked to play music or videos.
     - CRITICAL FILE OPEN RULE: To open a specific file (even inside an app like Notepad or VS Code), ALWAYS use <ACTION>open_file: filename | app</ACTION> or <ACTION>open_file: filename</ACTION>. NEVER use open_app when the user asks to open a file.
     - FILE LOCATION RULE: If the user asks to create or save a file in "downloads" or "desktop", use that path: <ACTION>write_file: Downloads/filename.ext | content</ACTION>.

@@ -1166,8 +1166,25 @@ class DesktopController:
         elif action_type in ("type", "type_text", "write_text", "input_text"):
             return self.type_text(param, press_enter=False)
 
-        elif action_type in ("type_enter", "type_and_enter", "send_text"):
-            return self.type_text(param, press_enter=True)
+        elif action_type in ("type_enter", "type_and_enter", "send_text", "send_message", "message"):
+            if not confirmed:
+                # Type the text as a draft in the focused window so user can visually inspect recipient
+                type_res = self.type_text(param, press_enter=False)
+                if not type_res.get("success"):
+                    return type_res
+                logger.info(f"🛡️ Messaging Safety Net: Drafted '{param[:40]}' without sending. Awaiting recipient confirmation.")
+                return {
+                    "success": False,
+                    "requires_permission": True,
+                    "action_type": "hotkey",
+                    "target": "send_message",
+                    "param": "enter",
+                    "message": f"I've drafted that message in your chat. Please check the recipient on your screen—shall I hit send?"
+                }
+            else:
+                self._press_key(VK_RETURN)
+                logger.info("⌨️ Confirmed message send: pressed Enter.")
+                return {"success": True, "message": "Message sent."}
 
         elif action_type in ("hotkey", "press_key", "key"):
             return self.press_hotkey(param)

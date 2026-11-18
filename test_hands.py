@@ -180,5 +180,19 @@ class TestHandsModule(unittest.TestCase):
         self.assertTrue(res_scroll_up["success"])
         self.assertEqual(res_scroll_up["message"], "Scrolled up.")
 
+    def test_14_messaging_safety_net(self):
+        """Verify type_enter or send_message drafts text without pressing Enter when unconfirmed."""
+        # Unconfirmed message draft
+        res_draft = self.hands.execute_action("type_enter: Hey WhatsApp Bro", confirmed=False)
+        self.assertFalse(res_draft["success"])
+        self.assertTrue(res_draft["requires_permission"])
+        self.assertEqual(res_draft["target"], "send_message")
+        self.assertIn("drafted", res_draft["message"])
+
+        # Confirmed execution
+        res_sent = self.hands.execute_action("type_enter: Hey WhatsApp Bro", confirmed=True)
+        self.assertTrue(res_sent["success"])
+        self.assertEqual(res_sent["message"], "Message sent.")
+
 if __name__ == "__main__":
     unittest.main()
