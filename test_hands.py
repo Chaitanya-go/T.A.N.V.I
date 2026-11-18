@@ -194,5 +194,26 @@ class TestHandsModule(unittest.TestCase):
         self.assertTrue(res_sent["success"])
         self.assertEqual(res_sent["message"], "Message sent.")
 
+    def test_15_whatsapp_draft_safety(self):
+        """Verify whatsapp_draft opens chat, drafts text without sending, and requires confirmation."""
+        orig_open = self.hands.open_application
+        self.hands.open_application = lambda app: {"success": True, "message": f"Opened {app}"}
+        try:
+            # Unconfirmed: drafts message and holds Enter behind permission gate
+            res = self.hands.execute_action("whatsapp_draft: Parth | Hey bro, are you free?", confirmed=False)
+            self.assertFalse(res["success"])
+            self.assertTrue(res.get("requires_permission"))
+            self.assertEqual(res["target"], "send_message")
+            self.assertEqual(res["param"], "enter")
+            self.assertIn("Parth", res["message"])
+            self.assertIn("drafted", res["message"])
+
+            # Confirmed: presses Enter to send
+            res_conf = self.hands.execute_action("whatsapp_draft: Parth | Hey bro, are you free?", confirmed=True)
+            self.assertTrue(res_conf["success"])
+            self.assertIn("Message sent", res_conf["message"])
+        finally:
+            self.hands.open_application = orig_open
+
 if __name__ == "__main__":
     unittest.main()

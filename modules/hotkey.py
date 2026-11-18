@@ -37,11 +37,10 @@ class HotkeyDetector:
         return tone.astype(np.float32)
 
     def play_start_chime(self):
-        """Plays a subtle tone indicating TANVI is awake and listening."""
+        """Plays a subtle tone indicating TANVI is awake and listening (non-blocking)."""
         if self.feedback_chimes:
             try:
                 sd.play(self._start_chime, samplerate=self.sample_rate)
-                sd.wait()
             except Exception as e:
                 logger.debug(f"Could not play start chime: {e}")
 

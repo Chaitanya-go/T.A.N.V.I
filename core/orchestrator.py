@@ -59,10 +59,11 @@ class TanviOrchestrator:
         stt_conf = self.config["stt"]
         self.stt = SpeechToText(
             api_key=stt_conf.get("api_key", ""),
-            model_size=stt_conf["model"],
-            language=stt_conf["language"],
-            silence_threshold=stt_conf["silence_threshold"],
-            max_recording_seconds=stt_conf["max_recording_seconds"]
+            model_size=stt_conf.get("model", "whisper-large-v3"),
+            language=stt_conf.get("language", "en"),
+            silence_threshold=stt_conf.get("silence_threshold", 0.015),
+            max_recording_seconds=stt_conf.get("max_recording_seconds", 30),
+            prompt_context=stt_conf.get("prompt_context", None)
         )
         
         # 3. LLM (Brain)

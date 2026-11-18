@@ -889,6 +889,57 @@ class DesktopController:
             logger.error(f"Error pressing hotkey '{keys}': {e}")
             return {"success": False, "message": f"Hotkey failed: {e}"}
 
+    def whatsapp_draft(self, param: str, confirmed: bool = False) -> dict:
+        """
+        Reliably navigates WhatsApp to search for a recipient, opens their chat,
+        and drafts the message into the active text box WITHOUT sending it.
+        Format: "recipient | message" or "recipient: message"
+        """
+        parts = [p.strip() for p in re.split(r'[|:]', param, maxsplit=1)]
+        if len(parts) < 2:
+            contact = ""
+            message = param.strip()
+        else:
+            contact = parts[0]
+            message = parts[1]
+
+        if not confirmed:
+            logger.info(f"📱 Navigating WhatsApp to draft message for '{contact}'...")
+            # 1. Bring WhatsApp to foreground
+            self.open_application("WhatsApp")
+            time.sleep(0.4)
+
+            # 2. If contact is specified, search and open their chat
+            if contact:
+                # Ctrl+F to focus the WhatsApp search bar
+                self.press_hotkey("ctrl+f")
+                time.sleep(0.2)
+                # Type the contact name into search
+                self.type_text(contact, press_enter=False)
+                time.sleep(0.4)
+                # Press Enter to open the top matched chat and focus the message input field
+                self._press_key(VK_RETURN)
+                time.sleep(0.3)
+
+            # 3. Type the draft message into the active message input box
+            if message:
+                self.type_text(message, press_enter=False)
+                logger.info(f"✍️ Drafted message in WhatsApp: '{message}'")
+
+            target_label = contact if contact else "recipient"
+            return {
+                "success": False,
+                "requires_permission": True,
+                "action_type": "hotkey",
+                "target": "send_message",
+                "param": "enter",
+                "message": f"I've opened {target_label}'s chat and drafted that message for you. Please check your screen—shall I hit send?"
+            }
+        else:
+            self._press_key(VK_RETURN)
+            logger.info("⌨️ Confirmed send in WhatsApp: pressed Enter.")
+            return {"success": True, "message": "Message sent on WhatsApp."}
+
     # ─────────────────────── 8. URL / Web Search Opener ────────────────────
     def open_url(self, url: str = None, search_query: str = None) -> dict:
         """Opens a URL or performs a Google search."""
@@ -1188,6 +1239,9 @@ class DesktopController:
 
         elif action_type in ("hotkey", "press_key", "key"):
             return self.press_hotkey(param)
+
+        elif action_type in ("whatsapp_draft", "whatsapp_message", "whatsapp_send", "whatsapp"):
+            return self.whatsapp_draft(param, confirmed=confirmed)
 
         elif action_type == "open_url":
             return self.open_url(url=param)

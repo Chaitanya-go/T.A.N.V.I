@@ -9,18 +9,22 @@ import io
 logger = logging.getLogger(__name__)
 
 class SpeechToText:
-    def __init__(self, api_key: str, model_size="whisper-large-v3-turbo", language="en", silence_threshold=0.015, max_recording_seconds=30):
+    def __init__(self, api_key: str, model_size="whisper-large-v3", language="en", silence_threshold=0.015, max_recording_seconds=30, prompt_context=None):
         self.api_key = api_key
         self.model_size = model_size
         self.language = language
         self.silence_threshold = silence_threshold
         self.max_recording_seconds = max_recording_seconds
         self.sample_rate = 16000
+        self.prompt_context = prompt_context or (
+            "T.A.N.V.I., Tanvi, Chaitanya, Parth, Parth1, Tanvir Ranade, WhatsApp, "
+            "How are you doing, message, chat, video call, dinner, bro, desktop, screen, timer."
+        )
         
         if not self.api_key:
             logger.error("No Groq API key found! STT will fail.")
         else:
-            logger.info(f"Loaded Groq Cloud STT (Model: {model_size})")
+            logger.info(f"Loaded Groq Cloud STT (Model: {model_size}) with Vocabulary Conditioning")
 
     def record_audio(self, silence_duration=1.5):
         """
@@ -161,15 +165,20 @@ class SpeechToText:
         wav_io.seek(0)
         
         try:
+            data_payload = {
+                "model": self.model_size,
+                "language": self.language,
+                "temperature": 0.0
+            }
+            if self.prompt_context:
+                data_payload["prompt"] = self.prompt_context
+
             # Send the WAV file directly to Groq
             response = requests.post(
                 "https://api.groq.com/openai/v1/audio/transcriptions",
                 headers={"Authorization": f"Bearer {self.api_key}"},
                 files={"file": ("audio.wav", wav_io, "audio/wav")},
-                data={
-                    "model": self.model_size,
-                    "language": self.language
-                },
+                data=data_payload,
                 timeout=10
             )
             response.raise_for_status()
