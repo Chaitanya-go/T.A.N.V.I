@@ -3,6 +3,8 @@ import ctypes
 import os
 import threading
 import queue
+import time
+import tempfile
 from utils.logger import get_logger
 
 try:
@@ -57,6 +59,7 @@ class TextToSpeech:
 
         self.audio_queue = queue.Queue()
         self.stop_requested = threading.Event()
+        self.is_busy = False
         self.is_playing = False
         self.current_alias = None
         self.current_sentence = None
@@ -65,12 +68,18 @@ class TextToSpeech:
         self.play_thread = threading.Thread(target=self._play_worker, daemon=True)
         self.play_thread.start()
 
+    @property
+    def is_active(self) -> bool:
+        """Returns True if the TTS system is synthesizing, playing, or has pending items."""
+        return self.is_busy or self.is_playing or not self.audio_queue.empty()
+
     def reset_turn_tracking(self):
         """Resets tracking of spoken sentences for a new conversation turn."""
         self.stop_requested.clear()
         self.spoken_sentences = []
         self.current_sentence = None
         self.is_playing = False
+        self.is_busy = False
 
     def interrupt(self) -> dict:
         """
@@ -79,9 +88,8 @@ class TextToSpeech:
         """
         self.stop_requested.set()
         mci = ctypes.windll.winmm.mciSendStringW
-        if self.current_alias:
-            mci(f'stop {self.current_alias}', None, 0, None)
-            mci(f'close {self.current_alias}', None, 0, None)
+        mci('stop all', None, 0, None)
+        mci('close all', None, 0, None)
             
         unspoken = []
         while not self.audio_queue.empty():
@@ -94,6 +102,8 @@ class TextToSpeech:
                 break
                 
         self.is_playing = False
+        self.is_busy = False
+        self.current_alias = None
         res = {
             'spoken': list(self.spoken_sentences),
             'interrupted_during': self.current_sentence,
@@ -109,6 +119,7 @@ class TextToSpeech:
         
         mci = ctypes.windll.winmm.mciSendStringW
         status_buf = ctypes.create_unicode_buffer(64)
+        temp_dir = tempfile.gettempdir()
         counter = 0
         
         while True:
@@ -121,10 +132,12 @@ class TextToSpeech:
                 self.audio_queue.task_done()
                 continue
                 
+            self.is_busy = True
+            output_file = None
             try:
                 counter += 1
-                output_file = os.path.abspath(f"temp_tts_{counter}.mp3")
-                alias = f"media_{counter}"
+                output_file = os.path.join(temp_dir, f"tanvi_tts_{os.getpid()}_{counter}.mp3")
+                alias = f"tanvi_media_{os.getpid()}_{counter}"
                 self.current_sentence = text
                 
                 # Synthesize using active provider
@@ -134,7 +147,6 @@ class TextToSpeech:
                     self._synthesize_edge(text, output_file, loop)
                 
                 if self.stop_requested.is_set():
-                    if os.path.exists(output_file): os.remove(output_file)
                     self.audio_queue.task_done()
                     continue
 
@@ -161,17 +173,24 @@ class TextToSpeech:
                 
                 self.is_playing = False
                 self.current_alias = None
-                
-                # Cleanup temp file
-                if os.path.exists(output_file):
-                    os.remove(output_file)
                     
             except Exception as e:
                 logger.error(f"Error during audio playback: {e}")
+                try:
+                    mci('stop all', None, 0, None)
+                    mci('close all', None, 0, None)
+                except Exception:
+                    pass
                 self.is_playing = False
                 self.current_alias = None
                 
             finally:
+                self.is_busy = False
+                if output_file and os.path.exists(output_file):
+                    try:
+                        os.remove(output_file)
+                    except Exception:
+                        pass
                 self.audio_queue.task_done()
         
         loop.close()
@@ -224,6 +243,8 @@ class TextToSpeech:
     def wait_until_finished(self):
         """Block until all queued text has been spoken."""
         self.audio_queue.join()
+        while self.is_active:
+            time.sleep(0.01)
 
     def stop(self):
         """Stop the TTS engine."""

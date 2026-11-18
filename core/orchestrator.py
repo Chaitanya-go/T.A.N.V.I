@@ -325,93 +325,94 @@ class TanviOrchestrator:
                     
                     # === End of LLM stream for this iteration ===
                     
-                    # Check if the LLM used any tools
-                    search_match = re.search(r'<SEARCH>(.*?)</SEARCH>', full_response, re.IGNORECASE | re.DOTALL)
-                    memory_match = re.search(r'<MEMORY>(.*?)</MEMORY>', full_response, re.IGNORECASE | re.DOTALL)
-                    screen_match = re.search(r'<SCREEN>(.*?)</SCREEN>', full_response, re.IGNORECASE | re.DOTALL)
-                    speed_match = re.search(r'<SPEED>(.*?)</SPEED>', full_response, re.IGNORECASE | re.DOTALL)
-                    
-                    if speed_match:
-                        val = speed_match.group(1).strip().lower()
-                        new_speed = self.tts.speed
-                        if any(w in val for w in ["fast", "quick", "increase", "speed up", "faster"]):
-                            new_speed = min(1.75, self.tts.speed + 0.15)
-                        elif any(w in val for w in ["slow", "decrease", "reduce", "slow down", "slower"]):
-                            new_speed = max(0.7, self.tts.speed - 0.15)
-                        elif any(w in val for w in ["normal", "default", "reset"]):
-                            new_speed = 1.05
-                        else:
-                            try:
-                                nums = re.findall(r"[\d.]+", val)
-                                if nums:
-                                    new_speed = float(nums[0])
-                            except Exception:
-                                pass
-                        self.tts.set_speed(new_speed)
-                    
-                    if search_match:
-                        search_query = search_match.group(1).strip()
-                        logger.info(f"🔍 AI initiated web search: '{search_query}'")
-                        audio_q.put("Let me check the web for that.")
-                        audio_q.put(None)  # Close the TTS thread
-                        tts_thread.join()
-                        self.tts.wait_until_finished()
+                    if not interrupted:
+                        # Check if the LLM used any tools
+                        search_match = re.search(r'<SEARCH>(.*?)</SEARCH>', full_response, re.IGNORECASE | re.DOTALL)
+                        memory_match = re.search(r'<MEMORY>(.*?)</MEMORY>', full_response, re.IGNORECASE | re.DOTALL)
+                        screen_match = re.search(r'<SCREEN>(.*?)</SCREEN>', full_response, re.IGNORECASE | re.DOTALL)
+                        speed_match = re.search(r'<SPEED>(.*?)</SPEED>', full_response, re.IGNORECASE | re.DOTALL)
                         
-                        # Execute the search and feed results back in
-                        web_results = self.web_searcher.search(search_query)
-                        if len(web_results) > 4000:
-                            web_results = web_results[:4000] + "... [truncated]"
-                        llm_prompt = (
-                            f"System Note: Web Search Results for '{search_query}':\n\n{web_results}\n\n"
-                            f"[CRITICAL ACCURACY & GROUNDING INSTRUCTIONS]\n"
-                            f"1. You are answering the user directly in voice speech.\n"
-                            f"2. Base your response STRICTLY on the verified search results provided above.\n"
-                            f"3. NEVER fabricate, hallucinate, or recall names, contestants, or events from older seasons or past years that are not in the results.\n"
-                            f"4. If the search results do not explicitly contain an exact answer, state honestly what is currently reported in the news and that further details are not confirmed yet.\n"
-                            f"5. Answer thoroughly, naturally, and conversationally so the user gets a complete, satisfying explanation without cutting important details short. Speak in smooth sentences without visual markdown bullet points or asterisks. Do NOT output tool tags."
-                        )
-                        agent_loop = True
-                        audio_was_spoken = False  # Reset for the answer turn
-                        continue  # Re-enter the while loop
-                    
-                    if screen_match:
-                        visual_focus = screen_match.group(1).strip()
-                        logger.info(f"👁️ AI requested screen inspection: '{visual_focus}'")
-                        audio_q.put("Let me take a look at your screen.")
-                        audio_q.put(None)
-                        tts_thread.join()
-                        self.tts.wait_until_finished()
+                        if speed_match:
+                            val = speed_match.group(1).strip().lower()
+                            new_speed = self.tts.speed
+                            if any(w in val for w in ["fast", "quick", "increase", "speed up", "faster"]):
+                                new_speed = min(1.75, self.tts.speed + 0.15)
+                            elif any(w in val for w in ["slow", "decrease", "reduce", "slow down", "slower"]):
+                                new_speed = max(0.7, self.tts.speed - 0.15)
+                            elif any(w in val for w in ["normal", "default", "reset"]):
+                                new_speed = 1.05
+                            else:
+                                try:
+                                    nums = re.findall(r"[\d.]+", val)
+                                    if nums:
+                                        new_speed = float(nums[0])
+                                except Exception:
+                                    pass
+                            self.tts.set_speed(new_speed)
                         
-                        active_image = self.vision.capture_screen()
-                        llm_prompt = (
-                            f"System Note: A fresh screenshot of the user's screen has been captured and attached.\n"
-                            f"Now answer the user's request: '{user_text}'. Visual focus: {visual_focus}."
-                        )
-                        agent_loop = True
-                        audio_was_spoken = False
-                        continue
-                    
-                    if memory_match:
-                        fact = memory_match.group(1).strip()
-                        logger.info(f"🧠 AI initiated memory save: '{fact}'")
-                        self.memory.save_memory(fact)
-                    
-                    # Flush any remaining text sitting in the sentence buffer
-                    if sentence_buffer.strip():
-                        clean = self._clean_for_speech(sentence_buffer)
-                        if clean and not in_code_block:
-                            audio_q.put(clean)
-                            audio_was_spoken = True
-                    
-                    # Safety net: if memory was saved but nothing was spoken, give verbal feedback
-                    if memory_match and not audio_was_spoken:
-                        audio_q.put("Got it, I'll remember that.")
+                        if search_match:
+                            search_query = search_match.group(1).strip()
+                            logger.info(f"🔍 AI initiated web search: '{search_query}'")
+                            audio_q.put("Let me check the web for that.")
+                            audio_q.put(None)  # Close the TTS thread
+                            tts_thread.join()
+                            self.tts.wait_until_finished()
+                            
+                            # Execute the search and feed results back in
+                            web_results = self.web_searcher.search(search_query)
+                            if len(web_results) > 4000:
+                                web_results = web_results[:4000] + "... [truncated]"
+                            llm_prompt = (
+                                f"System Note: Web Search Results for '{search_query}':\n\n{web_results}\n\n"
+                                f"[CRITICAL ACCURACY & GROUNDING INSTRUCTIONS]\n"
+                                f"1. You are answering the user directly in voice speech.\n"
+                                f"2. Base your response STRICTLY on the verified search results provided above.\n"
+                                f"3. NEVER fabricate, hallucinate, or recall names, contestants, or events from older seasons or past years that are not in the results.\n"
+                                f"4. If the search results do not explicitly contain an exact answer, state honestly what is currently reported in the news and that further details are not confirmed yet.\n"
+                                f"5. Answer thoroughly, naturally, and conversationally so the user gets a complete, satisfying explanation without cutting important details short. Speak in smooth sentences without visual markdown bullet points or asterisks. Do NOT output tool tags."
+                            )
+                            agent_loop = True
+                            audio_was_spoken = False  # Reset for the answer turn
+                            continue  # Re-enter the while loop
+                        
+                        if screen_match:
+                            visual_focus = screen_match.group(1).strip()
+                            logger.info(f"👁️ AI requested screen inspection: '{visual_focus}'")
+                            audio_q.put("Let me take a look at your screen.")
+                            audio_q.put(None)
+                            tts_thread.join()
+                            self.tts.wait_until_finished()
+                            
+                            active_image = self.vision.capture_screen()
+                            llm_prompt = (
+                                f"System Note: A fresh screenshot of the user's screen has been captured and attached.\n"
+                                f"Now answer the user's request: '{user_text}'. Visual focus: {visual_focus}."
+                            )
+                            agent_loop = True
+                            audio_was_spoken = False
+                            continue
+                        
+                        if memory_match:
+                            fact = memory_match.group(1).strip()
+                            logger.info(f"🧠 AI initiated memory save: '{fact}'")
+                            self.memory.save_memory(fact)
+                        
+                        # Flush any remaining text sitting in the sentence buffer
+                        if sentence_buffer.strip():
+                            clean = self._clean_for_speech(sentence_buffer)
+                            if clean and not in_code_block:
+                                audio_q.put(clean)
+                                audio_was_spoken = True
+                        
+                        # Safety net: if memory was saved but nothing was spoken, give verbal feedback
+                        if memory_match and not audio_was_spoken:
+                            audio_q.put("Got it, I'll remember that.")
                     
                     # Close audio_q feeder
                     audio_q.put(None)
                     
                     # While speech is playing or queue is not empty, poll for user barge-in ([CTRL+ALT])
-                    while not interrupted and (self.tts.is_playing or not self.tts.audio_queue.empty() or not audio_q.empty()):
+                    while not interrupted and (self.tts.is_active or not audio_q.empty()):
                         if self.hotkey.is_pressed():
                             logger.info("⚡ User held [CTRL+ALT] while TANVI was speaking! Triggering instant interruption...")
                             interrupted = True
