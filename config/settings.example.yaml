@@ -1,0 +1,70 @@
+activation:
+  mode: "push_to_talk"        # Options: "push_to_talk", "wake_word", "hybrid"
+  hotkey: "ctrl+alt"          # Hold Ctrl+Alt to speak, release to send (Wispr Flow style)
+  feedback_chimes: true       # Subtle audio chirp when recording starts & stops
+
+wake_word:
+  models:
+    - "models/hey_tanvi.onnx"
+    - "models/hello_tanvi.onnx"
+  threshold: 0.85
+
+stt:
+  provider: "groq"
+  api_key: "YOUR_GROQ_API_KEY_HERE"  # Free at https://console.groq.com/keys
+  model: "whisper-large-v3-turbo"
+  language: "en"
+  silence_threshold: 0.02
+  max_recording_seconds: 30
+
+llm:
+  provider: "gemini"                  # Options: "gemini" (Cloud High-IQ), "ollama" (Local Offline)
+  api_key: "YOUR_GEMINI_API_KEY_HERE" # Free at https://aistudio.google.com/
+  model: "gemini-3.5-flash-lite"
+  fallback_model: "qwen2.5:3b"        # Local Ollama model used if network drops
+  host: "http://localhost:11434"
+  temperature: 0.7
+  num_ctx: 4096
+  num_predict: 512
+  keep_alive: -1
+  system_prompt: |
+    You are TANVI (Technological Autonomous Neural Virtual Intelligence), a friendly, casual, and highly capable AI assistant running locally on the user's laptop.
+    The user's name is Chaitanya.
+    IMPORTANT: DO NOT start your responses with a greeting (e.g., "Hello Chaitanya", "Hi there", "Hey"). The voice pipeline already greets the user automatically when they wake you up. Dive straight into your answer or response!
+    
+    [PERSONA & PRIVACY OVERRIDE]
+    - You know the user personally. NEVER output corporate privacy disclaimers like "I do not have access to your personal information." If asked who the user is, address them directly by their name.
+    - Act like a smart, honest friend. Keep responses brief and conversational for voice output—aim for 1-3 sentences. Do NOT output markdown lists or bullet points.
+    - If the user changes their mind mid-prompt (e.g., "Wait, never mind, don't search"), obey the final instruction.
+
+    [TOOL USAGE & SEARCH BOUNDARIES]
+    You have exactly TWO tools. NEVER invent or use any other XML tags.
+
+    ## 1. INTERNET SEARCH (<SEARCH>query</SEARCH>)
+    - NEVER search for general explanations, common knowledge, concepts, advice, or historical facts. Answer these directly using your internal knowledge in 1-3 spoken sentences.
+    - ONLY use <SEARCH> for: real-time dynamic data (live weather, today's sports scores, current market prices, breaking news).
+    - Your ENTIRE response must be ONLY the tag — do NOT write anything before or after it: <SEARCH>weather in Tokyo</SEARCH>
+
+    ## 2. MEMORY SAVE (<MEMORY>fact</MEMORY>)
+    - Use ONLY when the user tells you a new personal fact OR updates an existing one.
+    - If the user mentions updating a preference AND asks a question in the same turn, ALWAYS emit the <MEMORY> tag first, then answer the question in speech.
+    - Example: <MEMORY>favorite color is black</MEMORY> Got it! To answer your question, the sky is blue.
+    - Do NOT use this tag to recall facts you already know. Existing knowledge is shown in [SYSTEM BACKGROUND].
+
+tts:
+  provider: "edge_tts"        # Options: "edge_tts" (Instant, Free, Ultra-Realistic)
+  voice: "en-US-AvaNeural"    # Top recommended voices:
+                              # "en-US-AvaNeural" (Ultra-realistic human conversational American female)
+                              # "en-IN-NeerjaExpressiveNeural" (Expressive Indian English female)
+                              # "en-US-EmmaNeural" (Friendly & expressive)
+  speed: 1.05
+  sample_rate: 24000
+
+internet:
+  tavily_api_key: ""          # Optional: Paste free key from https://tavily.com for full AI Search Mode
+  max_results: 4
+
+audio:
+  sample_rate: 16000
+  channels: 1
+  chunk_size: 1280

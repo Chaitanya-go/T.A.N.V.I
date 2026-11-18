@@ -1,0 +1,371 @@
+import sys
+import os
+import yaml
+import re
+import datetime
+import random
+import threading
+import queue
+import time
+import sounddevice as sd
+from utils.logger import get_logger
+from modules.wake_word import WakeWordDetector
+from modules.hotkey import HotkeyDetector
+from modules.stt import SpeechToText
+from modules.llm import LLMClient
+from modules.tts import TextToSpeech
+from modules.internet import WebSearcher
+from modules.memory import MemoryManager
+
+logger = get_logger("Orchestrator")
+
+
+class TanviOrchestrator:
+    def __init__(self):
+        logger.info("Initializing T.A.N.V.I. Core Systems...")
+        
+        # Load unified configuration
+        with open("config/settings.yaml", "r") as f:
+            self.config = yaml.safe_load(f)
+            
+        # Activation Configuration (Wispr Flow style Push-to-Talk or Wake Word)
+        self.act_conf = self.config.get("activation", {
+            "mode": "push_to_talk",
+            "hotkey": "ctrl+alt",
+            "feedback_chimes": True
+        })
+        self.activation_mode = self.act_conf.get("mode", "push_to_talk")
+        
+        # Hotkey Detector
+        self.hotkey = HotkeyDetector(
+            key_combination=self.act_conf.get("hotkey", "ctrl+alt"),
+            feedback_chimes=self.act_conf.get("feedback_chimes", True),
+            sample_rate=self.config.get("audio", {}).get("sample_rate", 16000)
+        )
+        
+        # 1. Wake Word (Ears) - only loaded if wake word mode is active
+        if self.activation_mode in ("wake_word", "hybrid"):
+            ww_conf = self.config.get("wake_word", {})
+            self.wake_word = WakeWordDetector(
+                model_paths=ww_conf.get("models", []),
+                threshold=ww_conf.get("threshold", 0.85)
+            )
+        else:
+            self.wake_word = None
+        
+        # 2. STT (Transcription)
+        stt_conf = self.config["stt"]
+        self.stt = SpeechToText(
+            api_key=stt_conf.get("api_key", ""),
+            model_size=stt_conf["model"],
+            language=stt_conf["language"],
+            silence_threshold=stt_conf["silence_threshold"],
+            max_recording_seconds=stt_conf["max_recording_seconds"]
+        )
+        
+        # 3. LLM (Brain)
+        llm_conf = self.config["llm"]
+        options = {
+            "temperature": llm_conf["temperature"],
+            "num_ctx": llm_conf["num_ctx"],
+            "num_predict": llm_conf["num_predict"]
+        }
+        self.llm = LLMClient(
+            model_name=llm_conf["model"],
+            system_prompt=llm_conf["system_prompt"],
+            options=options,
+            provider=llm_conf.get("provider", "gemini"),
+            api_key=llm_conf.get("api_key", ""),
+            fallback_model=llm_conf.get("fallback_model", "qwen2.5:3b")
+        )
+        
+        # 4. TTS (Voice)
+        tts_conf = self.config["tts"]
+        self.tts = TextToSpeech(
+            provider=tts_conf.get("provider", "edge_tts"),
+            voice=tts_conf.get("voice", "en-US-AvaNeural"),
+            speed=tts_conf.get("speed", 1.05),
+            credentials_file=tts_conf.get("credentials_file", "config/gcp_credentials.json")
+        )
+        
+        # 5. Internet (Web Search)
+        internet_conf = self.config.get("internet", {})
+        self.web_searcher = WebSearcher(
+            tavily_api_key=internet_conf.get("tavily_api_key", ""),
+            max_results=internet_conf.get("max_results", 4)
+        )
+        
+        # 6. Memory (Storage)
+        self.memory = MemoryManager()
+        
+        logger.info("All systems online and ready.")
+
+    # ------------------------------------------------------------------
+    # Helper methods for clean speech output and history management
+    # ------------------------------------------------------------------
+
+    def _clean_for_speech(self, text):
+        """Strips all XML tool tags and their content, cleans markdown, returns speakable text."""
+        # Strip complete tag pairs first (e.g. <MEMORY>...</MEMORY>, <CHECK_MEMORY>...</CHECK_MEMORY>)
+        cleaned = re.sub(r'<(\w+)[^>]*>.*?</\1>', '', text, flags=re.DOTALL)
+        # Strip any remaining isolated/lone tags (e.g. a stray <SEARCH> or </MEMORY>)
+        cleaned = re.sub(r'</?[^>]+>', '', cleaned)
+        # Strip markdown backticks
+        cleaned = cleaned.replace("`", "")
+        return cleaned.strip()
+
+    def _has_unclosed_tag(self, text):
+        """Returns True if there's an opening '<' without a matching '>' (tag still streaming in)."""
+        stripped = re.sub(r'<[^>]+>', '', text)
+        return '<' in stripped
+
+    def _cleanup_history(self):
+        """Remove intermediate search tool calls and web result blobs from conversation history
+        to keep the context window clean and fast for the LLM."""
+        cleaned = [self.llm.history[0]]  # Always keep the system prompt
+        i = 1
+        while i < len(self.llm.history):
+            msg = self.llm.history[i]
+            content = msg.get('content', '')
+            
+            # Skip assistant messages that were pure tool calls (only contained tags, no real text)
+            if msg['role'] == 'assistant' and re.search(r'<SEARCH>.*?</SEARCH>', content, re.DOTALL):
+                real_text = self._clean_for_speech(content)
+                if not real_text:
+                    # Pure tool call — skip it AND the following search-results message
+                    i += 1
+                    if i < len(self.llm.history) and 'Web Search Results' in self.llm.history[i].get('content', ''):
+                        i += 1
+                    continue
+            
+            # Skip injected system-note search results from user role
+            if msg['role'] == 'user' and content.lstrip().startswith('System Note:'):
+                i += 1
+                continue
+
+            # For kept assistant messages, strip any leftover tags (e.g. <MEMORY>...</MEMORY>)
+            if msg['role'] == 'assistant':
+                msg = dict(msg)  # shallow copy so we don't mutate the original
+                msg['content'] = self._clean_for_speech(content) or content
+
+            cleaned.append(msg)
+            i += 1
+        
+        self.llm.history = cleaned
+
+    # ------------------------------------------------------------------
+    # Main run loop
+    # ------------------------------------------------------------------
+
+    def run(self):
+        """Main Event-Driven State Machine"""
+        try:
+            while True:
+                user_text = ""
+                
+                # ==========================================
+                # STATE 1 & 2: WAKE & RECORD SPEECH
+                # ==========================================
+                if self.activation_mode == "push_to_talk":
+                    combo_name = self.hotkey.key_combination.upper()
+                    logger.info(f"\n[STATE: READY] Hold [{combo_name}] to talk (release to send)...")
+                    if not self.hotkey.wait_for_press():
+                        break  # Interrupted (Ctrl+C)
+                        
+                    # Play immediate start chirp
+                    self.hotkey.play_start_chime()
+                    logger.info(f"[STATE: RECORDING] Listening while [{combo_name}] is held...")
+                    
+                    # Record while the key combination is held down
+                    audio = self.stt.record_push_to_talk(self.hotkey.is_pressed)
+                    
+                    # Play immediate stop chirp
+                    self.hotkey.play_stop_chime()
+                    
+                    if len(audio) == 0:
+                        logger.debug("Empty or micro-tap audio. Waiting again...")
+                        continue
+                        
+                    logger.info("[STATE: TRANSCRIBING] Transcribing speech...")
+                    user_text = self.stt.transcribe(audio)
+
+                elif self.activation_mode == "wake_word":
+                    logger.info("\n[STATE: LISTENING] Waiting for wake word...")
+                    ww_detected = self.wake_word.listen_for_wake_word()
+                    
+                    if not ww_detected:
+                        break  # User pressed Ctrl+C
+
+                    short_greetings = ["Yes?", "I'm here.", "Listening.", "Go ahead."]
+                    greeting = random.choice(short_greetings)
+                    
+                    logger.info(f"\n[STATE: RECORDING] '{ww_detected}' detected! Acknowledging user...")
+                    self.tts.speak(greeting)
+                    self.tts.wait_until_finished()
+                    time.sleep(0.2)
+                    user_text = self.stt.listen_and_transcribe()
+
+                else: # Default fallback to push_to_talk
+                    combo_name = self.hotkey.key_combination.upper()
+                    logger.info(f"\n[STATE: READY] Hold [{combo_name}] to talk...")
+                    if not self.hotkey.wait_for_press():
+                        break
+                    self.hotkey.play_start_chime()
+                    audio = self.stt.record_push_to_talk(self.hotkey.is_pressed)
+                    self.hotkey.play_stop_chime()
+                    if len(audio) == 0:
+                        continue
+                    user_text = self.stt.transcribe(audio)
+
+                if not user_text.strip():
+                    logger.warning("Did not catch any speech. Returning to ready.")
+                    continue
+                    
+                logger.info(f"User asked: '{user_text}'")
+                
+                # ==========================================
+                # STATE 3: THINKING & SPEAKING (Agentic Loop)
+                # ==========================================
+                llm_prompt = user_text
+                agent_loop = True
+                audio_was_spoken = False  # Track if she actually said anything
+                
+                # Cache the memory search ONCE per user turn (avoids redundant embedding on re-prompts)
+                cached_memory = self.memory.search_memory(user_text)
+                
+                while agent_loop:
+                    agent_loop = False  # Exit loop unless a tool triggers re-prompt
+                    
+                    # --- Inject time & memory into the system prompt (not the user message!) ---
+                    now = datetime.datetime.now()
+                    system_bg = f"Current System Time: {now.strftime('%I:%M %p')} | Date: {now.strftime('%A, %B %d, %Y')}"
+                    
+                    # Overwrite history[0] from the clean base each time
+                    full_system_context = f"{self.llm.system_prompt}\n\n[SYSTEM BACKGROUND]\n{system_bg}"
+                    if cached_memory:
+                        full_system_context += f"\n\n[RELEVANT USER MEMORIES]\n{cached_memory}"
+                        
+                    if self.llm.history and self.llm.history[0]['role'] == 'system':
+                        self.llm.history[0]['content'] = full_system_context
+                    
+                    # --- Set up a background TTS worker thread for this turn ---
+                    audio_q = queue.Queue()
+                    
+                    def tts_worker():
+                        while True:
+                            sentence = audio_q.get()
+                            if sentence is None:
+                                break
+                            self.tts.speak(sentence)
+                            audio_q.task_done()
+                    
+                    tts_thread = threading.Thread(target=tts_worker, daemon=True)
+                    tts_thread.start()
+                    
+                    # --- Stream the LLM response token by token ---
+                    sentence_buffer = ""
+                    full_response = ""
+                    in_code_block = False
+                    
+                    for token in self.llm.chat_stream(llm_prompt):
+                        full_response += token
+                        
+                        # Track code blocks by counting triple-backtick occurrences
+                        backtick_count = full_response.count("```")
+                        if backtick_count % 2 != 0 and not in_code_block:
+                            in_code_block = True
+                            audio_q.put("I have generated the code.")
+                            audio_was_spoken = True
+                            sentence_buffer = ""
+                        elif backtick_count % 2 == 0 and in_code_block:
+                            in_code_block = False
+                            sentence_buffer = ""
+                        
+                        if not in_code_block:
+                            sentence_buffer += token
+                            
+                            # Check if the buffer ends with a complete sentence pattern.
+                            # We only flush on punctuation followed by a space, or double newlines (paragraphs).
+                            # We DO NOT flush on single newlines or end-of-string punctuation (unless it's the very last token)
+                            if re.search(r'[.!?]\s+', sentence_buffer) or '\n\n' in sentence_buffer:
+                                # If a tag is still being streamed (unclosed <), wait for it
+                                if self._has_unclosed_tag(sentence_buffer):
+                                    continue
+                                
+                                clean = self._clean_for_speech(sentence_buffer)
+                                if clean:
+                                    audio_q.put(clean)
+                                    audio_was_spoken = True
+                                sentence_buffer = ""
+                    
+                    # === End of LLM stream for this iteration ===
+                    
+                    # Check if the LLM used any tools
+                    search_match = re.search(r'<SEARCH>(.*?)</SEARCH>', full_response, re.IGNORECASE | re.DOTALL)
+                    memory_match = re.search(r'<MEMORY>(.*?)</MEMORY>', full_response, re.IGNORECASE | re.DOTALL)
+                    
+                    if search_match:
+                        search_query = search_match.group(1).strip()
+                        logger.info(f"🔍 AI initiated web search: '{search_query}'")
+                        audio_q.put("Let me check the web for that.")
+                        audio_q.put(None)  # Close the TTS thread
+                        tts_thread.join()
+                        self.tts.wait_until_finished()
+                        
+                        # Execute the search and feed results back in
+                        web_results = self.web_searcher.search(search_query)
+                        if len(web_results) > 4000:
+                            web_results = web_results[:4000] + "... [truncated]"
+                        llm_prompt = (
+                            f"System Note: Web Search Results for '{search_query}':\n\n{web_results}\n\n"
+                            f"[CRITICAL ACCURACY & GROUNDING INSTRUCTIONS]\n"
+                            f"1. You are answering the user directly in voice speech.\n"
+                            f"2. Base your response STRICTLY on the verified search results provided above.\n"
+                            f"3. NEVER fabricate, hallucinate, or recall names, contestants, or events from older seasons or past years that are not in the results.\n"
+                            f"4. If the search results do not explicitly contain an exact answer, state honestly what is currently reported in the news and that further details are not confirmed yet.\n"
+                            f"5. Keep your response natural, conversational, and within 1-3 spoken sentences. Do NOT output tool tags."
+                        )
+                        agent_loop = True
+                        audio_was_spoken = False  # Reset for the answer turn
+                        continue  # Re-enter the while loop
+                    
+                    if memory_match:
+                        fact = memory_match.group(1).strip()
+                        logger.info(f"🧠 AI initiated memory save: '{fact}'")
+                        self.memory.save_memory(fact)
+                    
+                    # Flush any remaining text sitting in the sentence buffer
+                    if sentence_buffer.strip():
+                        clean = self._clean_for_speech(sentence_buffer)
+                        if clean and not in_code_block:
+                            audio_q.put(clean)
+                            audio_was_spoken = True
+                    
+                    # Safety net: if memory was saved but nothing was spoken, give verbal feedback
+                    if memory_match and not audio_was_spoken:
+                        audio_q.put("Got it, I'll remember that.")
+                    
+                    # Wait for all speech to finish
+                    audio_q.put(None)
+                    tts_thread.join()
+                    self.tts.wait_until_finished()
+                
+                # --- Turn complete ---
+                # Clean up stale search blobs and tool-call entries from history
+                self._cleanup_history()
+                
+                logger.info("\n Turn complete. Ready for next query.")
+                
+                # In wake word mode, pause to let room echo die down; in push-to-talk, ready immediately
+                if self.activation_mode == "wake_word":
+                    time.sleep(1.2)
+                else:
+                    time.sleep(0.1)
+                
+        except KeyboardInterrupt:
+            logger.info("\nShutting down T.A.N.V.I. Core...")
+        finally:
+            if self.wake_word:
+                self.wake_word.cleanup()
+            if hasattr(self, 'tts'):
+                self.tts.stop()
