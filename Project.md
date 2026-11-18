@@ -50,6 +50,7 @@ TANVI operates on an **Event-Driven State Machine** within `core/orchestrator.py
 - [x] Web Search overhaul: Real-time Google News RSS + Tavily AI search mode + strict anti-hallucination grounding prompt.
 - [x] Text-to-Speech upgrade to high-fidelity Edge-TTS (`en-US-AvaNeural`) with ₹0 budget (no GCP billing or credit cards needed).
 - [x] Long-Term Memory (Phase 2): `sqlite-vec` + `fastembed` with temporal timestamps.
+- [x] Published project to GitHub: [https://github.com/Chaitanya-go/T.A.N.V.I.git](https://github.com/Chaitanya-go/T.A.N.V.I.git) with protected API keys and clean documentation.
 
 **Pending (Phase 3 - Desktop, Vision & Mobile):**
 - [ ] Document Reader (`modules/documents.py`): Implement `PyMuPDF` and `Docling` for parsing PDFs and Word documents into Markdown.
