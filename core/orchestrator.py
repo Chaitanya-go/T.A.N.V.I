@@ -235,6 +235,7 @@ class TanviOrchestrator:
                 llm_prompt = user_text
                 agent_loop = True
                 audio_was_spoken = False  # Track if she actually said anything
+                self.tts.reset_turn_tracking()
                 
                 # Check for proactive visual intent (e.g. "look at my screen", "what am I looking at")
                 active_image = None
@@ -282,7 +283,12 @@ class TanviOrchestrator:
                     current_image = active_image
                     active_image = None  # Consume image for this iteration
                     
+                    interrupted = False
                     for token in self.llm.chat_stream(llm_prompt, image_bytes=current_image):
+                        if self.hotkey.is_pressed():
+                            logger.info("⚡ User held [CTRL+ALT] while TANVI was responding! Triggering barge-in...")
+                            interrupted = True
+                            break
                         full_response += token
                         
                         # Track code blocks by counting triple-backtick occurrences
@@ -401,10 +407,74 @@ class TanviOrchestrator:
                     if memory_match and not audio_was_spoken:
                         audio_q.put("Got it, I'll remember that.")
                     
-                    # Wait for all speech to finish
+                    # Close audio_q feeder
                     audio_q.put(None)
-                    tts_thread.join()
-                    self.tts.wait_until_finished()
+                    
+                    # While speech is playing or queue is not empty, poll for user barge-in ([CTRL+ALT])
+                    while not interrupted and (self.tts.is_playing or not self.tts.audio_queue.empty() or not audio_q.empty()):
+                        if self.hotkey.is_pressed():
+                            logger.info("⚡ User held [CTRL+ALT] while TANVI was speaking! Triggering instant interruption...")
+                            interrupted = True
+                            break
+                        time.sleep(0.02)
+                        
+                    if interrupted:
+                        # 1. Instantly silence audio in <5ms
+                        int_data = self.tts.interrupt()
+                        
+                        # 2. Drain any leftover items in audio_q
+                        while not audio_q.empty():
+                            try:
+                                item = audio_q.get_nowait()
+                                if item and item not in int_data['unspoken_remaining']:
+                                    int_data['unspoken_remaining'].append(item)
+                                audio_q.task_done()
+                            except Exception:
+                                break
+                                
+                        tts_thread.join(timeout=0.5)
+                        
+                        # 3. Play start chime to confirm listening to user interruption
+                        self.hotkey.play_start_chime()
+                        logger.info("[STATE: INTERRUPTED] Listening to user interruption...")
+                        
+                        # 4. Record user speech while key is held
+                        audio = self.stt.record_push_to_talk(self.hotkey.is_pressed)
+                        self.hotkey.play_stop_chime()
+                        
+                        user_interruption = self.stt.transcribe(audio) if len(audio) > 0 else ""
+                        if user_interruption.strip():
+                            logger.info(f"User interrupted with: '{user_interruption}'")
+                            
+                            spoken_summary = " ".join(int_data.get('spoken', []))
+                            cutoff_sent = int_data.get('interrupted_during') or ""
+                            if cutoff_sent:
+                                spoken_summary += f" [cut off while saying: '{cutoff_sent}']"
+                                
+                            unspoken_summary = " ".join(int_data.get('unspoken_remaining', []))
+                            if not unspoken_summary and sentence_buffer.strip():
+                                unspoken_summary = sentence_buffer.strip()
+                                
+                            llm_prompt = (
+                                f"[USER MID-SPEECH INTERRUPTION & STEERING]\n"
+                                f"You were in the middle of speaking to the user, and they pressed their Hold-to-Talk key to interrupt you.\n\n"
+                                f"What you had already spoken aloud before being interrupted:\n"
+                                f"\"\"\"{spoken_summary}\"\"\"\n\n"
+                                f"What you had prepared but had NOT yet spoken aloud:\n"
+                                f"\"\"\"{unspoken_summary}\"\"\"\n\n"
+                                f"The user interrupted you and said:\n"
+                                f"\"{user_interruption}\"\n\n"
+                                f"[INSTRUCTIONS FOR SEAMLESS CONTINUITY]\n"
+                                f"1. Obey the user's interruption directly (e.g. adjust speed with <SPEED>, change direction, correct facts, or continue reading).\n"
+                                f"2. DO NOT start over from the beginning. Seamlessly resume from the point you were interrupted or address their request.\n"
+                                f"3. Keep your spoken response natural, punchy, and conversational."
+                            )
+                            agent_loop = True
+                            audio_was_spoken = False
+                            continue
+                    else:
+                        tts_thread.join()
+                        self.tts.wait_until_finished()
                 
                 # --- Turn complete ---
                 # Clean up stale search blobs and tool-call entries from history

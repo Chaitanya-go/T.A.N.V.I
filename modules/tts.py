@@ -56,15 +56,59 @@ class TextToSpeech:
             logger.info(f"Neural TTS initialized (Voice: {self.voice}).")
 
         self.audio_queue = queue.Queue()
+        self.stop_requested = threading.Event()
+        self.is_playing = False
+        self.current_alias = None
+        self.current_sentence = None
+        self.spoken_sentences = []
+        
         self.play_thread = threading.Thread(target=self._play_worker, daemon=True)
         self.play_thread.start()
 
+    def reset_turn_tracking(self):
+        """Resets tracking of spoken sentences for a new conversation turn."""
+        self.stop_requested.clear()
+        self.spoken_sentences = []
+        self.current_sentence = None
+        self.is_playing = False
+
+    def interrupt(self) -> dict:
+        """
+        Immediately silences playback in <5ms.
+        Returns a dict of what was spoken, what was in progress, and what remained unplayed.
+        """
+        self.stop_requested.set()
+        mci = ctypes.windll.winmm.mciSendStringW
+        if self.current_alias:
+            mci(f'stop {self.current_alias}', None, 0, None)
+            mci(f'close {self.current_alias}', None, 0, None)
+            
+        unspoken = []
+        while not self.audio_queue.empty():
+            try:
+                item = self.audio_queue.get_nowait()
+                if item is not None and item != "":
+                    unspoken.append(item)
+                self.audio_queue.task_done()
+            except Exception:
+                break
+                
+        self.is_playing = False
+        res = {
+            'spoken': list(self.spoken_sentences),
+            'interrupted_during': self.current_sentence,
+            'unspoken_remaining': unspoken
+        }
+        logger.info(f"🛑 Speech interrupted! Spoken: {len(res['spoken'])} sents, Unspoken: {len(res['unspoken_remaining'])} sents.")
+        return res
+
     def _play_worker(self):
-        """Background thread to synthesize text and play audio via Windows native MCI."""
+        """Background thread to synthesize text and play audio via Windows native MCI with interruptibility."""
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         
         mci = ctypes.windll.winmm.mciSendStringW
+        status_buf = ctypes.create_unicode_buffer(64)
         counter = 0
         
         while True:
@@ -73,10 +117,15 @@ class TextToSpeech:
                 self.audio_queue.task_done()
                 break
                 
+            if self.stop_requested.is_set():
+                self.audio_queue.task_done()
+                continue
+                
             try:
                 counter += 1
                 output_file = os.path.abspath(f"temp_tts_{counter}.mp3")
                 alias = f"media_{counter}"
+                self.current_sentence = text
                 
                 # Synthesize using active provider
                 if self.provider == "gcp" and self.gcp_client:
@@ -84,10 +133,34 @@ class TextToSpeech:
                 else:
                     self._synthesize_edge(text, output_file, loop)
                 
-                # Play using native Windows MCI
+                if self.stop_requested.is_set():
+                    if os.path.exists(output_file): os.remove(output_file)
+                    self.audio_queue.task_done()
+                    continue
+
+                # Play using native Windows MCI asynchronously
+                self.current_alias = alias
+                self.is_playing = True
+                
                 mci(f'open "{output_file}" alias {alias}', None, 0, None)
-                mci(f'play {alias} wait', None, 0, None)
-                mci(f'close {alias}', None, 0, None)
+                mci(f'play {alias}', None, 0, None)
+                
+                # Poll playback progress until finished or interrupted
+                while True:
+                    if self.stop_requested.is_set():
+                        mci(f'stop {alias}', None, 0, None)
+                        mci(f'close {alias}', None, 0, None)
+                        break
+                    mci(f'status {alias} mode', status_buf, 64, None)
+                    if status_buf.value != 'playing':
+                        # Naturally completed
+                        mci(f'close {alias}', None, 0, None)
+                        self.spoken_sentences.append(text)
+                        break
+                    time.sleep(0.02) # 20ms poll
+                
+                self.is_playing = False
+                self.current_alias = None
                 
                 # Cleanup temp file
                 if os.path.exists(output_file):
@@ -95,6 +168,8 @@ class TextToSpeech:
                     
             except Exception as e:
                 logger.error(f"Error during audio playback: {e}")
+                self.is_playing = False
+                self.current_alias = None
                 
             finally:
                 self.audio_queue.task_done()
