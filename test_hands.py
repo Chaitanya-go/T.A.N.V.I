@@ -1,0 +1,169 @@
+"""
+test_hands.py — Comprehensive Unit & Integration Test for DesktopController (Hands)
+Tests path resolution, permission gate, recycle bin safety net, system vitals,
+timer durations, action routing, and application lookup table.
+"""
+
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.append(os.path.abspath(os.path.dirname(__file__)))
+from modules.hands import (
+    DesktopController,
+    send_to_recycle_bin,
+    PROTECTED_ROOT_PATHS,
+    PROTECTED_PROJECT_FILES,
+    APP_LOOKUP
+)
+
+class TestHandsModule(unittest.TestCase):
+
+    def setUp(self):
+        self.hands = DesktopController()
+
+    def test_01_init(self):
+        """Verify DesktopController initializes with active timer dictionary and Win32 handles."""
+        self.assertIsNotNone(self.hands._user32)
+        self.assertEqual(len(self.hands.active_timers), 0)
+
+    def test_02_parse_duration_seconds(self):
+        """Verify duration string parser handles various time formats."""
+        self.assertEqual(self.hands._parse_duration_seconds("10 seconds"), 10)
+        self.assertEqual(self.hands._parse_duration_seconds("5 minutes"), 300)
+        self.assertEqual(self.hands._parse_duration_seconds("1 hour"), 3600)
+        self.assertEqual(self.hands._parse_duration_seconds("1 hour 30 mins"), 5400)
+        self.assertEqual(self.hands._parse_duration_seconds("45s"), 45)
+        self.assertEqual(self.hands._parse_duration_seconds("2m"), 120)
+
+    def test_03_system_vitals(self):
+        """Verify system vitals returns real-time hardware metrics without throwing."""
+        res = self.hands.get_system_vitals()
+        self.assertTrue(res["success"])
+        vitals = res["vitals"]
+        self.assertIn("cpu_percent", vitals)
+        self.assertIn("ram_percent", vitals)
+        self.assertIn("ram_used_gb", vitals)
+        self.assertIn("disk_free_gb", vitals)
+        self.assertTrue(len(res["summary"]) > 10)
+
+    def test_04_resolve_filepath_existing(self):
+        """Verify existing files are resolved to their full absolute path."""
+        res = self.hands.resolve_filepath("main.py")
+        self.assertIsNotNone(res)
+        self.assertTrue(os.path.isabs(res))
+        self.assertTrue(os.path.exists(res))
+
+    def test_05_resolve_filepath_speech_normalization(self):
+        """Verify 'underscore' in speech is converted to '_'."""
+        with tempfile.NamedTemporaryFile(prefix="test_speech_", suffix=".txt", dir=os.getcwd(), delete=False) as f:
+            temp_path = f.name
+        
+        try:
+            basename = os.path.basename(temp_path)
+            # simulate spoken artifact e.g. "test underscore speech"
+            spoken_name = basename.replace("_", " underscore ")
+            resolved = self.hands.resolve_filepath(spoken_name)
+            self.assertIsNotNone(resolved)
+            self.assertEqual(os.path.abspath(resolved).lower(), os.path.abspath(temp_path).lower())
+        finally:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+
+    def test_06_permission_gate_unconfirmed(self):
+        """Verify destructive/sensitive actions require permission when unconfirmed."""
+        # read_file
+        res_read = self.hands.read_file("main.py", confirmed=False)
+        self.assertFalse(res_read["success"])
+        self.assertTrue(res_read.get("requires_permission"))
+
+        # write_file
+        res_write = self.hands.write_file("temp_test.txt | Hello", confirmed=False)
+        self.assertFalse(res_write["success"])
+        self.assertTrue(res_write.get("requires_permission"))
+
+        # delete_file
+        res_del = self.hands.delete_file("main.py", confirmed=False)
+        # Even though main.py is protected, safety shield catches it or permission blocks it
+        self.assertFalse(res_del["success"])
+
+        # run_command
+        res_cmd = self.hands.run_command("dir", confirmed=False)
+        self.assertFalse(res_cmd["success"])
+        self.assertTrue(res_cmd.get("requires_permission"))
+
+    def test_07_safety_shield_protects_core_files(self):
+        """Verify Safety Shield blocks deletion of main.py and project root."""
+        res = self.hands.delete_file("main.py", confirmed=True)
+        self.assertFalse(res["success"])
+        self.assertIn("Safety Shield", res["message"])
+
+        res_root = self.hands.delete_file(os.getcwd(), confirmed=True)
+        self.assertFalse(res_root["success"])
+        self.assertIn("Safety Shield", res_root["message"])
+
+    def test_08_recycle_bin_safety_net(self):
+        """Verify deleting an allowed temporary file moves it to Windows Recycle Bin."""
+        with tempfile.NamedTemporaryFile(prefix="recycle_test_", suffix=".txt", dir=os.getcwd(), delete=False) as f:
+            f.write(b"Safe to delete into recycle bin")
+            temp_path = f.name
+
+        self.assertTrue(os.path.exists(temp_path))
+        
+        # Now execute delete with confirmed=True
+        res = self.hands.delete_file(os.path.basename(temp_path), confirmed=True)
+        self.assertTrue(res["success"])
+        self.assertIn("Recycle Bin", res["message"])
+        # Ensure file is removed from workspace
+        self.assertFalse(os.path.exists(temp_path))
+
+    def test_09_action_router(self):
+        """Verify unified action router executes or blocks correctly."""
+        # System vitals router
+        res = self.hands.execute_action("system_vitals:")
+        self.assertTrue(res["success"])
+
+        # Timer parser
+        res_timer = self.hands.execute_action("timer: 20 seconds")
+        self.assertTrue(res_timer["success"])
+        self.hands.cancel_timer()
+
+        # Command blocked without confirmation
+        res_cmd = self.hands.execute_action("command: dir", confirmed=False)
+        self.assertTrue(res_cmd.get("requires_permission"))
+
+        # Unknown action
+        res_unknown = self.hands.execute_action("unsupported_action: foo")
+        self.assertFalse(res_unknown["success"])
+
+    def test_10_app_lookup_table(self):
+        """Verify standard application lookups exist in APP_LOOKUP."""
+        for app in ["notepad", "explorer", "calc", "calculator", "chrome", "edge", "whatsapp"]:
+            self.assertIn(app, APP_LOOKUP)
+
+    def test_11_desktop_maximize_action(self):
+        """Verify desktop action parser recognizes maximize."""
+        res = self.hands.desktop_action("maximize")
+        self.assertTrue(res["success"])
+        self.assertEqual(res["message"], "Maximized active window.")
+
+    def test_12_gui_click_type_hotkey_routing(self):
+        """Verify click, type, and hotkey actions route correctly."""
+        # Click screen
+        res_click = self.hands.execute_action("click: 100, 100")
+        self.assertTrue(res_click["success"])
+        self.assertIn("Clicked at (100, 100)", res_click["message"])
+
+        # Type text
+        res_type = self.hands.execute_action("type: Hello TANVI")
+        self.assertTrue(res_type["success"])
+        self.assertEqual(res_type["message"], "Typed text.")
+
+        # Hotkey
+        res_hotkey = self.hands.execute_action("hotkey: ctrl+c")
+        self.assertTrue(res_hotkey["success"])
+        self.assertIn("Pressed hotkey ctrl+c", res_hotkey["message"])
+
+if __name__ == "__main__":
+    unittest.main()

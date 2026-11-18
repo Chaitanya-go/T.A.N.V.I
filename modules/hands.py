@@ -43,6 +43,55 @@ VK_MEDIA_PLAY_PAUSE = 0xB3
 KEYEVENTF_KEYUP      = 0x0002
 KEYEVENTF_EXTENDEDKEY = 0x0001
 
+# Mouse and Key Codes for GUI Automation
+MOUSEEVENTF_LEFTDOWN   = 0x0002
+MOUSEEVENTF_LEFTUP     = 0x0004
+MOUSEEVENTF_RIGHTDOWN  = 0x0008
+MOUSEEVENTF_RIGHTUP    = 0x0010
+VK_CONTROL = 0x11
+VK_SHIFT   = 0x10
+VK_MENU    = 0x12  # Alt
+VK_RETURN  = 0x0D
+VK_ESCAPE  = 0x1B
+VK_TAB     = 0x09
+VK_BACK    = 0x08
+VK_SPACE   = 0x20
+
+# 64-bit safe Win32 API signatures for Unicode clipboard operations
+_kernel32 = ctypes.windll.kernel32
+_user32 = ctypes.windll.user32
+_kernel32.GlobalAlloc.restype = ctypes.c_void_p
+_kernel32.GlobalLock.restype = ctypes.c_void_p
+_kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+_kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+_user32.SetClipboardData.restype = ctypes.c_void_p
+_user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+
+def set_clipboard(text: str) -> bool:
+    """Sets unicode string to Windows clipboard (supports full emoji & international characters)."""
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE = 0x0002
+    if not _user32.OpenClipboard(None):
+        return False
+    try:
+        _user32.EmptyClipboard()
+        bytes_data = (text + '\0').encode('utf-16le')
+        h_mem = _kernel32.GlobalAlloc(GMEM_MOVEABLE, len(bytes_data))
+        if not h_mem:
+            return False
+        p_mem = _kernel32.GlobalLock(h_mem)
+        if not p_mem:
+            return False
+        ctypes.memmove(p_mem, bytes_data, len(bytes_data))
+        _kernel32.GlobalUnlock(h_mem)
+        _user32.SetClipboardData(CF_UNICODETEXT, h_mem)
+        return True
+    except Exception as e:
+        logger.error(f"Failed to set clipboard: {e}")
+        return False
+    finally:
+        _user32.CloseClipboard()
+
 # ──────────────────────── Windows Shell Recycle Bin API ─────────────────────
 class SHFILEOPSTRUCTW(ctypes.Structure):
     _fields_ = [
@@ -149,10 +198,12 @@ APP_LOOKUP = {
     "vlc":           ["vlc"],
 
     # System / Utilities
+    "whatsapp":       ["whatsapp:"],
     "file explorer":  ["explorer"],
     "explorer":       ["explorer"],
     "files":          ["explorer"],
     "calculator":     ["calc"],
+    "calc":           ["calc"],
     "settings":       ["ms-settings:"],
     "task manager":   ["taskmgr"],
     "paint":          ["mspaint"],
@@ -599,6 +650,16 @@ class DesktopController:
             logger.info("🖥️ Minimized all windows")
             return {"success": True, "message": "All windows minimized."}
 
+        elif action in ("maximize", "maximize_window", "maximize window"):
+            VK_LWIN, VK_UP = 0x5B, 0x26
+            self._user32.keybd_event(VK_LWIN, 0, 0, 0)
+            self._user32.keybd_event(VK_UP, 0, 0, 0)
+            time.sleep(0.04)
+            self._user32.keybd_event(VK_UP, 0, KEYEVENTF_KEYUP, 0)
+            self._user32.keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, 0)
+            logger.info("🖥️ Maximized active window (Win+Up)")
+            return {"success": True, "message": "Maximized active window."}
+
         elif action in ("screenshot", "screen_capture"):
             VK_LWIN, VK_SHIFT, VK_S = 0x5B, 0x10, 0x53
             self._user32.keybd_event(VK_LWIN, 0, 0, 0)
@@ -613,6 +674,155 @@ class DesktopController:
 
         else:
             return {"success": False, "message": f"Unknown desktop action '{action}'."}
+
+    # ─────────────────────── 8. GUI Automation (Click, Type & Hotkey) ──────
+    def click_screen(self, param: str) -> dict:
+        """
+        Moves the mouse and clicks at specified screen coordinates.
+        Supports:
+          - "500, 300"
+          - "500, 300, 2" (double click)
+          - "500, 300, right" (right click)
+          - Normalized coordinates 0.0-1.0 or 0-1000 (e.g. from Gemini screen vision)
+        """
+        try:
+            parts = [p.strip() for p in param.split(",")]
+            if len(parts) < 2:
+                return {"success": False, "message": "Click requires at least x and y coordinates."}
+
+            raw_x = float(parts[0])
+            raw_y = float(parts[1])
+
+            screen_w = self._user32.GetSystemMetrics(0)
+            screen_h = self._user32.GetSystemMetrics(1)
+
+            # If 0.0 <= raw <= 1.0 (percentage), scale to screen dimensions
+            if 0.0 <= raw_x <= 1.0 and 0.0 <= raw_y <= 1.0:
+                x = int(raw_x * screen_w)
+                y = int(raw_y * screen_h)
+            # If normalized 0-1000 scale from multimodal vision
+            elif raw_x <= 1000 and raw_y <= 1000 and (screen_w != 1000 or screen_h != 1000):
+                # When coordinates are explicitly labeled or if model output was 0-1000:
+                # We check if raw_x/raw_y are likely normalized (e.g. if > screen bounds, or as standard)
+                if raw_x > screen_w or raw_y > screen_h:
+                    x = int((raw_x / 1000.0) * screen_w)
+                    y = int((raw_y / 1000.0) * screen_h)
+                else:
+                    x = int(raw_x)
+                    y = int(raw_y)
+            else:
+                x = int(raw_x)
+                y = int(raw_y)
+
+            # Bounds check
+            x = max(0, min(screen_w - 1, x))
+            y = max(0, min(screen_h - 1, y))
+
+            button = "left"
+            clicks = 1
+            if len(parts) >= 3:
+                p3 = parts[2].lower()
+                if p3 in ("right", "r"):
+                    button = "right"
+                elif p3.isdigit():
+                    clicks = int(p3)
+            if len(parts) >= 4:
+                p4 = parts[3].lower()
+                if p4 in ("right", "r"):
+                    button = "right"
+
+            self._user32.SetCursorPos(x, y)
+            time.sleep(0.05)
+
+            down_event = MOUSEEVENTF_RIGHTDOWN if button == "right" else MOUSEEVENTF_LEFTDOWN
+            up_event = MOUSEEVENTF_RIGHTUP if button == "right" else MOUSEEVENTF_LEFTUP
+
+            for _ in range(clicks):
+                self._user32.mouse_event(down_event, 0, 0, 0, 0)
+                time.sleep(0.04)
+                self._user32.mouse_event(up_event, 0, 0, 0, 0)
+                if clicks > 1:
+                    time.sleep(0.08)
+
+            logger.info(f"🖱️ Clicked at ({x}, {y}) [button={button}, clicks={clicks}]")
+            return {"success": True, "message": f"Clicked at ({x}, {y})."}
+        except Exception as e:
+            logger.error(f"Error executing click at '{param}': {e}")
+            return {"success": False, "message": f"Click failed: {e}"}
+
+    def type_text(self, text: str, press_enter: bool = False) -> dict:
+        """
+        Types text into the currently focused window using clipboard paste (Ctrl+V)
+        for instant, reliable emoji and Unicode support. Optionally presses Enter afterwards.
+        """
+        text = text.strip()
+        if not text:
+            return {"success": False, "message": "No text provided to type."}
+
+        try:
+            if not set_clipboard(text):
+                return {"success": False, "message": "Failed to set clipboard for typing."}
+
+            time.sleep(0.05)
+            # Simulate Ctrl + V
+            VK_V = 0x56
+            self._user32.keybd_event(VK_CONTROL, 0, 0, 0)
+            self._user32.keybd_event(VK_V, 0, 0, 0)
+            time.sleep(0.04)
+            self._user32.keybd_event(VK_V, 0, KEYEVENTF_KEYUP, 0)
+            self._user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+            time.sleep(0.05)
+
+            if press_enter:
+                self._press_key(VK_RETURN)
+                logger.info(f"⌨️ Typed text and pressed Enter: '{text[:50]}'")
+                return {"success": True, "message": "Typed text and submitted."}
+            else:
+                logger.info(f"⌨️ Typed text: '{text[:50]}'")
+                return {"success": True, "message": "Typed text."}
+        except Exception as e:
+            logger.error(f"Error typing text: {e}")
+            return {"success": False, "message": f"Typing failed: {e}"}
+
+    def press_hotkey(self, keys: str) -> dict:
+        """
+        Simulates keyboard hotkey combinations (e.g. 'enter', 'tab', 'ctrl+a', 'esc').
+        """
+        keys = keys.strip().lower()
+        key_map = {
+            "enter": VK_RETURN, "return": VK_RETURN,
+            "tab": VK_TAB,
+            "esc": VK_ESCAPE, "escape": VK_ESCAPE,
+            "backspace": VK_BACK, "bksp": VK_BACK,
+            "space": VK_SPACE,
+            "ctrl": VK_CONTROL, "control": VK_CONTROL,
+            "alt": VK_MENU,
+            "shift": VK_SHIFT,
+            "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
+        }
+
+        parts = [p.strip() for p in keys.split("+")]
+        try:
+            vk_list = []
+            for p in parts:
+                if p in key_map:
+                    vk_list.append(key_map[p])
+                elif len(p) == 1:
+                    vk_list.append(ord(p.upper()))
+                else:
+                    return {"success": False, "message": f"Unknown key '{p}'."}
+
+            for vk in vk_list:
+                self._user32.keybd_event(vk, 0, 0, 0)
+            time.sleep(0.04)
+            for vk in reversed(vk_list):
+                self._user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+
+            logger.info(f"⌨️ Hotkey pressed: {keys}")
+            return {"success": True, "message": f"Pressed hotkey {keys}."}
+        except Exception as e:
+            logger.error(f"Error pressing hotkey '{keys}': {e}")
+            return {"success": False, "message": f"Hotkey failed: {e}"}
 
     # ─────────────────────── 8. URL / Web Search Opener ────────────────────
     def open_url(self, url: str = None, search_query: str = None) -> dict:
@@ -875,6 +1085,18 @@ class DesktopController:
 
         elif action_type == "desktop":
             return self.desktop_action(param)
+
+        elif action_type in ("click", "click_screen", "mouse_click"):
+            return self.click_screen(param)
+
+        elif action_type in ("type", "type_text", "write_text", "input_text"):
+            return self.type_text(param, press_enter=False)
+
+        elif action_type in ("type_enter", "type_and_enter", "send_text"):
+            return self.type_text(param, press_enter=True)
+
+        elif action_type in ("hotkey", "press_key", "key"):
+            return self.press_hotkey(param)
 
         elif action_type == "open_url":
             return self.open_url(url=param)

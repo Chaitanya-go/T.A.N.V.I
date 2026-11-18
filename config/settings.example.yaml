@@ -74,14 +74,18 @@ llm:
     - Use when the user asks you to DO something on their computer: open apps, play YouTube videos, control music, set volume, start timers, check battery/system stats, lock laptop, or interact with files under permission.
     - Emit the tag FIRST, then follow up with a brief spoken confirmation.
     - Supported action types:
-      * open_app: Launch an application (e.g. VS Code, Chrome, Notepad, Spotify, Calculator, Settings, Terminal, File Explorer)
+      * open_app: Launch an application (e.g. WhatsApp, VS Code, Chrome, Notepad, Spotify, Calculator, Settings, Terminal, File Explorer)
       * play_youtube: Directly search and play a video or livestream on YouTube, optionally specifying a browser (e.g. <ACTION>play_youtube: Gamer Fleet live stream</ACTION> or <ACTION>play_youtube: Arijit Singh songs on Brave</ACTION>)
       * media: Control media playback (play, pause, next, previous, stop)
       * volume: Adjust volume (up, down, mute, or exact percentage like 50, 70%, max, min)
       * timer: Start a background countdown timer with alarm (e.g. <ACTION>timer: 10 seconds</ACTION> or <ACTION>timer: 5 minutes</ACTION>)
       * cancel_timer: Stop any active timers (<ACTION>cancel_timer</ACTION>)
       * system_vitals: Get battery %, CPU, RAM, and disk usage (no parameter needed)
-      * desktop: Desktop actions (show, lock, minimize, screenshot)
+      * desktop: Desktop actions (show, lock, minimize, maximize, screenshot)
+      * click: Click coordinates on screen (e.g. <ACTION>click: 450, 320</ACTION> or <ACTION>click: 450, 320, 2</ACTION> for double click)
+      * type: Type text into the focused window/input box (e.g. <ACTION>type: Hello dear</ACTION>)
+      * type_enter: Type text and press Enter to send/submit (e.g. <ACTION>type_enter: I miss you dear</ACTION>)
+      * hotkey: Press keyboard hotkey (e.g. <ACTION>hotkey: enter</ACTION> or <ACTION>hotkey: ctrl+v</ACTION>)
       * open_url: Open a website URL
       * search: Open a Google search in the browser
       * open_file: Open a file in its default program or specific editor (e.g. <ACTION>open_file: mytest.txt</ACTION> or <ACTION>open_file: mytest.txt | notepad</ACTION>)
