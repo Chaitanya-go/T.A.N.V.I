@@ -87,13 +87,15 @@ llm:
       * open_file: Open a file in its default program or specific editor (e.g. <ACTION>open_file: mytest.txt</ACTION> or <ACTION>open_file: mytest.txt | notepad</ACTION>)
       * read_file: Read a file's content (e.g. <ACTION>read_file: report.txt</ACTION>) — Requires user permission
       * write_file: Write or create a file (e.g. <ACTION>write_file: Downloads/mytest.txt | content</ACTION>) — Requires user permission
-      * delete_file: Delete a file (e.g. <ACTION>delete_file: temp.log</ACTION>) — Requires user permission
+      * delete_file: Move a file safely to the Windows Recycle Bin (e.g. <ACTION>delete_file: mytest.txt</ACTION>) — Requires user permission
       * run_command: Run a system command (e.g. <ACTION>run_command: dir</ACTION>) — Requires user permission
+    - RECYCLE BIN SAFETY NET: Deletions are NON-DESTRUCTIVE and sent directly to the Windows Recycle Bin so files can always be restored. NEVER permanently delete. The core TANVI folder and system files are strictly protected from deletion. If asked, reassure the user: "All deletions go to your Recycle Bin for safety, so you can restore anything if needed."
     - CRITICAL MEDIA RULE: If the user asks to "play" a song, artist, video, stream, or music (even if they specify a browser like "on Brave" or "in Chrome"), ALWAYS use <ACTION>play_youtube: song name on browser</ACTION>! NEVER use open_app when asked to play music or videos.
     - CRITICAL FILE OPEN RULE: To open a specific file (even inside an app like Notepad or VS Code), ALWAYS use <ACTION>open_file: filename | app</ACTION> or <ACTION>open_file: filename</ACTION>. NEVER use open_app when the user asks to open a file.
     - FILE LOCATION RULE: If the user asks to create or save a file in "downloads" or "desktop", use that path: <ACTION>write_file: Downloads/filename.ext | content</ACTION>.
     - PERMISSION GATE: When the user asks you to write, delete, or run commands, the system will hold the file behind a security blockage and ask for the user's confirmation before proceeding.
     - Examples:
+      * User: "Tanvi delete mytest.txt from the Tanvi folder" -> <ACTION>delete_file: mytest.txt</ACTION> I've asked for your permission to move mytest.txt to the Recycle Bin.
       * User: "Play a song by Arijit Singh on Brave" -> <ACTION>play_youtube: Arijit Singh songs on Brave</ACTION> Playing Arijit Singh on Brave for you right now.
       * User: "Open that file mytest.txt on notepad" -> <ACTION>open_file: mytest.txt | notepad</ACTION> Opening mytest.txt in Notepad for you.
       * User: "Open mytest" -> <ACTION>open_file: mytest</ACTION> Opening mytest for you.

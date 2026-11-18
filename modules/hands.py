@@ -6,8 +6,12 @@ targeting), control media playback, adjust volume with exact percentages,
 run background timers & alarms, perform desktop actions, and safely interact
 with files & system commands under a strict Permission Gate ("Blockage").
 
-Includes intelligent path resolution across Downloads, Desktop, and workspace,
-as well as opening files directly inside specified applications (e.g. Notepad, VS Code).
+PERMANENT SAFETY NET:
+- All file deletions are NON-DESTRUCTIVE and sent directly to the Windows
+  Recycle Bin via the Windows Shell API (SHFileOperationW). Files are NEVER
+  permanently purged.
+- Critical folders (the TANVI project directory, system directories, user root)
+  are strictly protected from deletion.
 """
 
 import os
@@ -15,6 +19,7 @@ import re
 import time
 import shutil
 import ctypes
+from ctypes import wintypes
 import urllib.parse
 import subprocess
 import webbrowser
@@ -38,12 +43,57 @@ VK_MEDIA_PLAY_PAUSE = 0xB3
 KEYEVENTF_KEYUP      = 0x0002
 KEYEVENTF_EXTENDEDKEY = 0x0001
 
+# ──────────────────────── Windows Shell Recycle Bin API ─────────────────────
+class SHFILEOPSTRUCTW(ctypes.Structure):
+    _fields_ = [
+        ('hwnd', wintypes.HWND),
+        ('wFunc', wintypes.UINT),
+        ('pFrom', wintypes.LPCWSTR),
+        ('pTo', wintypes.LPCWSTR),
+        ('fFlags', ctypes.c_uint16),
+        ('fAnyOperationsAborted', wintypes.BOOL),
+        ('hNameMappings', wintypes.LPVOID),
+        ('lpszProgressTitle', wintypes.LPCWSTR)
+    ]
+
+def send_to_recycle_bin(path: str) -> bool:
+    """
+    Safely moves a file or folder to the Windows Recycle Bin.
+    Uses FO_DELETE (3) with FOF_ALLOWUNDO (0x40), FOF_NOCONFIRMATION (0x10), FOF_SILENT (0x04).
+    Files can always be restored by the user from the Windows Recycle Bin.
+    """
+    try:
+        path = os.path.abspath(path).replace('/', '\\') + '\0\0'
+        fileop = SHFILEOPSTRUCTW()
+        fileop.wFunc = 3  # FO_DELETE
+        fileop.pFrom = path
+        fileop.fFlags = 0x40 | 0x10 | 0x04  # FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT
+        res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(fileop))
+        return res == 0
+    except Exception as e:
+        logger.error(f"Failed to move '{path}' to Recycle Bin: {e}")
+        return False
+
+# ──────────────────────── Protected Safety Shield ───────────────────────────
+PROTECTED_ROOT_PATHS = [
+    os.path.abspath(os.getcwd()).lower(),
+    os.path.abspath(os.path.expanduser("~")).lower(),
+    r"c:\windows",
+    r"c:\program files",
+    r"c:\program files (x86)",
+]
+
+PROTECTED_PROJECT_FILES = {
+    "main.py", "requirements.txt", "readme.md", ".gitignore",
+    "settings.yaml", "settings.example.yaml", "benchmark_suite.py"
+}
+
 # Common directories and extensions for smart path resolution
 COMMON_DIRS = [
-    os.path.expanduser("~/Downloads"),
-    os.getcwd(),
-    os.path.expanduser("~/Desktop"),
-    os.path.expanduser("~/Documents"),
+    os.getcwd(),                          # Priority 1: Current TANVI project workspace
+    os.path.expanduser("~/Downloads"),    # Priority 2: Downloads
+    os.path.expanduser("~/Desktop"),      # Priority 3: Desktop
+    os.path.expanduser("~/Documents"),    # Priority 4: Documents
 ]
 COMMON_EXTS = ["", ".txt", ".py", ".cpp", ".c", ".java", ".json", ".md", ".html", ".pdf", ".docx", ".csv", ".log"]
 
@@ -65,7 +115,6 @@ APP_LOOKUP = {
     "google chrome": [
         shutil.which("chrome"),
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
     ],
     "firefox": ["firefox"],
     "edge": [
@@ -119,38 +168,41 @@ APP_LOOKUP = {
 
 
 class DesktopController:
-    """Non-blocking, thread-safe desktop controller with permission blockage."""
+    """Non-blocking, thread-safe desktop controller with permission blockage & Recycle Bin safety net."""
 
     def __init__(self, notify_callback=None):
         self._user32 = ctypes.windll.user32
         self.notify_callback = notify_callback
-        self.active_timers = {}  # timer_id -> threading.Timer
+        self.active_timers = {}
         self._timer_lock = threading.Lock()
-        logger.info("Desktop Controller (Hands) initialized with Permission Gate.")
+        logger.info("Desktop Controller (Hands) online with Recycle Bin Safety Net & Permission Gate.")
 
     # ──────────────────────── Smart Path Resolution ────────────────────────
     def resolve_filepath(self, filepath: str) -> str:
         """
         Intelligently resolves a filename or partial path across standard folders
-        (Downloads, Desktop, workspace, Documents) and common extensions.
+        (workspace, Downloads, Desktop, Documents) and common extensions.
         """
         if not filepath:
             return None
         filepath = filepath.strip().strip('"').strip("'")
 
+        # Strip prefixes like "Tanvi/" or "T.A.N.V.I/" if referring to project directory
+        clean_name = re.sub(r'^(?:tanvi|t\.a\.n\.v\.i)[\\/]', '', filepath, flags=re.IGNORECASE)
+
         # 1. Direct or expanded check
-        expanded = os.path.expanduser(filepath)
+        expanded = os.path.expanduser(clean_name)
         if os.path.exists(expanded):
             return os.path.abspath(expanded)
 
-        # 2. Check if relative to standard root folders (e.g. "Downloads/mytest.txt")
-        for base in [os.path.expanduser("~"), os.getcwd()]:
-            cand = os.path.join(base, filepath)
+        # 2. Check if relative to standard root folders
+        for base in [os.getcwd(), os.path.expanduser("~")]:
+            cand = os.path.join(base, clean_name)
             if os.path.exists(cand):
                 return os.path.abspath(cand)
 
         # 3. Search in common folders with extension fallback
-        base_name = os.path.basename(filepath)
+        base_name = os.path.basename(clean_name)
         for folder in COMMON_DIRS:
             if not os.path.exists(folder):
                 continue
@@ -189,18 +241,12 @@ class DesktopController:
         if not candidates:
             candidates = [key, key.replace(" ", "")]
 
-        # Filter out None/empty candidates
         candidates = [c for c in candidates if c]
 
-        # Prepare arguments if an argument was passed
         cmd_args = []
         if arg_val:
-            # If it's a file, resolve the path
             resolved_file = self.resolve_filepath(arg_val)
-            if resolved_file:
-                cmd_args = [resolved_file]
-            else:
-                cmd_args = [arg_val]
+            cmd_args = [resolved_file] if resolved_file else [arg_val]
 
         for candidate in candidates:
             try:
@@ -245,7 +291,6 @@ class DesktopController:
         if not query:
             return {"success": False, "message": "No video or song specified."}
 
-        # Check if user specified a browser in the query (e.g. "Arijit Singh on Brave")
         target_browser = None
         query_lower = query.lower()
         for b_name in ["brave", "chrome", "firefox", "edge"]:
@@ -265,7 +310,6 @@ class DesktopController:
             video_ids = re.findall(r'/watch\?v=([a-zA-Z0-9_-]{11})', resp.text)
             watch_url = f"https://www.youtube.com/watch?v={video_ids[0]}" if video_ids else search_url
 
-            # If a specific browser was targeted
             if target_browser:
                 cand_list = APP_LOOKUP.get(target_browser, [target_browser])
                 for cand in cand_list:
@@ -278,7 +322,6 @@ class DesktopController:
                         logger.info(f"▶️ Launched {target_browser.title()} with YouTube URL: {watch_url}")
                         return {"success": True, "message": f"Playing '{query}' on {target_browser.title()} right now."}
 
-            # Default browser launch
             webbrowser.open(watch_url)
             logger.info(f"▶️ Directly playing YouTube video: {watch_url} for '{query}'")
             return {"success": True, "message": f"Playing '{query}' on YouTube right now."}
@@ -606,7 +649,6 @@ class DesktopController:
 
         file_basename = os.path.basename(resolved_path)
 
-        # Open in specific requested application
         if app_name:
             app_key = app_name.lower().strip()
             candidates = APP_LOOKUP.get(app_key, [app_name])
@@ -625,7 +667,6 @@ class DesktopController:
                     except Exception as e:
                         logger.debug(f"Failed to open with {cand}: {e}")
 
-        # Default handler via os.startfile
         try:
             os.startfile(resolved_path)
             logger.info(f"📂 Opened file via default association: {resolved_path}")
@@ -667,19 +708,20 @@ class DesktopController:
         raw_path = parts[0].strip().strip('"').strip("'")
         content = parts[1].strip() if len(parts) > 1 else ""
 
-        # Check if user wanted it in Downloads or Desktop
-        if not os.path.isabs(raw_path) and not raw_path.startswith((".", "/", "\\")):
-            # If specified "downloads/..." or just filename
-            if raw_path.lower().startswith("downloads"):
-                clean_name = re.sub(r"^downloads[\\/]", "", raw_path, flags=re.IGNORECASE)
-                filepath = os.path.join(os.path.expanduser("~/Downloads"), clean_name)
-            elif raw_path.lower().startswith("desktop"):
-                clean_name = re.sub(r"^desktop[\\/]", "", raw_path, flags=re.IGNORECASE)
-                filepath = os.path.join(os.path.expanduser("~/Desktop"), clean_name)
+        # Strip redundant "Tanvi/" prefix if present
+        clean_path = re.sub(r'^(?:tanvi|t\.a\.n\.v\.i)[\\/]', '', raw_path, flags=re.IGNORECASE)
+
+        if not os.path.isabs(clean_path) and not clean_path.startswith((".", "/", "\\")):
+            if clean_path.lower().startswith("downloads"):
+                sub_name = re.sub(r"^downloads[\\/]", "", clean_path, flags=re.IGNORECASE)
+                filepath = os.path.join(os.path.expanduser("~/Downloads"), sub_name)
+            elif clean_path.lower().startswith("desktop"):
+                sub_name = re.sub(r"^desktop[\\/]", "", clean_path, flags=re.IGNORECASE)
+                filepath = os.path.join(os.path.expanduser("~/Desktop"), sub_name)
             else:
-                filepath = os.path.abspath(raw_path)
+                filepath = os.path.abspath(clean_path)
         else:
-            filepath = os.path.abspath(os.path.expanduser(raw_path))
+            filepath = os.path.abspath(os.path.expanduser(clean_path))
 
         file_basename = os.path.basename(filepath)
         if not confirmed:
@@ -705,30 +747,47 @@ class DesktopController:
             return {"success": False, "message": f"Could not write file: {e}"}
 
     def delete_file(self, filepath: str, confirmed: bool = False) -> dict:
-        """Deletes a file under strict permission blockage."""
+        """
+        Moves a file safely to the Windows Recycle Bin under permission blockage.
+        Guarded by Project Protection Shield to prevent accidental deletion of TANVI or system files.
+        """
+        filepath = filepath.strip().strip('"').strip("'")
         resolved_path = self.resolve_filepath(filepath)
-        if not resolved_path:
+        if not resolved_path or not os.path.exists(resolved_path):
             return {"success": False, "message": f"File '{filepath}' does not exist."}
 
+        norm_path = os.path.abspath(resolved_path).lower()
         file_basename = os.path.basename(resolved_path)
+
+        # ── SAFETY SHIELD: Refuse deletion of project root, user root, or core source files ──
+        if norm_path in PROTECTED_ROOT_PATHS:
+            logger.error(f"🛡️ SAFETY SHIELD BLOCKED: Attempted deletion of protected root: {resolved_path}")
+            return {"success": False, "message": "Safety Shield: I am strictly blocked from deleting core directories or the TANVI folder itself."}
+
+        if file_basename.lower() in PROTECTED_PROJECT_FILES and os.path.abspath(os.path.dirname(resolved_path)).lower() == os.path.abspath(os.getcwd()).lower():
+            logger.error(f"🛡️ SAFETY SHIELD BLOCKED: Attempted deletion of core project file: {resolved_path}")
+            return {"success": False, "message": f"Safety Shield: I cannot delete core system file '{file_basename}'."}
+
         if not confirmed:
             logger.info(f"🛡️ Permission Gate: Blocked delete_file for '{resolved_path}'. Awaiting user confirmation.")
+            folder_hint = "from your TANVI folder" if os.path.dirname(resolved_path).lower() == os.getcwd().lower() else f"from {os.path.basename(os.path.dirname(resolved_path))}"
             return {
                 "success": False,
                 "requires_permission": True,
                 "action_type": "delete_file",
                 "target": resolved_path,
                 "param": resolved_path,
-                "message": f"Warning: Deleting '{file_basename}' is permanent. Do you confirm this deletion?"
+                "message": f"I'm about to move '{file_basename}' {folder_hint} to your Recycle Bin. Shall I go ahead?"
             }
 
-        try:
-            os.remove(resolved_path)
-            logger.info(f"🗑️ Deleted file: {resolved_path}")
-            return {"success": True, "message": f"Permanently deleted '{file_basename}'."}
-        except Exception as e:
-            logger.error(f"Error deleting file '{resolved_path}': {e}")
-            return {"success": False, "message": f"Could not delete file: {e}"}
+        # Send to Windows Recycle Bin
+        success = send_to_recycle_bin(resolved_path)
+        if success:
+            logger.info(f"🗑️ Moved to Windows Recycle Bin: {resolved_path}")
+            return {"success": True, "message": f"Safely moved '{file_basename}' to your Recycle Bin."}
+        else:
+            logger.error(f"Failed to move '{resolved_path}' to Recycle Bin.")
+            return {"success": False, "message": f"Could not move '{file_basename}' to the Recycle Bin."}
 
     def run_command(self, command: str, confirmed: bool = False) -> dict:
         """Runs a system command under permission blockage."""
@@ -741,7 +800,7 @@ class DesktopController:
                 "action_type": "run_command",
                 "target": command,
                 "param": command,
-                "message": f"I need your confirmation before running '{command}'. Shall I execute it?"
+                "message": f"I need your confirmation before running that system command. Shall I execute it?"
             }
 
         try:
@@ -811,7 +870,7 @@ class DesktopController:
         elif action_type == "write_file":
             return self.write_file(param, confirmed=confirmed)
 
-        elif action_type == "delete_file":
+        elif action_type in ("delete_file", "recycle_file", "trash_file"):
             return self.delete_file(param, confirmed=confirmed)
 
         elif action_type in ("run_command", "command", "run_script"):

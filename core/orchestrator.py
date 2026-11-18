@@ -243,12 +243,29 @@ class TanviOrchestrator:
                 # PERMISSION GATE: Handle Pending File/Command Approvals
                 # --------------------------------------------------
                 if self.pending_permission:
-                    clean_ans = user_text.lower().strip().rstrip(".!?,")
-                    affirmatives = {"yes", "yeah", "yep", "sure", "proceed", "go ahead", "confirm", "do it", "approved", "ok", "okay", "please do", "grant"}
-                    negatives = {"no", "nope", "cancel", "don't", "stop", "never mind", "abort", "reject", "do not"}
+                    clean_lower = user_text.lower()
+                    words = set(re.findall(r"\b[a-z]+\b", clean_lower))
                     
-                    is_affirmative = any(word in clean_ans.split() for word in affirmatives) or clean_ans in affirmatives
-                    is_negative = any(word in clean_ans.split() for word in negatives) or clean_ans in negatives
+                    affirmatives = {
+                        "yes", "yeah", "yep", "sure", "proceed", "go", "ahead", "confirm",
+                        "confirmed", "do", "approved", "ok", "okay", "execute", "executed",
+                        "grant", "granted", "fine", "yup", "alright", "please"
+                    }
+                    negatives = {
+                        "no", "nope", "cancel", "don't", "stop", "never", "mind", "abort",
+                        "reject", "negative", "wait", "hold"
+                    }
+                    
+                    has_affirmative_word = bool(words & affirmatives)
+                    has_negative_word = bool(words & negatives)
+                    
+                    phrase_matches = any(phrase in clean_lower for phrase in [
+                        "do it", "go ahead", "make it happen", "run it", "delete it", "trash it",
+                        "move it", "yes please", "sure thing", "yeah executed"
+                    ])
+                    
+                    is_affirmative = (has_affirmative_word or phrase_matches) and not has_negative_word
+                    is_negative = has_negative_word and not has_affirmative_word
                     
                     if is_affirmative:
                         perm = self.pending_permission
@@ -256,14 +273,14 @@ class TanviOrchestrator:
                         param = perm.get('param', '')
 
                         # Check if user instructed a specific folder (e.g. "in downloads", "on desktop")
-                        if "download" in clean_ans:
+                        if "download" in clean_lower:
                             parts = param.split("|", 1)
                             b_name = os.path.basename(parts[0].strip())
                             content = parts[1] if len(parts) > 1 else ""
                             new_path = os.path.join(os.path.expanduser("~/Downloads"), b_name)
                             param = f"{new_path} | {content}"
                             logger.info(f"📂 Re-routed file target to Downloads: {new_path}")
-                        elif "desktop" in clean_ans:
+                        elif "desktop" in clean_lower:
                             parts = param.split("|", 1)
                             b_name = os.path.basename(parts[0].strip())
                             content = parts[1] if len(parts) > 1 else ""
@@ -286,8 +303,9 @@ class TanviOrchestrator:
                         self.tts.wait_until_finished()
                         continue
                     else:
-                        logger.info("🛡️ User superseded pending permission with a new query.")
-                        self.pending_permission = None
+                        # User asked a question or asked for clarification (e.g. "will it be sent to recycle bin?")
+                        # Retain self.pending_permission so a subsequent "yeah do it" executes!
+                        logger.info(f"🛡️ User asked a question during pending permission. Retaining pending action for '{self.pending_permission['target']}'.")
                 
                 # ==========================================
                 # STATE 3: THINKING & SPEAKING (Agentic Loop)
