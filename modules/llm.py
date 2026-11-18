@@ -1,4 +1,6 @@
 import os
+import json
+import datetime
 from typing import Generator
 from utils.logger import get_logger
 
@@ -54,8 +56,25 @@ class LLMClient:
         self.history = [{'role': 'system', 'content': self.system_prompt}]
         logger.info("Conversation history reset.")
 
+    def _save_to_persistent_log(self, role: str, content: str):
+        """Appends a turn to data/chat_history.jsonl so chats are permanently preserved across restarts."""
+        try:
+            log_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
+            os.makedirs(log_dir, exist_ok=True)
+            log_path = os.path.join(log_dir, "chat_history.jsonl")
+            entry = {
+                "timestamp": datetime.datetime.now().isoformat(),
+                "role": role,
+                "content": content
+            }
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception as e:
+            logger.debug(f"Failed to write persistent chat history: {e}")
+
     def chat_stream(self, user_text: str, image_bytes: bytes = None) -> Generator[str, None, None]:
         """Sends user text (and optional visual image bytes) to the active LLM provider and yields response tokens as they stream."""
+        self._save_to_persistent_log("user", user_text)
         msg_entry = {'role': 'user', 'content': user_text}
         if image_bytes:
             msg_entry['image_bytes'] = image_bytes
@@ -114,6 +133,7 @@ class LLMClient:
                 if full_response.strip():
                     self.history.append({'role': 'assistant', 'content': full_response})
                     logger.info(f"TANVI (Gemini): {full_response.strip()}")
+                    self._save_to_persistent_log("assistant", full_response.strip())
                 
                 # Free up heavy image bytes from RAM once processed
                 for m in self.history:
@@ -155,6 +175,7 @@ class LLMClient:
                 if full_response.strip():
                     self.history.append({'role': 'assistant', 'content': full_response})
                     logger.info(f"TANVI (Ollama): {full_response.strip()}")
+                    self._save_to_persistent_log("assistant", full_response.strip())
                 self._prune_history()
 
         except Exception as e:

@@ -215,5 +215,16 @@ class TestHandsModule(unittest.TestCase):
         finally:
             self.hands.open_application = orig_open
 
+    def test_16_whatsapp_open(self):
+        """Verify whatsapp_open searches for contact and opens chat."""
+        orig_open = self.hands.open_application
+        self.hands.open_application = lambda app: {"success": True, "message": f"Opened {app}"}
+        try:
+            res = self.hands.execute_action("whatsapp_open: Chaitanya Joshi")
+            self.assertTrue(res["success"])
+            self.assertIn("Chaitanya Joshi", res["message"])
+        finally:
+            self.hands.open_application = orig_open
+
 if __name__ == "__main__":
     unittest.main()

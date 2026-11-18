@@ -940,6 +940,26 @@ class DesktopController:
             logger.info("⌨️ Confirmed send in WhatsApp: pressed Enter.")
             return {"success": True, "message": "Message sent on WhatsApp."}
 
+    def whatsapp_open(self, contact_name: str) -> dict:
+        """
+        Brings WhatsApp to foreground, searches for the contact/group name via Ctrl+F,
+        and opens their chat by pressing Enter.
+        """
+        contact = contact_name.strip()
+        if not contact:
+            return self.open_application("WhatsApp")
+
+        logger.info(f"📱 Opening WhatsApp chat for '{contact}'...")
+        self.open_application("WhatsApp")
+        time.sleep(0.4)
+        self.press_hotkey("ctrl+f")
+        time.sleep(0.2)
+        self.type_text(contact, press_enter=False)
+        time.sleep(0.4)
+        self._press_key(VK_RETURN)
+        time.sleep(0.3)
+        return {"success": True, "message": f"Opened {contact}'s chat in WhatsApp."}
+
     # ─────────────────────── 8. URL / Web Search Opener ────────────────────
     def open_url(self, url: str = None, search_query: str = None) -> dict:
         """Opens a URL or performs a Google search."""
@@ -1242,6 +1262,9 @@ class DesktopController:
 
         elif action_type in ("whatsapp_draft", "whatsapp_message", "whatsapp_send", "whatsapp"):
             return self.whatsapp_draft(param, confirmed=confirmed)
+
+        elif action_type in ("whatsapp_open", "open_chat", "whatsapp_chat"):
+            return self.whatsapp_open(param)
 
         elif action_type == "open_url":
             return self.open_url(url=param)

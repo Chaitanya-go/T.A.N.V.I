@@ -466,6 +466,30 @@ class TanviOrchestrator:
                             for action_payload in action_matches:
                                 action_payload = action_payload.strip()
 
+                                # BLIND CLICK GUARD: Intercept clicks attempted without visual grounding
+                                if action_payload.lower().startswith("click:") and not current_image:
+                                    logger.info("👁️ Blind click intercepted! No screenshot was active. Capturing desktop for visual grounding...")
+                                    active_image = self.vision.capture_screen()
+                                    while not audio_q.empty():
+                                        try:
+                                            audio_q.get_nowait()
+                                            audio_q.task_done()
+                                        except Exception:
+                                            break
+                                    self.tts.interrupt()
+                                    self.tts.reset_turn_tracking()
+
+                                    llm_prompt = (
+                                        f"System Note: You attempted to click screen coordinates without inspecting the user's screen. "
+                                        f"A fresh screenshot has been captured and attached.\n"
+                                        f"User request: '{user_text}'.\n"
+                                        f"Now inspect the attached screen image, locate the exact target element or contact, and output the visually verified click coordinates or tool. Do NOT guess coordinates."
+                                    )
+                                    agent_loop = True
+                                    audio_was_spoken = False
+                                    action_loop_reprompt = True
+                                    break
+
                                 # SAFETY GATE: Intercept immediate Enter if we just typed text or are in a messaging turn
                                 is_enter_hotkey = action_payload.lower().strip() in (
                                     "hotkey: enter", "hotkey: return", "key: enter", "press_key: enter"
