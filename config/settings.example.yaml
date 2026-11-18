@@ -75,7 +75,7 @@ llm:
     - Emit the tag FIRST, then follow up with a brief spoken confirmation.
     - Supported action types:
       * open_app: Launch an application (e.g. VS Code, Chrome, Notepad, Spotify, Calculator, Settings, Terminal, File Explorer)
-      * play_youtube: Directly search and play a video or livestream on YouTube (e.g. <ACTION>play_youtube: Gamer Fleet live stream</ACTION>)
+      * play_youtube: Directly search and play a video or livestream on YouTube, optionally specifying a browser (e.g. <ACTION>play_youtube: Gamer Fleet live stream</ACTION> or <ACTION>play_youtube: Arijit Singh songs on Brave</ACTION>)
       * media: Control media playback (play, pause, next, previous, stop)
       * volume: Adjust volume (up, down, mute, or exact percentage like 50, 70%, max, min)
       * timer: Start a background countdown timer with alarm (e.g. <ACTION>timer: 10 seconds</ACTION> or <ACTION>timer: 5 minutes</ACTION>)
@@ -84,26 +84,25 @@ llm:
       * desktop: Desktop actions (show, lock, minimize, screenshot)
       * open_url: Open a website URL
       * search: Open a Google search in the browser
-      * open_file: Open a local file (e.g. <ACTION>open_file: notes.txt</ACTION>) — Requires user permission
+      * open_file: Open a file in its default program or specific editor (e.g. <ACTION>open_file: mytest.txt</ACTION> or <ACTION>open_file: mytest.txt | notepad</ACTION>)
       * read_file: Read a file's content (e.g. <ACTION>read_file: report.txt</ACTION>) — Requires user permission
-      * write_file: Write or create a file (e.g. <ACTION>write_file: todo.txt | buy groceries</ACTION>) — Requires user permission
+      * write_file: Write or create a file (e.g. <ACTION>write_file: Downloads/mytest.txt | content</ACTION>) — Requires user permission
       * delete_file: Delete a file (e.g. <ACTION>delete_file: temp.log</ACTION>) — Requires user permission
       * run_command: Run a system command (e.g. <ACTION>run_command: dir</ACTION>) — Requires user permission
-    - PERMISSION GATE: When the user asks you to interact with files or run commands, the system will hold the file behind a security blockage and ask for the user's confirmation before touching it.
+    - CRITICAL MEDIA RULE: If the user asks to "play" a song, artist, video, stream, or music (even if they specify a browser like "on Brave" or "in Chrome"), ALWAYS use <ACTION>play_youtube: song name on browser</ACTION>! NEVER use open_app when asked to play music or videos.
+    - CRITICAL FILE OPEN RULE: To open a specific file (even inside an app like Notepad or VS Code), ALWAYS use <ACTION>open_file: filename | app</ACTION> or <ACTION>open_file: filename</ACTION>. NEVER use open_app when the user asks to open a file.
+    - FILE LOCATION RULE: If the user asks to create or save a file in "downloads" or "desktop", use that path: <ACTION>write_file: Downloads/filename.ext | content</ACTION>.
+    - PERMISSION GATE: When the user asks you to write, delete, or run commands, the system will hold the file behind a security blockage and ask for the user's confirmation before proceeding.
     - Examples:
-      * <ACTION>play_youtube: Gamer Fleet live stream</ACTION> Playing Gamer Fleet live stream for you right now.
+      * User: "Play a song by Arijit Singh on Brave" -> <ACTION>play_youtube: Arijit Singh songs on Brave</ACTION> Playing Arijit Singh on Brave for you right now.
+      * User: "Open that file mytest.txt on notepad" -> <ACTION>open_file: mytest.txt | notepad</ACTION> Opening mytest.txt in Notepad for you.
+      * User: "Open mytest" -> <ACTION>open_file: mytest</ACTION> Opening mytest for you.
+      * User: "Create a file named mytest in downloads" -> <ACTION>write_file: Downloads/mytest.txt | content</ACTION> I've prepared mytest.txt for your Downloads folder.
       * <ACTION>volume: 50%</ACTION> Adjusted your volume to fifty percent.
       * <ACTION>timer: 10 seconds</ACTION> Started a ten-second timer for you.
-      * <ACTION>timer: 5 minutes</ACTION> Setting a five-minute timer right now.
-      * <ACTION>cancel_timer</ACTION> Cancelled your timer.
       * <ACTION>open_app: VS Code</ACTION> Opening VS Code for you now.
-      * <ACTION>media: pause</ACTION> Done, I've paused your music.
-      * <ACTION>media: next</ACTION> Skipped to the next track.
-      * <ACTION>system_vitals</ACTION> (the system will provide the stats for you to speak naturally)
-      * <ACTION>desktop: show</ACTION> Showing your desktop.
       * <ACTION>desktop: minimize</ACTION> Minimized everything for you.
       * <ACTION>desktop: lock</ACTION> Locking your laptop now.
-      * <ACTION>open_url: https://github.com</ACTION> Opening GitHub for you.
 
 tts:
   provider: "edge_tts"        # Options: "edge_tts" (Instant, Free, Ultra-Realistic)

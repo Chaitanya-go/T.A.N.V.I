@@ -1,13 +1,13 @@
 """
 modules/hands.py — Desktop Controller ("Hands") for T.A.N.V.I.
 Gives TANVI the ability to execute real-world actions on the user's Windows
-laptop: launch apps, directly play YouTube videos/streams, control media playback,
-adjust volume with exact percentages, run background timers & alarms,
-perform desktop actions, and safely interact with files & system commands
-under a strict Permission Gate ("Blockage").
+laptop: launch apps, directly play YouTube videos/streams (with optional browser
+targeting), control media playback, adjust volume with exact percentages,
+run background timers & alarms, perform desktop actions, and safely interact
+with files & system commands under a strict Permission Gate ("Blockage").
 
-All actions are non-blocking, thread-safe, and require user permission for
-direct file or disk interactions.
+Includes intelligent path resolution across Downloads, Desktop, and workspace,
+as well as opening files directly inside specified applications (e.g. Notepad, VS Code).
 """
 
 import os
@@ -38,14 +38,41 @@ VK_MEDIA_PLAY_PAUSE = 0xB3
 KEYEVENTF_KEYUP      = 0x0002
 KEYEVENTF_EXTENDEDKEY = 0x0001
 
+# Common directories and extensions for smart path resolution
+COMMON_DIRS = [
+    os.path.expanduser("~/Downloads"),
+    os.getcwd(),
+    os.path.expanduser("~/Desktop"),
+    os.path.expanduser("~/Documents"),
+]
+COMMON_EXTS = ["", ".txt", ".py", ".cpp", ".c", ".java", ".json", ".md", ".html", ".pdf", ".docx", ".csv", ".log"]
+
 # ───────────────────── Application Launch Lookup Table ──────────────────────
 APP_LOOKUP = {
     # Browsers
-    "chrome":        ["chrome", "google-chrome"],
-    "google chrome": ["chrome", "google-chrome"],
-    "firefox":       ["firefox"],
-    "edge":          ["msedge", "microsoft-edge"],
-    "brave":         ["brave"],
+    "brave": [
+        shutil.which("brave"),
+        r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+        r"C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe"),
+    ],
+    "chrome": [
+        shutil.which("chrome"),
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+    ],
+    "google chrome": [
+        shutil.which("chrome"),
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ],
+    "firefox": ["firefox"],
+    "edge": [
+        shutil.which("msedge"),
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ],
 
     # Development
     "vs code":       ["code"],
@@ -57,7 +84,10 @@ APP_LOOKUP = {
     "git bash":      ["git-bash"],
 
     # Productivity
-    "notepad":       ["notepad"],
+    "notepad": [
+        shutil.which("notepad"),
+        r"C:\WINDOWS\system32\notepad.exe",
+    ],
     "word":          ["winword"],
     "excel":         ["excel"],
     "powerpoint":    ["powerpnt"],
@@ -98,6 +128,39 @@ class DesktopController:
         self._timer_lock = threading.Lock()
         logger.info("Desktop Controller (Hands) initialized with Permission Gate.")
 
+    # ──────────────────────── Smart Path Resolution ────────────────────────
+    def resolve_filepath(self, filepath: str) -> str:
+        """
+        Intelligently resolves a filename or partial path across standard folders
+        (Downloads, Desktop, workspace, Documents) and common extensions.
+        """
+        if not filepath:
+            return None
+        filepath = filepath.strip().strip('"').strip("'")
+
+        # 1. Direct or expanded check
+        expanded = os.path.expanduser(filepath)
+        if os.path.exists(expanded):
+            return os.path.abspath(expanded)
+
+        # 2. Check if relative to standard root folders (e.g. "Downloads/mytest.txt")
+        for base in [os.path.expanduser("~"), os.getcwd()]:
+            cand = os.path.join(base, filepath)
+            if os.path.exists(cand):
+                return os.path.abspath(cand)
+
+        # 3. Search in common folders with extension fallback
+        base_name = os.path.basename(filepath)
+        for folder in COMMON_DIRS:
+            if not os.path.exists(folder):
+                continue
+            for ext in COMMON_EXTS:
+                cand = os.path.join(folder, base_name + ext)
+                if os.path.exists(cand):
+                    return os.path.abspath(cand)
+
+        return None
+
     # ──────────────────────── Key Press Simulation ──────────────────────────
     def _press_key(self, vk_code: int):
         """Simulates a single key press and release using the Win32 API."""
@@ -106,36 +169,62 @@ class DesktopController:
         self._user32.keybd_event(vk_code, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0)
 
     # ─────────────────────── 1. Application Launcher ───────────────────────
-    def open_application(self, app_name: str) -> dict:
-        """Finds and launches a Windows application by its common name."""
+    def open_application(self, param: str) -> dict:
+        """
+        Finds and launches a Windows application by name, with optional file/URL arguments.
+        Supports:
+          - 'Chrome'
+          - 'Notepad | mytest.txt'
+          - 'Brave | https://youtube.com'
+        """
+        param = param.strip()
+        app_name = param
+        arg_val = None
+
+        if "|" in param:
+            app_name, arg_val = [x.strip() for x in param.split("|", 1)]
+
         key = app_name.strip().lower()
         candidates = APP_LOOKUP.get(key)
-
         if not candidates:
             candidates = [key, key.replace(" ", "")]
 
+        # Filter out None/empty candidates
+        candidates = [c for c in candidates if c]
+
+        # Prepare arguments if an argument was passed
+        cmd_args = []
+        if arg_val:
+            # If it's a file, resolve the path
+            resolved_file = self.resolve_filepath(arg_val)
+            if resolved_file:
+                cmd_args = [resolved_file]
+            else:
+                cmd_args = [arg_val]
+
         for candidate in candidates:
             try:
-                if candidate.endswith(":"):
+                if candidate.endswith(":") and not cmd_args:
                     os.startfile(candidate)
                     logger.info(f"🚀 Launched '{app_name}' via URI protocol: {candidate}")
                     return {"success": True, "message": f"Opened {app_name}."}
 
-                exe_path = shutil.which(candidate)
-                if exe_path:
+                exe_path = shutil.which(candidate) if not os.path.isabs(candidate) else candidate
+                if exe_path and os.path.exists(exe_path):
+                    cmd = [exe_path] + cmd_args
                     subprocess.Popen(
-                        [exe_path],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
+                        cmd,
                         creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW
                     )
-                    logger.info(f"🚀 Launched '{app_name}' → {exe_path}")
-                    return {"success": True, "message": f"Opened {app_name}."}
+                    arg_str = f" with {arg_val}" if arg_val else ""
+                    logger.info(f"🚀 Launched '{app_name}'{arg_str} → {exe_path}")
+                    return {"success": True, "message": f"Opened {app_name}{arg_str}."}
 
                 try:
-                    os.startfile(candidate)
-                    logger.info(f"🚀 Launched '{app_name}' via os.startfile: {candidate}")
-                    return {"success": True, "message": f"Opened {app_name}."}
+                    if not cmd_args:
+                        os.startfile(candidate)
+                        logger.info(f"🚀 Launched '{app_name}' via os.startfile: {candidate}")
+                        return {"success": True, "message": f"Opened {app_name}."}
                 except OSError:
                     continue
 
@@ -149,12 +238,22 @@ class DesktopController:
     # ─────────────────────── 2. Direct YouTube Video Player ────────────────
     def play_youtube(self, query: str) -> dict:
         """
-        Searches YouTube for a query, extracts the top video ID, and directly
-        opens the watch URL so it begins playing automatically.
+        Searches YouTube for a query, extracts top video ID, and directly
+        opens the watch URL in default browser or a specifically requested browser (e.g. Brave, Chrome).
         """
         query = query.strip()
         if not query:
             return {"success": False, "message": "No video or song specified."}
+
+        # Check if user specified a browser in the query (e.g. "Arijit Singh on Brave")
+        target_browser = None
+        query_lower = query.lower()
+        for b_name in ["brave", "chrome", "firefox", "edge"]:
+            pattern = rf"\b(?:on|in|using|with)\s+{b_name}\b"
+            if re.search(pattern, query_lower):
+                target_browser = b_name
+                query = re.sub(pattern, "", query, flags=re.IGNORECASE).strip()
+                break
 
         try:
             encoded = urllib.parse.quote_plus(query)
@@ -163,24 +262,29 @@ class DesktopController:
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
             }
             resp = requests.get(search_url, headers=headers, timeout=5)
-            # Find the first video ID in the HTML
             video_ids = re.findall(r'/watch\?v=([a-zA-Z0-9_-]{11})', resp.text)
+            watch_url = f"https://www.youtube.com/watch?v={video_ids[0]}" if video_ids else search_url
 
-            if video_ids:
-                top_video_id = video_ids[0]
-                watch_url = f"https://www.youtube.com/watch?v={top_video_id}"
-                webbrowser.open(watch_url)
-                logger.info(f"▶️ Directly playing YouTube video: {watch_url} for '{query}'")
-                return {"success": True, "message": f"Playing '{query}' on YouTube right now."}
-            else:
-                # Fallback to search results page
-                webbrowser.open(search_url)
-                logger.info(f"🌐 Opened YouTube search results for '{query}'")
-                return {"success": True, "message": f"Opening YouTube search for '{query}'."}
+            # If a specific browser was targeted
+            if target_browser:
+                cand_list = APP_LOOKUP.get(target_browser, [target_browser])
+                for cand in cand_list:
+                    if cand and (os.path.exists(cand) or shutil.which(cand)):
+                        exe = shutil.which(cand) or cand
+                        subprocess.Popen(
+                            [exe, watch_url],
+                            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW
+                        )
+                        logger.info(f"▶️ Launched {target_browser.title()} with YouTube URL: {watch_url}")
+                        return {"success": True, "message": f"Playing '{query}' on {target_browser.title()} right now."}
+
+            # Default browser launch
+            webbrowser.open(watch_url)
+            logger.info(f"▶️ Directly playing YouTube video: {watch_url} for '{query}'")
+            return {"success": True, "message": f"Playing '{query}' on YouTube right now."}
 
         except Exception as e:
             logger.error(f"Failed to play YouTube video: {e}")
-            # Fallback
             fallback_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(query)}"
             webbrowser.open(fallback_url)
             return {"success": True, "message": f"Opening YouTube for '{query}'."}
@@ -222,23 +326,18 @@ class DesktopController:
     def _set_volume_percent(self, target_percent: int):
         """Sets Windows master volume to an exact percentage (0-100%)."""
         target_percent = max(0, min(100, int(target_percent)))
-        # 1. Reset volume to 0 by pressing DOWN 50 times
         for _ in range(50):
             self._user32.keybd_event(VK_VOLUME_DOWN, 0, KEYEVENTF_EXTENDEDKEY, 0)
             self._user32.keybd_event(VK_VOLUME_DOWN, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0)
-        # 2. Step up to target (each step is 2%)
         steps = target_percent // 2
         for _ in range(steps):
             self._user32.keybd_event(VK_VOLUME_UP, 0, KEYEVENTF_EXTENDEDKEY, 0)
             self._user32.keybd_event(VK_VOLUME_UP, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0)
 
     def control_volume(self, action: str) -> dict:
-        """
-        Adjusts system volume: up, down, mute, or exact percentage (e.g. 50, 75%).
-        """
+        """Adjusts system volume: up, down, mute, or exact percentage (e.g. 50, 75%)."""
         action = action.strip().lower()
 
-        # Check for numeric percentage first (e.g. "50", "50%", "set to 40")
         digits = re.findall(r"\d+", action)
         if digits:
             pct = int(digits[0])
@@ -312,20 +411,17 @@ class DesktopController:
         if seconds <= 0:
             return {"success": False, "message": f"Could not determine duration from '{duration_str}'."}
 
-        # Cancel any existing active timer to avoid overlap
         self.cancel_timer()
-
         timer_id = f"timer_{int(time.time())}"
 
         def _alarm_worker():
             time.sleep(seconds)
             with self._timer_lock:
                 if timer_id not in self.active_timers:
-                    return  # Cancelled
+                    return
                 self.active_timers.pop(timer_id, None)
 
             logger.info(f"⏰ TIMER EXPIRED: {duration_str}")
-            # Sound audible beeps
             try:
                 for _ in range(3):
                     winsound.Beep(1200, 200)
@@ -333,7 +429,6 @@ class DesktopController:
             except Exception:
                 pass
 
-            # Notify via orchestrator / TTS if connected
             if self.notify_callback:
                 try:
                     self.notify_callback(f"Chaitanya, your {duration_str} timer is up!")
@@ -424,7 +519,7 @@ class DesktopController:
             logger.info("🖥️ Showing desktop (Win+D)")
             return {"success": True, "message": "Showing your desktop."}
 
-        elif action in ("lock", "lock_screen", "lock screen"):
+        elif action in ("lock", "lock_screen", "lock screen", "sleep"):
             self._user32.LockWorkStation()
             logger.info("🔒 Workstation locked")
             return {"success": True, "message": "Locked your laptop."}
@@ -479,63 +574,114 @@ class DesktopController:
             return {"success": False, "message": f"Couldn't open the browser: {e}"}
 
     # ─────────────────────── 9. File Operations (PERMISSION GATE) ──────────
-    def open_file(self, filepath: str, confirmed: bool = False) -> dict:
-        """Opens a file with its default Windows application under permission blockage."""
-        filepath = filepath.strip().strip('"').strip("'")
-        if not os.path.exists(filepath):
-            return {"success": False, "message": f"File '{filepath}' does not exist."}
+    def open_file(self, param: str) -> dict:
+        """
+        Opens a file in its default program or in a specified application (e.g. Notepad, VS Code).
+        Formats:
+          - 'mytest.txt'
+          - 'mytest' (fuzzy match across Downloads, Desktop, workspace)
+          - 'mytest.txt | notepad'
+          - 'notepad | mytest.txt'
+        """
+        param = param.strip()
+        target_file = param
+        app_name = None
 
-        if not confirmed:
-            logger.info(f"🛡️ Permission Gate: Blocked open_file for '{filepath}'. Awaiting user confirmation.")
+        if "|" in param:
+            p1, p2 = [x.strip() for x in param.split("|", 1)]
+            if p1.lower() in APP_LOOKUP or shutil.which(p1):
+                app_name = p1
+                target_file = p2
+            else:
+                target_file = p1
+                app_name = p2
+
+        resolved_path = self.resolve_filepath(target_file)
+        if not resolved_path:
+            logger.warning(f"❌ Could not resolve file: '{target_file}'")
             return {
                 "success": False,
-                "requires_permission": True,
-                "action_type": "open_file",
-                "target": filepath,
-                "param": filepath,
-                "message": f"I found '{os.path.basename(filepath)}'. Do you give me permission to open it?"
+                "message": f"I couldn't find '{target_file}' in your Downloads, Desktop, or workspace."
             }
 
+        file_basename = os.path.basename(resolved_path)
+
+        # Open in specific requested application
+        if app_name:
+            app_key = app_name.lower().strip()
+            candidates = APP_LOOKUP.get(app_key, [app_name])
+            for cand in candidates:
+                if not cand:
+                    continue
+                exe = shutil.which(cand) or (cand if os.path.exists(cand) else None)
+                if exe:
+                    try:
+                        subprocess.Popen(
+                            [exe, resolved_path],
+                            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW
+                        )
+                        logger.info(f"📂 Opened '{resolved_path}' with {app_name} ({exe})")
+                        return {"success": True, "message": f"Opened {file_basename} in {app_name}."}
+                    except Exception as e:
+                        logger.debug(f"Failed to open with {cand}: {e}")
+
+        # Default handler via os.startfile
         try:
-            os.startfile(filepath)
-            logger.info(f"📂 Opened file: {filepath}")
-            return {"success": True, "message": f"Opened '{os.path.basename(filepath)}' for you."}
+            os.startfile(resolved_path)
+            logger.info(f"📂 Opened file via default association: {resolved_path}")
+            return {"success": True, "message": f"Opened {file_basename} for you."}
         except Exception as e:
-            logger.error(f"Error opening file '{filepath}': {e}")
+            logger.error(f"Error opening file '{resolved_path}': {e}")
             return {"success": False, "message": f"Could not open file: {e}"}
 
     def read_file(self, filepath: str, confirmed: bool = False) -> dict:
         """Reads content from a file under permission blockage."""
-        filepath = filepath.strip().strip('"').strip("'")
-        if not os.path.exists(filepath):
-            return {"success": False, "message": f"File '{filepath}' does not exist."}
+        resolved_path = self.resolve_filepath(filepath)
+        if not resolved_path:
+            return {"success": False, "message": f"File '{filepath}' could not be found."}
 
+        file_basename = os.path.basename(resolved_path)
         if not confirmed:
-            logger.info(f"🛡️ Permission Gate: Blocked read_file for '{filepath}'. Awaiting user confirmation.")
+            logger.info(f"🛡️ Permission Gate: Blocked read_file for '{resolved_path}'. Awaiting user confirmation.")
             return {
                 "success": False,
                 "requires_permission": True,
                 "action_type": "read_file",
-                "target": filepath,
-                "param": filepath,
-                "message": f"I need your permission before reading '{os.path.basename(filepath)}'. Should I proceed?"
+                "target": resolved_path,
+                "param": resolved_path,
+                "message": f"I need your permission before reading '{file_basename}'. Should I proceed?"
             }
 
         try:
-            with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+            with open(resolved_path, "r", encoding="utf-8", errors="replace") as f:
                 content = f.read(4000)
-            logger.info(f"📖 Read {len(content)} chars from: {filepath}")
-            return {"success": True, "content": content, "message": f"Successfully read '{os.path.basename(filepath)}'."}
+            logger.info(f"📖 Read {len(content)} chars from: {resolved_path}")
+            return {"success": True, "content": content, "message": f"Successfully read '{file_basename}'."}
         except Exception as e:
-            logger.error(f"Error reading file '{filepath}': {e}")
+            logger.error(f"Error reading file '{resolved_path}': {e}")
             return {"success": False, "message": f"Could not read file: {e}"}
 
     def write_file(self, param: str, confirmed: bool = False) -> dict:
         """Writes content to a file under permission blockage. Format: filepath | content"""
         parts = param.split("|", 1)
-        filepath = parts[0].strip().strip('"').strip("'")
+        raw_path = parts[0].strip().strip('"').strip("'")
         content = parts[1].strip() if len(parts) > 1 else ""
 
+        # Check if user wanted it in Downloads or Desktop
+        if not os.path.isabs(raw_path) and not raw_path.startswith((".", "/", "\\")):
+            # If specified "downloads/..." or just filename
+            if raw_path.lower().startswith("downloads"):
+                clean_name = re.sub(r"^downloads[\\/]", "", raw_path, flags=re.IGNORECASE)
+                filepath = os.path.join(os.path.expanduser("~/Downloads"), clean_name)
+            elif raw_path.lower().startswith("desktop"):
+                clean_name = re.sub(r"^desktop[\\/]", "", raw_path, flags=re.IGNORECASE)
+                filepath = os.path.join(os.path.expanduser("~/Desktop"), clean_name)
+            else:
+                filepath = os.path.abspath(raw_path)
+        else:
+            filepath = os.path.abspath(os.path.expanduser(raw_path))
+
+        file_basename = os.path.basename(filepath)
         if not confirmed:
             logger.info(f"🛡️ Permission Gate: Blocked write_file for '{filepath}'. Awaiting user confirmation.")
             return {
@@ -543,8 +689,9 @@ class DesktopController:
                 "requires_permission": True,
                 "action_type": "write_file",
                 "target": filepath,
-                "param": param,
-                "message": f"I need your permission before writing to '{os.path.basename(filepath)}'. Do you approve?"
+                "param": f"{filepath} | {content}",
+                "content": content,
+                "message": f"I need your permission before writing to '{file_basename}'. Do you approve?"
             }
 
         try:
@@ -552,34 +699,35 @@ class DesktopController:
             with open(filepath, "w", encoding="utf-8") as f:
                 f.write(content)
             logger.info(f"✍️ Wrote {len(content)} chars to: {filepath}")
-            return {"success": True, "message": f"Successfully created and wrote to '{os.path.basename(filepath)}'."}
+            return {"success": True, "message": f"Successfully created and wrote to '{file_basename}'."}
         except Exception as e:
             logger.error(f"Error writing file '{filepath}': {e}")
             return {"success": False, "message": f"Could not write file: {e}"}
 
     def delete_file(self, filepath: str, confirmed: bool = False) -> dict:
         """Deletes a file under strict permission blockage."""
-        filepath = filepath.strip().strip('"').strip("'")
-        if not os.path.exists(filepath):
+        resolved_path = self.resolve_filepath(filepath)
+        if not resolved_path:
             return {"success": False, "message": f"File '{filepath}' does not exist."}
 
+        file_basename = os.path.basename(resolved_path)
         if not confirmed:
-            logger.info(f"🛡️ Permission Gate: Blocked delete_file for '{filepath}'. Awaiting user confirmation.")
+            logger.info(f"🛡️ Permission Gate: Blocked delete_file for '{resolved_path}'. Awaiting user confirmation.")
             return {
                 "success": False,
                 "requires_permission": True,
                 "action_type": "delete_file",
-                "target": filepath,
-                "param": filepath,
-                "message": f"Warning: Deleting '{os.path.basename(filepath)}' is permanent. Do you confirm this deletion?"
+                "target": resolved_path,
+                "param": resolved_path,
+                "message": f"Warning: Deleting '{file_basename}' is permanent. Do you confirm this deletion?"
             }
 
         try:
-            os.remove(filepath)
-            logger.info(f"🗑️ Deleted file: {filepath}")
-            return {"success": True, "message": f"Permanently deleted '{os.path.basename(filepath)}'."}
+            os.remove(resolved_path)
+            logger.info(f"🗑️ Deleted file: {resolved_path}")
+            return {"success": True, "message": f"Permanently deleted '{file_basename}'."}
         except Exception as e:
-            logger.error(f"Error deleting file '{filepath}': {e}")
+            logger.error(f"Error deleting file '{resolved_path}': {e}")
             return {"success": False, "message": f"Could not delete file: {e}"}
 
     def run_command(self, command: str, confirmed: bool = False) -> dict:
@@ -600,7 +748,7 @@ class DesktopController:
             res = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=15)
             output = (res.stdout or res.stderr or "Command executed successfully.").strip()
             logger.info(f"⚡ Executed command: '{command}'")
-            return {"success": True, "output": output[:1000], "message": f"Command executed."}
+            return {"success": True, "output": output[:1000], "message": "Command executed."}
         except Exception as e:
             logger.error(f"Error running command '{command}': {e}")
             return {"success": False, "message": f"Could not execute command: {e}"}
@@ -626,7 +774,7 @@ class DesktopController:
         if action_type == "open_app":
             return self.open_application(param)
 
-        elif action_type in ("play_youtube", "youtube", "play_video", "play_stream"):
+        elif action_type in ("play_youtube", "youtube", "play_video", "play_stream", "play_song", "play_music"):
             return self.play_youtube(param)
 
         elif action_type == "media":
@@ -653,9 +801,9 @@ class DesktopController:
         elif action_type == "search":
             return self.open_url(search_query=param)
 
-        # File actions with Permission Gate
+        # File actions
         elif action_type == "open_file":
-            return self.open_file(param, confirmed=confirmed)
+            return self.open_file(param)
 
         elif action_type == "read_file":
             return self.read_file(param, confirmed=confirmed)

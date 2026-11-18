@@ -253,8 +253,26 @@ class TanviOrchestrator:
                     if is_affirmative:
                         perm = self.pending_permission
                         self.pending_permission = None
+                        param = perm.get('param', '')
+
+                        # Check if user instructed a specific folder (e.g. "in downloads", "on desktop")
+                        if "download" in clean_ans:
+                            parts = param.split("|", 1)
+                            b_name = os.path.basename(parts[0].strip())
+                            content = parts[1] if len(parts) > 1 else ""
+                            new_path = os.path.join(os.path.expanduser("~/Downloads"), b_name)
+                            param = f"{new_path} | {content}"
+                            logger.info(f"📂 Re-routed file target to Downloads: {new_path}")
+                        elif "desktop" in clean_ans:
+                            parts = param.split("|", 1)
+                            b_name = os.path.basename(parts[0].strip())
+                            content = parts[1] if len(parts) > 1 else ""
+                            new_path = os.path.join(os.path.expanduser("~/Desktop"), b_name)
+                            param = f"{new_path} | {content}"
+                            logger.info(f"📂 Re-routed file target to Desktop: {new_path}")
+
                         logger.info(f"🛡️ User GRANTED permission for {perm['action_type']} on '{perm['target']}'")
-                        action_str = f"{perm['action_type']}: {perm['param']}"
+                        action_str = f"{perm['action_type']}: {param}"
                         res = self.hands.execute_action(action_str, confirmed=True)
                         reply = res.get("message", "Permission granted. Action executed.")
                         self.tts.speak(reply)
