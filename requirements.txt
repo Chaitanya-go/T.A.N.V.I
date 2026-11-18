@@ -27,6 +27,9 @@ fastembed>=0.8.0
 Pillow>=10.0.0
 mss>=10.0.0
 
+# Phase 4: Desktop Control (Hands)
+psutil>=5.9.0
+
 # Utilities
 pyyaml>=6.0
 colorama>=0.4.6

@@ -17,6 +17,7 @@ from modules.tts import TextToSpeech
 from modules.internet import WebSearcher
 from modules.memory import MemoryManager
 from modules.vision import ScreenVision
+from modules.hands import DesktopController
 
 logger = get_logger("Orchestrator")
 
@@ -101,6 +102,9 @@ class TanviOrchestrator:
         
         # 7. Vision (Screen Capture)
         self.vision = ScreenVision()
+        
+        # 8. Hands (Desktop Control)
+        self.hands = DesktopController()
         
         logger.info("All systems online and ready.")
 
@@ -331,6 +335,7 @@ class TanviOrchestrator:
                         memory_match = re.search(r'<MEMORY>(.*?)</MEMORY>', full_response, re.IGNORECASE | re.DOTALL)
                         screen_match = re.search(r'<SCREEN>(.*?)</SCREEN>', full_response, re.IGNORECASE | re.DOTALL)
                         speed_match = re.search(r'<SPEED>(.*?)</SPEED>', full_response, re.IGNORECASE | re.DOTALL)
+                        action_match = re.search(r'<ACTION>(.*?)</ACTION>', full_response, re.IGNORECASE | re.DOTALL)
                         
                         if speed_match:
                             val = speed_match.group(1).strip().lower()
@@ -349,6 +354,27 @@ class TanviOrchestrator:
                                 except Exception:
                                     pass
                             self.tts.set_speed(new_speed)
+                        
+                        if action_match:
+                            action_payload = action_match.group(1).strip()
+                            logger.info(f"🤖 AI triggered system action: '{action_payload}'")
+                            result = self.hands.execute_action(action_payload)
+                            
+                            # For system_vitals: re-prompt the LLM with the data so she speaks it naturally
+                            if "system_vitals" in action_payload.lower() and result.get("success"):
+                                vitals_summary = result.get("summary", "")
+                                audio_q.put(None)
+                                tts_thread.join()
+                                self.tts.wait_until_finished()
+                                
+                                llm_prompt = (
+                                    f"System Note: Here are the user's current system vitals:\n\n{vitals_summary}\n\n"
+                                    f"Now report these stats to the user in a natural, conversational way. "
+                                    f"Be concise and friendly. Do NOT use markdown or tool tags."
+                                )
+                                agent_loop = True
+                                audio_was_spoken = False
+                                continue
                         
                         if search_match:
                             search_query = search_match.group(1).strip()
