@@ -54,10 +54,16 @@ class LLMClient:
         self.history = [{'role': 'system', 'content': self.system_prompt}]
         logger.info("Conversation history reset.")
 
-    def chat_stream(self, user_text: str) -> Generator[str, None, None]:
-        """Sends user text to the active LLM provider and yields response tokens as they stream."""
-        self.history.append({'role': 'user', 'content': user_text})
-        logger.info(f"User: {user_text}")
+    def chat_stream(self, user_text: str, image_bytes: bytes = None) -> Generator[str, None, None]:
+        """Sends user text (and optional visual image bytes) to the active LLM provider and yields response tokens as they stream."""
+        msg_entry = {'role': 'user', 'content': user_text}
+        if image_bytes:
+            msg_entry['image_bytes'] = image_bytes
+            logger.info(f"User: {user_text} [Attached Screen Image: {len(image_bytes)/1024:.1f} KB]")
+        else:
+            logger.info(f"User: {user_text}")
+
+        self.history.append(msg_entry)
 
         if self.provider == "gemini":
             yield from self._chat_stream_gemini()
@@ -65,7 +71,7 @@ class LLMClient:
             yield from self._chat_stream_ollama(model_override=self.model)
 
     def _chat_stream_gemini(self) -> Generator[str, None, None]:
-        """Streams response tokens using Google Gemini API."""
+        """Streams response tokens using Google Gemini API with multimodal vision support."""
         try:
             # Extract system instruction from history[0]
             system_instruction = self.history[0]['content'] if self.history else self.system_prompt
@@ -75,12 +81,19 @@ class LLMClient:
             for msg in self.history[1:]:
                 role = 'model' if msg['role'] == 'assistant' else 'user'
                 content_text = msg['content'] or ""
-                contents.append(types.Content(role=role, parts=[types.Part.from_text(text=content_text)]))
+                parts = []
+                
+                # Attach multimodal screenshot if provided on this turn
+                if msg.get('image_bytes'):
+                    parts.append(types.Part.from_bytes(data=msg['image_bytes'], mime_type='image/jpeg'))
+                    
+                parts.append(types.Part.from_text(text=content_text))
+                contents.append(types.Content(role=role, parts=parts))
 
             config = types.GenerateContentConfig(
                 system_instruction=system_instruction,
                 temperature=self.options.get('temperature', 0.7),
-                max_output_tokens=self.options.get('num_predict', 512)
+                max_output_tokens=self.options.get('num_predict', 1024)
             )
 
             stream = self.gemini_client.models.generate_content_stream(
@@ -99,6 +112,12 @@ class LLMClient:
             # Append assistant's response to history
             self.history.append({'role': 'assistant', 'content': full_response})
             logger.info(f"TANVI (Gemini): {full_response.strip()}")
+            
+            # Free up heavy image bytes from RAM once processed
+            for m in self.history:
+                if 'image_bytes' in m:
+                    m['image_bytes'] = None
+                    
             self._prune_history()
 
         except Exception as e:

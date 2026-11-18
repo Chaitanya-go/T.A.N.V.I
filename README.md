@@ -23,6 +23,7 @@
 * 🧠 **Frontier Cloud Intelligence with Offline Fallback:** Powered by **Google Gemini 3.5 Flash Lite** for deep contextual reasoning, with automatic failover to local **Ollama (`qwen2.5:3b`)**.
 * 🗣️ **Ultra-Realistic Human Voice:** High-fidelity neural speech synthesis via Edge-TTS (`en-US-AvaNeural` / `en-IN-NeerjaExpressiveNeural`) with threaded, gapless streaming audio playback.
 * 🌐 **Zero-Misinformation Real-Time Search:** Multi-tier search architecture utilizing live Google News RSS feeds with exact publication timestamps and Tavily AI search mode.
+* 👁️ **Multimodal Screen Vision ("Look at my Screen"):** Native desktop capture (`modules/vision.py`) streaming high-resolution visual context directly to Gemini 3.5 Flash Lite to diagnose errors, inspect code, and explain diagrams.
 * 💾 **Long-Term Vector Memory (RAG):** Local semantic vector database powered by `sqlite-vec` and `fastembed` that remembers your preferences and personal facts across sessions.
 
 ---
@@ -86,6 +87,7 @@ T.A.N.V.I/
 │   ├── memory.py                 # SQLite-vec semantic memory manager
 │   ├── stt.py                    # Groq Whisper audio recording & transcription
 │   ├── tts.py                    # Edge-TTS & native Windows audio pipeline
+│   ├── vision.py                 # Multimodal screen capture & visual intent engine
 │   └── wake_word.py              # openWakeWord acoustic detection
 ├── utils/
 │   ├── audio.py                  # Audio normalization and device utilities

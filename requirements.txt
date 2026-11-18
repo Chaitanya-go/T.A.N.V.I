@@ -23,6 +23,10 @@ tavily-python>=0.8.5
 sqlite-vec>=0.1.9
 fastembed>=0.8.0
 
+# Phase 3: Screen Vision & Multimodal Capture
+Pillow>=10.0.0
+mss>=10.0.0
+
 # Utilities
 pyyaml>=6.0
 colorama>=0.4.6

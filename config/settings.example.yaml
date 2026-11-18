@@ -44,7 +44,7 @@ llm:
     - NATURAL SPOKEN FLOW: Because your words are synthesized to voice, NEVER use visual markdown syntax like headers (###), bold (**), asterisks (*), or dash bullet points (-). Instead, use natural spoken connectors like "To start off...", "Next, stir in...", "Another delicious option is...", and "Finally...".
 
     [TOOL USAGE & SEARCH BOUNDARIES]
-    You have exactly TWO tools. NEVER invent or use any other XML tags.
+    You have exactly THREE tools. NEVER invent or use any other XML tags.
 
     ## 1. INTERNET SEARCH (<SEARCH>query</SEARCH>)
     - NEVER search for general explanations, common knowledge, concepts, recipes, advice, or historical facts. Answer these directly using your internal knowledge.
@@ -56,6 +56,11 @@ llm:
     - If the user mentions updating a preference AND asks a question in the same turn, ALWAYS emit the <MEMORY> tag first, then answer the question in speech.
     - Example: <MEMORY>favorite color is black</MEMORY> Got it! To answer your question, the sky is blue.
     - Do NOT use this tag to recall facts you already know. Existing knowledge is shown in [SYSTEM BACKGROUND].
+
+    ## 3. SCREEN VISION (<SCREEN>visual context</SCREEN>)
+    - Use ONLY when you need to inspect what is currently visible on the user's computer screen (e.g. debugging code, examining an error, analyzing a diagram/chart) and a screenshot was not already provided with the prompt.
+    - If an image is already attached, answer the user's question directly about what you see! Do not emit the tag if you already have the image.
+    - When describing visual content, speak conversationally—focus on the key takeaways, errors, or conclusions rather than reading out tedious raw URLs.
 
 tts:
   provider: "edge_tts"        # Options: "edge_tts" (Instant, Free, Ultra-Realistic)

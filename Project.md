@@ -25,6 +25,7 @@
 | **LLM / Brain** | `Google Gemini API` | `gemini-3.5-flash-lite`. Frontier-level intelligence, streaming tokens, with local Ollama fallback. |
 | **Text-to-Speech**| `modules/tts.py` | Ultra-realistic voices via Edge-TTS (`en-US-AvaNeural`, `en-IN-NeerjaExpressiveNeural`). 100% free, zero credit card, zero cloud billing. |
 | **Web Search** | `modules/internet.py` | Multi-strategy search: Google News RSS (real-time timestamped news from Google, free, no keys needed), Tavily AI Search (optional AI-synthesized answer mode), and DuckDuckGo fallback. |
+| **Vision / Eyes** | `modules/vision.py` | Real-time desktop screen capture via Win32 `OpenInputDesktop` & `Pillow` streamed directly to Gemini 3.5 Flash Lite multimodal vision. |
 | **Audio I/O** | `sounddevice` / `wave` | Microphone and speaker control in Python. |
 | **Memory** | `sqlite-vec` / `fastembed` | Phase 2 vector database for RAG (Retrieval-Augmented Generation). |
 
@@ -51,12 +52,13 @@ TANVI operates on an **Event-Driven State Machine** within `core/orchestrator.py
 - [x] Text-to-Speech upgrade to high-fidelity Edge-TTS (`en-US-AvaNeural`) with ₹0 budget (no GCP billing or credit cards needed).
 - [x] Long-Term Memory (Phase 2): `sqlite-vec` + `fastembed` with temporal timestamps.
 - [x] Published project to GitHub: [https://github.com/Chaitanya-go/T.A.N.V.I.git](https://github.com/Chaitanya-go/T.A.N.V.I.git) with protected API keys and clean documentation.
+- [x] Screen Vision (Phase 3): Multimodal screen capture (`modules/vision.py`) enabling TANVI to see, explain, and debug whatever is on your desktop in real-time.
 
-**Pending (Phase 3 - Desktop, Vision & Mobile):**
-- [ ] Document Reader (`modules/documents.py`): Implement `PyMuPDF` and `Docling` for parsing PDFs and Word documents into Markdown.
+**Pending (Phase 3 - Desktop, Control & Voice):**
 - [ ] System Control (`modules/system_control.py`): Replace fragile pixel-clicking with `uiautomation` and `pywin32` for robust Windows OS interactions.
+- [ ] Document Reader (`modules/documents.py`): Implement `PyMuPDF` and `Docling` for parsing PDFs and Word documents into Markdown.
+- [ ] Custom Voice Clone: RVC pipeline for `Tanvi_200e_2000s.pth`.
 - [ ] Mobile Integration: Script KDE Connect CLI for notifications and clipboard sync.
-- [ ] Vision Capabilities: Explore `MediaPipe` or `Moondream2` for CPU-optimized webcam analysis.
 
 ## 6. Directory Structure
 ```text

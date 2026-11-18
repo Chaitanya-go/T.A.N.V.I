@@ -16,6 +16,7 @@ from modules.llm import LLMClient
 from modules.tts import TextToSpeech
 from modules.internet import WebSearcher
 from modules.memory import MemoryManager
+from modules.vision import ScreenVision
 
 logger = get_logger("Orchestrator")
 
@@ -97,6 +98,9 @@ class TanviOrchestrator:
         
         # 6. Memory (Storage)
         self.memory = MemoryManager()
+        
+        # 7. Vision (Screen Capture)
+        self.vision = ScreenVision()
         
         logger.info("All systems online and ready.")
 
@@ -232,6 +236,12 @@ class TanviOrchestrator:
                 agent_loop = True
                 audio_was_spoken = False  # Track if she actually said anything
                 
+                # Check for proactive visual intent (e.g. "look at my screen", "what am I looking at")
+                active_image = None
+                if self.vision.is_visual_request(user_text):
+                    logger.info("👁️ Screen vision triggered: capturing desktop screenshot...")
+                    active_image = self.vision.capture_screen()
+                
                 # Cache the memory search ONCE per user turn (avoids redundant embedding on re-prompts)
                 cached_memory = self.memory.search_memory(user_text)
                 
@@ -269,7 +279,10 @@ class TanviOrchestrator:
                     full_response = ""
                     in_code_block = False
                     
-                    for token in self.llm.chat_stream(llm_prompt):
+                    current_image = active_image
+                    active_image = None  # Consume image for this iteration
+                    
+                    for token in self.llm.chat_stream(llm_prompt, image_bytes=current_image):
                         full_response += token
                         
                         # Track code blocks by counting triple-backtick occurrences
@@ -309,6 +322,7 @@ class TanviOrchestrator:
                     # Check if the LLM used any tools
                     search_match = re.search(r'<SEARCH>(.*?)</SEARCH>', full_response, re.IGNORECASE | re.DOTALL)
                     memory_match = re.search(r'<MEMORY>(.*?)</MEMORY>', full_response, re.IGNORECASE | re.DOTALL)
+                    screen_match = re.search(r'<SCREEN>(.*?)</SCREEN>', full_response, re.IGNORECASE | re.DOTALL)
                     
                     if search_match:
                         search_query = search_match.group(1).strip()
@@ -334,6 +348,23 @@ class TanviOrchestrator:
                         agent_loop = True
                         audio_was_spoken = False  # Reset for the answer turn
                         continue  # Re-enter the while loop
+                    
+                    if screen_match:
+                        visual_focus = screen_match.group(1).strip()
+                        logger.info(f"👁️ AI requested screen inspection: '{visual_focus}'")
+                        audio_q.put("Let me take a look at your screen.")
+                        audio_q.put(None)
+                        tts_thread.join()
+                        self.tts.wait_until_finished()
+                        
+                        active_image = self.vision.capture_screen()
+                        llm_prompt = (
+                            f"System Note: A fresh screenshot of the user's screen has been captured and attached.\n"
+                            f"Now answer the user's request: '{user_text}'. Visual focus: {visual_focus}."
+                        )
+                        agent_loop = True
+                        audio_was_spoken = False
+                        continue
                     
                     if memory_match:
                         fact = memory_match.group(1).strip()
