@@ -141,10 +141,11 @@ PROTECTED_PROJECT_FILES = {
 
 # Common directories and extensions for smart path resolution
 COMMON_DIRS = [
-    os.getcwd(),                          # Priority 1: Current TANVI project workspace
-    os.path.expanduser("~/Downloads"),    # Priority 2: Downloads
-    os.path.expanduser("~/Desktop"),      # Priority 3: Desktop
-    os.path.expanduser("~/Documents"),    # Priority 4: Documents
+    os.getcwd(),                                      # Priority 1: Current TANVI project workspace
+    os.path.join(os.getcwd(), "config"),              # Priority 2: Config directory
+    os.path.expanduser("~/Downloads"),                # Priority 3: Downloads
+    os.path.expanduser("~/Desktop"),                  # Priority 4: Desktop
+    os.path.expanduser("~/Documents"),                # Priority 5: Documents
 ]
 COMMON_EXTS = ["", ".txt", ".py", ".cpp", ".c", ".java", ".json", ".md", ".html", ".pdf", ".docx", ".csv", ".log"]
 
@@ -497,6 +498,8 @@ class DesktopController:
     def _parse_duration_seconds(self, duration_str: str) -> int:
         """Converts strings like '5 minutes', '10 seconds', '1 hour', '10s' to seconds."""
         duration_str = duration_str.lower().strip()
+        if not duration_str or "-" in duration_str:
+            return 0
         total_seconds = 0
 
         hours = re.findall(r'(\d+)\s*(?:hours?|hrs?|h)', duration_str)
@@ -736,6 +739,8 @@ class DesktopController:
                 p4 = parts[3].lower()
                 if p4 in ("right", "r"):
                     button = "right"
+
+            clicks = max(1, min(3, clicks))
 
             self._user32.SetCursorPos(x, y)
             time.sleep(0.05)
@@ -1044,6 +1049,11 @@ class DesktopController:
         Guarded by Project Protection Shield to prevent accidental deletion of TANVI or system files.
         """
         filepath = filepath.strip().strip('"').strip("'")
+        norm_input = os.path.basename(filepath.replace('\\', '/')).lower()
+        if norm_input in PROTECTED_PROJECT_FILES:
+            logger.error(f"🛡️ SAFETY SHIELD BLOCKED: Attempted deletion of protected file: {filepath}")
+            return {"success": False, "message": f"Safety Shield: I cannot delete core system file '{norm_input}'."}
+
         resolved_path = self.resolve_filepath(filepath)
         if not resolved_path or not os.path.exists(resolved_path):
             return {"success": False, "message": f"File '{filepath}' does not exist."}
@@ -1056,7 +1066,8 @@ class DesktopController:
             logger.error(f"🛡️ SAFETY SHIELD BLOCKED: Attempted deletion of protected root: {resolved_path}")
             return {"success": False, "message": "Safety Shield: I am strictly blocked from deleting core directories or the TANVI folder itself."}
 
-        if file_basename.lower() in PROTECTED_PROJECT_FILES and os.path.abspath(os.path.dirname(resolved_path)).lower() == os.path.abspath(os.getcwd()).lower():
+        ws_root = os.path.abspath(os.getcwd()).lower()
+        if file_basename.lower() in PROTECTED_PROJECT_FILES or norm_path.startswith(os.path.join(ws_root, "config")):
             logger.error(f"🛡️ SAFETY SHIELD BLOCKED: Attempted deletion of core project file: {resolved_path}")
             return {"success": False, "message": f"Safety Shield: I cannot delete core system file '{file_basename}'."}
 
