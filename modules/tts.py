@@ -130,6 +130,14 @@ class TextToSpeech:
         with open(output_file, "wb") as out:
             out.write(response.audio_content)
 
+    def set_speed(self, speed: float):
+        """Dynamically updates the speaking speed multiplier (e.g. 0.8 = slower, 1.05 = normal, 1.3 = fast)."""
+        self.speed = max(0.6, min(2.0, float(speed)))
+        rate_diff = int((self.speed - 1.0) * 100)
+        self.rate_str = f"+{rate_diff}%" if rate_diff >= 0 else f"{rate_diff}%"
+        logger.info(f"🎙️ Speaking speed dynamically updated to: {self.speed:.2f}x ({self.rate_str})")
+        return self.speed
+
     def speak(self, text):
         """Enqueue text for generation and playback."""
         if not text.strip():

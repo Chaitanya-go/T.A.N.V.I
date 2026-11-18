@@ -323,6 +323,25 @@ class TanviOrchestrator:
                     search_match = re.search(r'<SEARCH>(.*?)</SEARCH>', full_response, re.IGNORECASE | re.DOTALL)
                     memory_match = re.search(r'<MEMORY>(.*?)</MEMORY>', full_response, re.IGNORECASE | re.DOTALL)
                     screen_match = re.search(r'<SCREEN>(.*?)</SCREEN>', full_response, re.IGNORECASE | re.DOTALL)
+                    speed_match = re.search(r'<SPEED>(.*?)</SPEED>', full_response, re.IGNORECASE | re.DOTALL)
+                    
+                    if speed_match:
+                        val = speed_match.group(1).strip().lower()
+                        new_speed = self.tts.speed
+                        if any(w in val for w in ["fast", "quick", "increase", "speed up", "faster"]):
+                            new_speed = min(1.75, self.tts.speed + 0.15)
+                        elif any(w in val for w in ["slow", "decrease", "reduce", "slow down", "slower"]):
+                            new_speed = max(0.7, self.tts.speed - 0.15)
+                        elif any(w in val for w in ["normal", "default", "reset"]):
+                            new_speed = 1.05
+                        else:
+                            try:
+                                nums = re.findall(r"[\d.]+", val)
+                                if nums:
+                                    new_speed = float(nums[0])
+                            except Exception:
+                                pass
+                        self.tts.set_speed(new_speed)
                     
                     if search_match:
                         search_query = search_match.group(1).strip()
