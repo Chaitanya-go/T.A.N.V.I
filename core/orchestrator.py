@@ -114,6 +114,86 @@ class TanviOrchestrator:
         logger.info(f"⏰ TIMER ALERT: {message}")
         self.tts.speak(message)
 
+    def _check_permission_response(self, text):
+        """
+        Checks if user input is an affirmative confirmation or negative cancellation.
+        Returns: 'affirmative', 'negative', or None
+        """
+        clean_lower = text.lower()
+        words = set(re.findall(r"\b[a-z]+\b", clean_lower))
+
+        affirmatives = {
+            "yes", "yeah", "yep", "sure", "proceed", "confirm",
+            "confirmed", "approved", "ok", "okay", "execute", "executed",
+            "grant", "granted", "fine", "yup", "alright"
+        }
+        negatives = {
+            "no", "nope", "cancel", "don't", "stop", "never", "mind", "abort",
+            "reject", "negative", "wait", "hold"
+        }
+
+        has_affirmative_word = bool(words & affirmatives)
+        has_negative_word = bool(words & negatives)
+
+        phrase_matches = any(phrase in clean_lower for phrase in [
+            "do it", "go ahead", "make it happen", "run it", "delete it", "trash it",
+            "move it", "yes please", "sure thing", "yeah executed", "please do"
+        ])
+
+        if (has_affirmative_word or phrase_matches) and not has_negative_word:
+            return "affirmative"
+        elif has_negative_word and not has_affirmative_word:
+            return "negative"
+        return None
+
+    def _execute_pending_permission(self, user_text):
+        """
+        Executes or cancels a pending permission if user confirmed/denied.
+        Returns True if handled, False if not a direct confirmation/denial.
+        """
+        if not self.pending_permission:
+            return False
+
+        resp_type = self._check_permission_response(user_text)
+        if resp_type == "affirmative":
+            perm = self.pending_permission
+            self.pending_permission = None
+            param = perm.get('param', '')
+            clean_lower = user_text.lower()
+
+            if "download" in clean_lower:
+                parts = param.split("|", 1)
+                b_name = os.path.basename(parts[0].strip())
+                content = parts[1] if len(parts) > 1 else ""
+                new_path = os.path.join(os.path.expanduser("~/Downloads"), b_name)
+                param = f"{new_path} | {content}"
+                logger.info(f"📂 Re-routed file target to Downloads: {new_path}")
+            elif "desktop" in clean_lower:
+                parts = param.split("|", 1)
+                b_name = os.path.basename(parts[0].strip())
+                content = parts[1] if len(parts) > 1 else ""
+                new_path = os.path.join(os.path.expanduser("~/Desktop"), b_name)
+                param = f"{new_path} | {content}"
+                logger.info(f"📂 Re-routed file target to Desktop: {new_path}")
+
+            logger.info(f"🛡️ User GRANTED permission for {perm['action_type']} on '{perm['target']}'")
+            action_str = f"{perm['action_type']}: {param}"
+            res = self.hands.execute_action(action_str, confirmed=True)
+            reply = res.get("message", "Permission granted. Action executed.")
+            self.tts.speak(reply)
+            self.tts.wait_until_finished()
+            return True
+
+        elif resp_type == "negative":
+            perm = self.pending_permission
+            self.pending_permission = None
+            logger.info(f"🛡️ User DENIED permission for {perm['action_type']} on '{perm['target']}'")
+            self.tts.speak("Understood, action cancelled. I won't touch that file.")
+            self.tts.wait_until_finished()
+            return True
+
+        return False
+
     # ------------------------------------------------------------------
     # Helper methods for clean speech output and history management
     # ------------------------------------------------------------------
@@ -239,73 +319,9 @@ class TanviOrchestrator:
                     
                 logger.info(f"User asked: '{user_text}'")
                 
-                # --------------------------------------------------
-                # PERMISSION GATE: Handle Pending File/Command Approvals
-                # --------------------------------------------------
-                if self.pending_permission:
-                    clean_lower = user_text.lower()
-                    words = set(re.findall(r"\b[a-z]+\b", clean_lower))
-                    
-                    affirmatives = {
-                        "yes", "yeah", "yep", "sure", "proceed", "go", "ahead", "confirm",
-                        "confirmed", "do", "approved", "ok", "okay", "execute", "executed",
-                        "grant", "granted", "fine", "yup", "alright", "please"
-                    }
-                    negatives = {
-                        "no", "nope", "cancel", "don't", "stop", "never", "mind", "abort",
-                        "reject", "negative", "wait", "hold"
-                    }
-                    
-                    has_affirmative_word = bool(words & affirmatives)
-                    has_negative_word = bool(words & negatives)
-                    
-                    phrase_matches = any(phrase in clean_lower for phrase in [
-                        "do it", "go ahead", "make it happen", "run it", "delete it", "trash it",
-                        "move it", "yes please", "sure thing", "yeah executed"
-                    ])
-                    
-                    is_affirmative = (has_affirmative_word or phrase_matches) and not has_negative_word
-                    is_negative = has_negative_word and not has_affirmative_word
-                    
-                    if is_affirmative:
-                        perm = self.pending_permission
-                        self.pending_permission = None
-                        param = perm.get('param', '')
-
-                        # Check if user instructed a specific folder (e.g. "in downloads", "on desktop")
-                        if "download" in clean_lower:
-                            parts = param.split("|", 1)
-                            b_name = os.path.basename(parts[0].strip())
-                            content = parts[1] if len(parts) > 1 else ""
-                            new_path = os.path.join(os.path.expanduser("~/Downloads"), b_name)
-                            param = f"{new_path} | {content}"
-                            logger.info(f"📂 Re-routed file target to Downloads: {new_path}")
-                        elif "desktop" in clean_lower:
-                            parts = param.split("|", 1)
-                            b_name = os.path.basename(parts[0].strip())
-                            content = parts[1] if len(parts) > 1 else ""
-                            new_path = os.path.join(os.path.expanduser("~/Desktop"), b_name)
-                            param = f"{new_path} | {content}"
-                            logger.info(f"📂 Re-routed file target to Desktop: {new_path}")
-
-                        logger.info(f"🛡️ User GRANTED permission for {perm['action_type']} on '{perm['target']}'")
-                        action_str = f"{perm['action_type']}: {param}"
-                        res = self.hands.execute_action(action_str, confirmed=True)
-                        reply = res.get("message", "Permission granted. Action executed.")
-                        self.tts.speak(reply)
-                        self.tts.wait_until_finished()
-                        continue
-                    elif is_negative:
-                        perm = self.pending_permission
-                        self.pending_permission = None
-                        logger.info(f"🛡️ User DENIED permission for {perm['action_type']} on '{perm['target']}'")
-                        self.tts.speak("Understood, action cancelled. I won't touch that file.")
-                        self.tts.wait_until_finished()
-                        continue
-                    else:
-                        # User asked a question or asked for clarification (e.g. "will it be sent to recycle bin?")
-                        # Retain self.pending_permission so a subsequent "yeah do it" executes!
-                        logger.info(f"🛡️ User asked a question during pending permission. Retaining pending action for '{self.pending_permission['target']}'.")
+                # Check if user is answering a pending permission request
+                if self._execute_pending_permission(user_text):
+                    continue
                 
                 # ==========================================
                 # STATE 3: THINKING & SPEAKING (Agentic Loop)
@@ -438,6 +454,13 @@ class TanviOrchestrator:
                             if result.get("requires_permission"):
                                 self.pending_permission = result
                                 perm_msg = result.get("message", "I need your permission before proceeding.")
+                                # Drain any contradictory "Done!" claims from audio_q
+                                while not audio_q.empty():
+                                    try:
+                                        audio_q.get_nowait()
+                                        audio_q.task_done()
+                                    except Exception:
+                                        break
                                 audio_q.put(perm_msg)
                                 audio_was_spoken = True
                             
@@ -572,6 +595,11 @@ class TanviOrchestrator:
                         user_interruption = self.stt.transcribe(audio) if len(audio) > 0 else ""
                         if user_interruption.strip():
                             logger.info(f"User interrupted with: '{user_interruption}'")
+                            
+                            # CRITICAL: Check if user interrupted to answer a pending permission
+                            if self._execute_pending_permission(user_interruption):
+                                self.tts.reset_turn_tracking()
+                                break  # Completed confirmed action, end agent turn cleanly!
                             
                             spoken_summary = " ".join(int_data.get('spoken', []))
                             cutoff_sent = int_data.get('interrupted_during') or ""
