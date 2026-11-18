@@ -125,11 +125,18 @@ class SpeechToText:
     def transcribe(self, audio_data):
         """
         Packages the audio data into a WAV file and transcribes it instantly via Groq API.
+        Includes pre-flight energy checks and comprehensive hallucination guards.
         """
         if audio_data is None or len(audio_data) == 0:
             return ""
             
-        logger.info("Transcribing via Groq Cloud...")
+        # 1. Pre-flight silence/energy guard: don't waste API calls on near-zero RMS energy
+        rms = float(np.sqrt(np.mean(audio_data**2)))
+        if rms < 0.003:
+            logger.debug(f"Audio below audible energy threshold (RMS: {rms:.5f}). Ignoring.")
+            return ""
+            
+        logger.info(f"Transcribing via Groq Cloud (RMS: {rms:.4f})...")
         
         # Convert float32 array (-1.0 to 1.0) to int16 format
         audio_int16 = np.int16(audio_data * 32767)
@@ -153,20 +160,37 @@ class SpeechToText:
                 data={
                     "model": self.model_size,
                     "language": self.language
-                }
+                },
+                timeout=10
             )
             response.raise_for_status()
             
             result = response.json()
             text = result.get('text', '').strip()
             
-            # Fix Whisper silence hallucinations
-            hallucinations = ["Thank you.", "Thank you", "Subscribe to my channel", "Thanks for watching", "I'm sorry.", "I'm sorry", "The", "the"]
-            if text in hallucinations:
+            # 2. Filter out timestamp-only artifacts (e.g., "00:00", "0:00", "[00:00 --> 00:01]")
+            import re
+            if re.match(r'^(?:\[?\d{1,2}:\d{2}(?:\.\d+)?(?:\]|(?:\s*-->\s*\d{1,2}:\d{2}))?)+$', text):
+                logger.debug(f"Ignored Whisper timestamp artifact: '{text}'")
+                return ""
+                
+            # 3. Filter out audio bracket annotations (e.g. "[Music]", "[Applause]", "♪", "[Silence]")
+            if re.match(r'^[\[\(].*?[\]\)]$', text) or text == '♪':
+                logger.debug(f"Ignored Whisper bracket annotation: '{text}'")
+                return ""
+            
+            # 4. Filter known silence hallucinations
+            hallucinations = {
+                "thank you.", "thank you", "subscribe to my channel", 
+                "thanks for watching", "i'm sorry.", "i'm sorry", 
+                "the", "you", "bye", "subtitles by", "captioned by",
+                "thank you for watching."
+            }
+            if text.lower().strip() in hallucinations:
                 logger.debug(f"Ignored known Whisper hallucination: '{text}'")
                 return ""
                 
-            # Filter out stray punctuation hallucinations (e.g. ".", "The", etc.)
+            # 5. Filter out stray punctuation noise (e.g. ".", "...", "!")
             import string
             clean_text = text.translate(str.maketrans('', '', string.punctuation)).strip()
             if len(clean_text) < 2:

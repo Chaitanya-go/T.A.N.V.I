@@ -112,6 +112,8 @@ class TanviOrchestrator:
         cleaned = re.sub(r'</?[^>]+>', '', cleaned)
         # Strip markdown backticks
         cleaned = cleaned.replace("`", "")
+        # Collapse multi-spaces created by tag removal
+        cleaned = re.sub(r'[ \t]+', ' ', cleaned)
         return cleaned.strip()
 
     def _has_unclosed_tag(self, text):
