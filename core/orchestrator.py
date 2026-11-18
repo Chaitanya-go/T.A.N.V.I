@@ -284,19 +284,23 @@ class TanviOrchestrator:
                         if not in_code_block:
                             sentence_buffer += token
                             
-                            # Check if the buffer ends with a complete sentence pattern.
-                            # We only flush on punctuation followed by a space, or double newlines (paragraphs).
-                            # We DO NOT flush on single newlines or end-of-string punctuation (unless it's the very last token)
-                            if re.search(r'[.!?]\s+', sentence_buffer) or '\n\n' in sentence_buffer:
-                                # If a tag is still being streamed (unclosed <), wait for it
-                                if self._has_unclosed_tag(sentence_buffer):
-                                    continue
+                            # Extract complete sentences ending with [.!?] followed by whitespace or newline
+                            m = re.search(r"^(.*?[.!?])(?:\s+|\n+)(.*)$", sentence_buffer, re.DOTALL)
+                            while m:
+                                complete_sent = m.group(1).strip()
+                                sentence_buffer = m.group(2)
                                 
-                                clean = self._clean_for_speech(sentence_buffer)
+                                # If an XML tag is still open in this chunk, don't flush yet
+                                if self._has_unclosed_tag(complete_sent):
+                                    sentence_buffer = complete_sent + " " + sentence_buffer
+                                    break
+                                
+                                clean = self._clean_for_speech(complete_sent)
                                 if clean:
                                     audio_q.put(clean)
                                     audio_was_spoken = True
-                                sentence_buffer = ""
+                                
+                                m = re.search(r"^(.*?[.!?])(?:\s+|\n+)(.*)$", sentence_buffer, re.DOTALL)
                     
                     # === End of LLM stream for this iteration ===
                     
@@ -323,7 +327,7 @@ class TanviOrchestrator:
                             f"2. Base your response STRICTLY on the verified search results provided above.\n"
                             f"3. NEVER fabricate, hallucinate, or recall names, contestants, or events from older seasons or past years that are not in the results.\n"
                             f"4. If the search results do not explicitly contain an exact answer, state honestly what is currently reported in the news and that further details are not confirmed yet.\n"
-                            f"5. Keep your response natural, conversational, and within 1-3 spoken sentences. Do NOT output tool tags."
+                            f"5. Answer thoroughly, naturally, and conversationally so the user gets a complete, satisfying explanation without cutting important details short. Speak in smooth sentences without visual markdown bullet points or asterisks. Do NOT output tool tags."
                         )
                         agent_loop = True
                         audio_was_spoken = False  # Reset for the answer turn
