@@ -24,7 +24,14 @@ class ScreenVision:
             r"\bexplain (?:what's on|this|the) screen\b",
             r"\berror on my screen\b",
             r"\bwhat does (?:this|the screen) say\b",
-            r"\blook here\b"
+            r"\blook here\b",
+            r"\bclick\b",
+            r"\btap\b",
+            r"\bvideo call\b",
+            r"\bvoice call\b",
+            r"\bcall\b",
+            r"\bscroll\b",
+            r"\bselect\b"
         ]
         self._compiled_regex = re.compile("|".join(self.visual_patterns), re.IGNORECASE)
 

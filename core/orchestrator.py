@@ -428,7 +428,7 @@ class TanviOrchestrator:
                         memory_match = re.search(r'<MEMORY>(.*?)</MEMORY>', full_response, re.IGNORECASE | re.DOTALL)
                         screen_match = re.search(r'<SCREEN>(.*?)</SCREEN>', full_response, re.IGNORECASE | re.DOTALL)
                         speed_match = re.search(r'<SPEED>(.*?)</SPEED>', full_response, re.IGNORECASE | re.DOTALL)
-                        action_match = re.search(r'<ACTION>(.*?)</ACTION>', full_response, re.IGNORECASE | re.DOTALL)
+                        action_matches = re.findall(r'<ACTION>(.*?)</ACTION>', full_response, re.IGNORECASE | re.DOTALL)
                         
                         if speed_match:
                             val = speed_match.group(1).strip().lower()
@@ -448,58 +448,66 @@ class TanviOrchestrator:
                                     pass
                             self.tts.set_speed(new_speed)
                         
-                        if action_match:
-                            action_payload = action_match.group(1).strip()
-                            logger.info(f"🤖 AI triggered system action: '{action_payload}'")
-                            result = self.hands.execute_action(action_payload, confirmed=False)
-                            
-                            # If this action is blocked by the Permission Gate, save it and ask the user
-                            if result.get("requires_permission"):
-                                self.pending_permission = result
-                                perm_msg = result.get("message", "I need your permission before proceeding.")
-                                # Clear sentence buffer so trailing speculative text is discarded
-                                sentence_buffer = ""
-                                # Drain any contradictory claims from audio_q
-                                while not audio_q.empty():
-                                    try:
-                                        audio_q.get_nowait()
-                                        audio_q.task_done()
-                                    except Exception:
-                                        break
-                                self.tts.interrupt()
-                                self.tts.reset_turn_tracking()
-                                audio_q.put(perm_msg)
-                                audio_was_spoken = True
-                            
-                            # For system_vitals: re-prompt the LLM with the data so she speaks it naturally
-                            elif "system_vitals" in action_payload.lower() and result.get("success"):
-                                vitals_summary = result.get("summary", "")
-                                audio_q.put(None)
-                                tts_thread.join()
-                                self.tts.wait_until_finished()
+                        if action_matches:
+                            action_loop_reprompt = False
+                            for action_payload in action_matches:
+                                action_payload = action_payload.strip()
+                                logger.info(f"🤖 AI triggered system action: '{action_payload}'")
+                                result = self.hands.execute_action(action_payload, confirmed=False)
                                 
-                                llm_prompt = (
-                                    f"System Note: Here are the user's current system vitals:\n\n{vitals_summary}\n\n"
-                                    f"Now report these stats to the user in a natural, conversational way. "
-                                    f"Be concise and friendly. Do NOT use markdown or tool tags."
-                                )
-                                agent_loop = True
-                                audio_was_spoken = False
-                                continue
+                                # If this action is blocked by the Permission Gate, save it and ask the user
+                                if result.get("requires_permission"):
+                                    self.pending_permission = result
+                                    perm_msg = result.get("message", "I need your permission before proceeding.")
+                                    # Clear sentence buffer so trailing speculative text is discarded
+                                    sentence_buffer = ""
+                                    # Drain any contradictory claims from audio_q
+                                    while not audio_q.empty():
+                                        try:
+                                            audio_q.get_nowait()
+                                            audio_q.task_done()
+                                        except Exception:
+                                            break
+                                    self.tts.interrupt()
+                                    self.tts.reset_turn_tracking()
+                                    audio_q.put(perm_msg)
+                                    audio_was_spoken = True
+                                    break
+                                
+                                # For system_vitals: re-prompt the LLM with the data so she speaks it naturally
+                                elif "system_vitals" in action_payload.lower() and result.get("success"):
+                                    vitals_summary = result.get("summary", "")
+                                    audio_q.put(None)
+                                    tts_thread.join()
+                                    self.tts.wait_until_finished()
+                                    
+                                    llm_prompt = (
+                                        f"System Note: Here are the user's current system vitals:\n\n{vitals_summary}\n\n"
+                                        f"Now report these stats to the user in a natural, conversational way. "
+                                        f"Be concise and friendly. Do NOT use markdown or tool tags."
+                                    )
+                                    agent_loop = True
+                                    audio_was_spoken = False
+                                    action_loop_reprompt = True
+                                    break
 
-                            # For read_file: feed contents back to LLM to summarize/read
-                            elif "read_file" in action_payload.lower() and result.get("success") and "content" in result:
-                                file_content = result.get("content", "")
-                                audio_q.put(None)
-                                tts_thread.join()
-                                self.tts.wait_until_finished()
-                                
-                                llm_prompt = (
-                                    f"System Note: Content read from file '{result.get('target', '')}':\n\n{file_content}\n\n"
-                                    f"Now provide a helpful, natural summary or answer to the user based on this file content. Do NOT use markdown or tool tags."
-                                )
-                                agent_loop = True
-                                audio_was_spoken = False
+                                # For read_file: feed contents back to LLM to summarize/read
+                                elif "read_file" in action_payload.lower() and result.get("success") and "content" in result:
+                                    file_content = result.get("content", "")
+                                    audio_q.put(None)
+                                    tts_thread.join()
+                                    self.tts.wait_until_finished()
+                                    
+                                    llm_prompt = (
+                                        f"System Note: Content read from file '{result.get('target', '')}':\n\n{file_content}\n\n"
+                                        f"Now provide a helpful, natural summary or answer to the user based on this file content. Do NOT use markdown or tool tags."
+                                    )
+                                    agent_loop = True
+                                    audio_was_spoken = False
+                                    action_loop_reprompt = True
+                                    break
+
+                            if action_loop_reprompt:
                                 continue
                         
                         if search_match:

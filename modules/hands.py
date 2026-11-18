@@ -48,6 +48,8 @@ MOUSEEVENTF_LEFTDOWN   = 0x0002
 MOUSEEVENTF_LEFTUP     = 0x0004
 MOUSEEVENTF_RIGHTDOWN  = 0x0008
 MOUSEEVENTF_RIGHTUP    = 0x0010
+MOUSEEVENTF_WHEEL      = 0x0800
+WHEEL_DELTA            = 120
 VK_CONTROL = 0x11
 VK_SHIFT   = 0x10
 VK_MENU    = 0x12  # Alt
@@ -680,12 +682,19 @@ class DesktopController:
         """
         Moves the mouse and clicks at specified screen coordinates.
         Supports:
-          - "500, 300"
+          - "500, 300" (normalized 0-1000 or raw pixels)
           - "500, 300, 2" (double click)
           - "500, 300, right" (right click)
-          - Normalized coordinates 0.0-1.0 or 0-1000 (e.g. from Gemini screen vision)
+          - "raw: 500, 300" (forces exact raw pixel coordinates)
+          - Normalized coordinates 0.0-1.0 or 0-1000 (Gemini visual grounding standard)
         """
         try:
+            param = param.strip()
+            is_raw_forced = False
+            if param.lower().startswith(("raw:", "pixel:", "pixels:")):
+                is_raw_forced = True
+                param = re.sub(r'^(?:raw|pixel|pixels):\s*', '', param, flags=re.IGNORECASE)
+
             parts = [p.strip() for p in param.split(",")]
             if len(parts) < 2:
                 return {"success": False, "message": "Click requires at least x and y coordinates."}
@@ -696,20 +705,17 @@ class DesktopController:
             screen_w = self._user32.GetSystemMetrics(0)
             screen_h = self._user32.GetSystemMetrics(1)
 
+            if is_raw_forced:
+                x = int(raw_x)
+                y = int(raw_y)
             # If 0.0 <= raw <= 1.0 (percentage), scale to screen dimensions
-            if 0.0 <= raw_x <= 1.0 and 0.0 <= raw_y <= 1.0:
+            elif 0.0 <= raw_x <= 1.0 and 0.0 <= raw_y <= 1.0:
                 x = int(raw_x * screen_w)
                 y = int(raw_y * screen_h)
-            # If normalized 0-1000 scale from multimodal vision
-            elif raw_x <= 1000 and raw_y <= 1000 and (screen_w != 1000 or screen_h != 1000):
-                # When coordinates are explicitly labeled or if model output was 0-1000:
-                # We check if raw_x/raw_y are likely normalized (e.g. if > screen bounds, or as standard)
-                if raw_x > screen_w or raw_y > screen_h:
-                    x = int((raw_x / 1000.0) * screen_w)
-                    y = int((raw_y / 1000.0) * screen_h)
-                else:
-                    x = int(raw_x)
-                    y = int(raw_y)
+            # Standard Gemini 0-1000 visual grounding coordinates
+            elif 0 <= raw_x <= 1000 and 0 <= raw_y <= 1000:
+                x = int((raw_x / 1000.0) * screen_w)
+                y = int((raw_y / 1000.0) * screen_h)
             else:
                 x = int(raw_x)
                 y = int(raw_y)
@@ -749,6 +755,60 @@ class DesktopController:
         except Exception as e:
             logger.error(f"Error executing click at '{param}': {e}")
             return {"success": False, "message": f"Click failed: {e}"}
+
+    def scroll_screen(self, param: str) -> dict:
+        """
+        Scrolls the mouse wheel up or down.
+        Supports:
+          - "down" (scrolls down standard amount)
+          - "up" (scrolls up standard amount)
+          - "down, 5" (scrolls down 5 notches)
+          - "up, 3" (scrolls up 3 notches)
+          - "down, 5, 250, 400" (moves mouse to x, y before scrolling)
+        """
+        try:
+            param = param.strip()
+            parts = [p.strip() for p in param.split(",")]
+            direction = parts[0].lower() if parts else "down"
+
+            steps = 3
+            if len(parts) >= 2 and parts[1].isdigit():
+                steps = int(parts[1])
+
+            # Optional position to move mouse to before scrolling
+            if len(parts) >= 4:
+                try:
+                    px = float(parts[2])
+                    py = float(parts[3])
+                    screen_w = self._user32.GetSystemMetrics(0)
+                    screen_h = self._user32.GetSystemMetrics(1)
+                    if 0.0 <= px <= 1.0 and 0.0 <= py <= 1.0:
+                        mx, my = int(px * screen_w), int(py * screen_h)
+                    elif 0 <= px <= 1000 and 0 <= py <= 1000:
+                        mx, my = int((px / 1000.0) * screen_w), int((py / 1000.0) * screen_h)
+                    else:
+                        mx, my = int(px), int(py)
+                    self._user32.SetCursorPos(mx, my)
+                    time.sleep(0.05)
+                except Exception:
+                    pass
+
+            if direction in ("down", "d", "scroll_down"):
+                delta = -WHEEL_DELTA * steps
+            elif direction in ("up", "u", "scroll_up"):
+                delta = WHEEL_DELTA * steps
+            else:
+                try:
+                    delta = int(direction)
+                except ValueError:
+                    delta = -WHEEL_DELTA * 3
+
+            self._user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, delta, 0)
+            logger.info(f"📜 Mouse scrolled: direction='{direction}', delta={delta}")
+            return {"success": True, "message": f"Scrolled {direction}."}
+        except Exception as e:
+            logger.error(f"Error scrolling screen with '{param}': {e}")
+            return {"success": False, "message": f"Scroll failed: {e}"}
 
     def type_text(self, text: str, press_enter: bool = False) -> dict:
         """
@@ -1088,6 +1148,9 @@ class DesktopController:
 
         elif action_type in ("click", "click_screen", "mouse_click"):
             return self.click_screen(param)
+
+        elif action_type in ("scroll", "scroll_screen", "mouse_scroll"):
+            return self.scroll_screen(param)
 
         elif action_type in ("type", "type_text", "write_text", "input_text"):
             return self.type_text(param, press_enter=False)

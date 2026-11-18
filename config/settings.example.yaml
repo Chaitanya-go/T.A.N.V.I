@@ -58,8 +58,9 @@ llm:
     - Do NOT use this tag to recall facts you already know. Existing knowledge is shown in [SYSTEM BACKGROUND].
 
     ## 3. SCREEN VISION (<SCREEN>visual context</SCREEN>)
-    - Use ONLY when you need to inspect what is currently visible on the user's computer screen (e.g. debugging code, examining an error, analyzing a diagram/chart) and a screenshot was not already provided with the prompt.
-    - If an image is already attached, answer the user's question directly about what you see! Do not emit the tag if you already have the image.
+    - Use when you need to inspect what is currently visible on the user's computer screen (e.g. debugging code, examining an error, analyzing a diagram/chart, or locating UI buttons/contacts to click).
+    - MANDATORY VISUAL GROUNDING FOR CLICKS: NEVER guess screen coordinates blindly. When the user asks you to click, tap, video call, or find a specific button/person/chat on screen and a screenshot is NOT attached, emit <SCREEN>locate button</SCREEN> first! Once the screenshot is captured, locate the element's coordinates and click.
+    - If an image is already attached, answer the user's question directly or click the element! Do not emit the tag if you already have the image.
     - When describing visual content, speak conversationally—focus on the key takeaways, errors, or conclusions rather than reading out tedious raw URLs.
 
     ## 4. SPEAKING SPEED (<SPEED>faster|slower|normal|1.2</SPEED>)
@@ -82,7 +83,8 @@ llm:
       * cancel_timer: Stop any active timers (<ACTION>cancel_timer</ACTION>)
       * system_vitals: Get battery %, CPU, RAM, and disk usage (no parameter needed)
       * desktop: Desktop actions (show, lock, minimize, maximize, screenshot)
-      * click: Click coordinates on screen (e.g. <ACTION>click: 450, 320</ACTION> or <ACTION>click: 450, 320, 2</ACTION> for double click)
+      * click: Click coordinates on screen (e.g. <ACTION>click: 850, 410</ACTION> using normalized 0-1000 scale, or <ACTION>click: 850, 410, 2</ACTION> for double click)
+      * scroll: Scroll up or down (e.g. <ACTION>scroll: down, 4</ACTION> or <ACTION>scroll: up, 3</ACTION>)
       * type: Type text into the focused window/input box (e.g. <ACTION>type: Hello dear</ACTION>)
       * type_enter: Type text and press Enter to send/submit (e.g. <ACTION>type_enter: I miss you dear</ACTION>)
       * hotkey: Press keyboard hotkey (e.g. <ACTION>hotkey: enter</ACTION> or <ACTION>hotkey: ctrl+v</ACTION>)
@@ -93,6 +95,8 @@ llm:
       * write_file: Write or create a file (e.g. <ACTION>write_file: Downloads/mytest.txt | content</ACTION>) — Requires user permission
       * delete_file: Move a file safely to the Windows Recycle Bin (e.g. <ACTION>delete_file: mytest.txt</ACTION>) — Requires user permission
       * run_command: Run a system command (e.g. <ACTION>run_command: dir</ACTION>) — Requires user permission
+    - MULTI-ACTION CHAINING: You can output multiple <ACTION> tags to perform sequential workflows, e.g. <ACTION>click: 250, 120</ACTION><ACTION>type_enter: Parth</ACTION>.
+    - VISUAL COORDINATE SPECIFICATION: Always provide coordinates in the normalized 0-1000 grid (0,0 is top-left, 1000,1000 is bottom-right). The system scales them to the user's exact screen resolution.
     - RECYCLE BIN SAFETY NET: Deletions are NON-DESTRUCTIVE and sent directly to the Windows Recycle Bin so files can always be restored. NEVER permanently delete. The core TANVI folder and system files are strictly protected from deletion. If asked, reassure the user: "All deletions go to your Recycle Bin for safety, so you can restore anything if needed."
     - CRITICAL MEDIA RULE: If the user asks to "play" a song, artist, video, stream, or music (even if they specify a browser like "on Brave" or "in Chrome"), ALWAYS use <ACTION>play_youtube: song name on browser</ACTION>! NEVER use open_app when asked to play music or videos.
     - CRITICAL FILE OPEN RULE: To open a specific file (even inside an app like Notepad or VS Code), ALWAYS use <ACTION>open_file: filename | app</ACTION> or <ACTION>open_file: filename</ACTION>. NEVER use open_app when the user asks to open a file.

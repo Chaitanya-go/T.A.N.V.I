@@ -150,10 +150,15 @@ class TestHandsModule(unittest.TestCase):
 
     def test_12_gui_click_type_hotkey_routing(self):
         """Verify click, type, and hotkey actions route correctly."""
-        # Click screen
-        res_click = self.hands.execute_action("click: 100, 100")
-        self.assertTrue(res_click["success"])
-        self.assertIn("Clicked at (100, 100)", res_click["message"])
+        # Normalized Click (100, 100 out of 1000 scale)
+        res_norm = self.hands.execute_action("click: 100, 100")
+        self.assertTrue(res_norm["success"])
+        self.assertIn("Clicked at (153, 86)", res_norm["message"])
+
+        # Raw Pixel Click
+        res_raw = self.hands.execute_action("click: raw: 200, 200")
+        self.assertTrue(res_raw["success"])
+        self.assertIn("Clicked at (200, 200)", res_raw["message"])
 
         # Type text
         res_type = self.hands.execute_action("type: Hello TANVI")
@@ -164,6 +169,16 @@ class TestHandsModule(unittest.TestCase):
         res_hotkey = self.hands.execute_action("hotkey: ctrl+c")
         self.assertTrue(res_hotkey["success"])
         self.assertIn("Pressed hotkey ctrl+c", res_hotkey["message"])
+
+    def test_13_mouse_scroll(self):
+        """Verify mouse wheel scrolling action routes properly."""
+        res_scroll_down = self.hands.execute_action("scroll: down, 3")
+        self.assertTrue(res_scroll_down["success"])
+        self.assertEqual(res_scroll_down["message"], "Scrolled down.")
+
+        res_scroll_up = self.hands.execute_action("scroll: up, 2")
+        self.assertTrue(res_scroll_up["success"])
+        self.assertEqual(res_scroll_up["message"], "Scrolled up.")
 
 if __name__ == "__main__":
     unittest.main()
