@@ -130,6 +130,15 @@ class SpeechToText:
         if audio_data is None or len(audio_data) == 0:
             return ""
             
+        # Minimum audio length guard: under 100ms cannot contain spoken words
+        if len(audio_data) < int(self.sample_rate * 0.1):
+            return ""
+            
+        # Numerical stability guard: ignore corrupted buffers with NaN/Inf values
+        if not np.all(np.isfinite(audio_data)):
+            logger.debug("Audio buffer contained non-finite values (NaN/Inf). Ignoring.")
+            return ""
+            
         # 1. Pre-flight silence/energy guard: don't waste API calls on near-zero RMS energy
         rms = float(np.sqrt(np.mean(audio_data**2)))
         if rms < 0.003:

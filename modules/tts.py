@@ -167,22 +167,32 @@ class TextToSpeech:
                     self.current_alias = alias
                     self.is_playing = True
                     
-                    mci(f'open "{output_file}" alias {alias}', None, 0, None)
-                    mci(f'play {alias}', None, 0, None)
-                    
-                    # Poll playback progress until finished or interrupted
-                    while True:
-                        if self.stop_requested.is_set():
-                            mci(f'stop {alias}', None, 0, None)
-                            mci(f'close {alias}', None, 0, None)
-                            break
-                        mci(f'status {alias} mode', status_buf, 64, None)
-                        if status_buf.value != 'playing':
-                            # Naturally completed
-                            mci(f'close {alias}', None, 0, None)
-                            self.spoken_sentences.append(text)
-                            break
-                        time.sleep(0.02) # 20ms poll
+                    open_res = mci(f'open "{output_file}" alias {alias}', None, 0, None)
+                    if open_res == 0:
+                        mci(f'play {alias}', None, 0, None)
+                        play_start = time.time()
+                        max_play_time = min(25.0, max(8.0, len(text) * 0.15))
+                        
+                        # Poll playback progress until finished or interrupted
+                        while True:
+                            if self.stop_requested.is_set():
+                                mci(f'stop {alias}', None, 0, None)
+                                mci(f'close {alias}', None, 0, None)
+                                break
+                            mci(f'status {alias} mode', status_buf, 64, None)
+                            if status_buf.value != 'playing':
+                                # Naturally completed
+                                mci(f'close {alias}', None, 0, None)
+                                self.spoken_sentences.append(text)
+                                break
+                            if time.time() - play_start > max_play_time:
+                                logger.warning(f"Audio playback timeout exceeded ({max_play_time:.1f}s) for: '{text[:30]}...'")
+                                mci(f'stop {alias}', None, 0, None)
+                                mci(f'close {alias}', None, 0, None)
+                                break
+                            time.sleep(0.02) # 20ms poll
+                    else:
+                        logger.warning(f"Failed to open audio in MCI (error code: {open_res}) for file: {output_file}")
                     
                     self.is_playing = False
                     self.current_alias = None
@@ -255,8 +265,13 @@ class TextToSpeech:
 
     def speak(self, text):
         """Enqueue text for generation and playback."""
-        if not text.strip():
+        if not text or not text.strip():
             return
+            
+        clean_text = text.strip()
+        # Defensive guard: Truncate pathological runaway sentences to 350 chars
+        if len(clean_text) > 350:
+            clean_text = clean_text[:350] + "..."
             
         # Ensure stop_requested is cleared so incoming speech is not discarded
         self.stop_requested.clear()
@@ -267,8 +282,8 @@ class TextToSpeech:
             self.play_thread = threading.Thread(target=self._play_worker, daemon=True)
             self.play_thread.start()
             
-        logger.info(f"Speaking: '{text}'")
-        self.audio_queue.put(text)
+        logger.info(f"Speaking: '{clean_text}'")
+        self.audio_queue.put(clean_text)
 
     def wait_until_finished(self):
         """Block until all queued text has been spoken."""

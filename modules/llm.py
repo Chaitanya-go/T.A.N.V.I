@@ -103,22 +103,24 @@ class LLMClient:
             )
 
             full_response = ""
-            for chunk in stream:
-                content = chunk.text or ""
-                if content:
-                    full_response += content
-                    yield content
-
-            # Append assistant's response to history
-            self.history.append({'role': 'assistant', 'content': full_response})
-            logger.info(f"TANVI (Gemini): {full_response.strip()}")
-            
-            # Free up heavy image bytes from RAM once processed
-            for m in self.history:
-                if 'image_bytes' in m:
-                    m['image_bytes'] = None
-                    
-            self._prune_history()
+            try:
+                for chunk in stream:
+                    content = chunk.text or ""
+                    if content:
+                        full_response += content
+                        yield content
+            finally:
+                # Append assistant's response to history if any tokens were produced
+                if full_response.strip():
+                    self.history.append({'role': 'assistant', 'content': full_response})
+                    logger.info(f"TANVI (Gemini): {full_response.strip()}")
+                
+                # Free up heavy image bytes from RAM once processed
+                for m in self.history:
+                    if 'image_bytes' in m:
+                        m['image_bytes'] = None
+                        
+                self._prune_history()
 
         except Exception as e:
             logger.error(f"Gemini API Error: {e}")
@@ -144,14 +146,16 @@ class LLMClient:
             )
 
             full_response = ""
-            for chunk in stream:
-                content = chunk['message']['content']
-                full_response += content
-                yield content
-
-            self.history.append({'role': 'assistant', 'content': full_response})
-            logger.info(f"TANVI (Ollama): {full_response.strip()}")
-            self._prune_history()
+            try:
+                for chunk in stream:
+                    content = chunk['message']['content']
+                    full_response += content
+                    yield content
+            finally:
+                if full_response.strip():
+                    self.history.append({'role': 'assistant', 'content': full_response})
+                    logger.info(f"TANVI (Ollama): {full_response.strip()}")
+                self._prune_history()
 
         except Exception as e:
             logger.error(f"Error connecting to Ollama: {e}")
