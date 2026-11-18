@@ -429,10 +429,14 @@ class TanviOrchestrator:
                                 item = audio_q.get_nowait()
                                 if item and item not in int_data['unspoken_remaining']:
                                     int_data['unspoken_remaining'].append(item)
-                                audio_q.task_done()
+                                try:
+                                    audio_q.task_done()
+                                except ValueError:
+                                    pass
                             except Exception:
                                 break
                                 
+                        audio_q.put(None)
                         tts_thread.join(timeout=0.5)
                         
                         # 3. Play start chime to confirm listening to user interruption
@@ -470,9 +474,12 @@ class TanviOrchestrator:
                                 f"2. DO NOT start over from the beginning. Seamlessly resume from the point you were interrupted or address their request.\n"
                                 f"3. Keep your spoken response natural, punchy, and conversational."
                             )
+                            self.tts.reset_turn_tracking()
                             agent_loop = True
                             audio_was_spoken = False
                             continue
+                        else:
+                            self.tts.reset_turn_tracking()
                     else:
                         tts_thread.join()
                         self.tts.wait_until_finished()

@@ -80,6 +80,10 @@ class TextToSpeech:
         self.current_sentence = None
         self.is_playing = False
         self.is_busy = False
+        if not self.play_thread.is_alive():
+            logger.warning("TTS play thread was not alive! Reviving worker thread...")
+            self.play_thread = threading.Thread(target=self._play_worker, daemon=True)
+            self.play_thread.start()
 
     def interrupt(self) -> dict:
         """
@@ -97,7 +101,10 @@ class TextToSpeech:
                 item = self.audio_queue.get_nowait()
                 if item is not None and item != "":
                     unspoken.append(item)
-                self.audio_queue.task_done()
+                try:
+                    self.audio_queue.task_done()
+                except ValueError:
+                    pass
             except Exception:
                 break
                 
@@ -123,75 +130,89 @@ class TextToSpeech:
         counter = 0
         
         while True:
-            text = self.audio_queue.get()
-            if text is None:
-                self.audio_queue.task_done()
-                break
-                
-            if self.stop_requested.is_set():
-                self.audio_queue.task_done()
-                continue
-                
-            self.is_busy = True
-            output_file = None
             try:
-                counter += 1
-                output_file = os.path.join(temp_dir, f"tanvi_tts_{os.getpid()}_{counter}.mp3")
-                alias = f"tanvi_media_{os.getpid()}_{counter}"
-                self.current_sentence = text
-                
-                # Synthesize using active provider
-                if self.provider == "gcp" and self.gcp_client:
-                    self._synthesize_gcp(text, output_file)
-                else:
-                    self._synthesize_edge(text, output_file, loop)
-                
-                if self.stop_requested.is_set():
-                    self.audio_queue.task_done()
-                    continue
-
-                # Play using native Windows MCI asynchronously
-                self.current_alias = alias
-                self.is_playing = True
-                
-                mci(f'open "{output_file}" alias {alias}', None, 0, None)
-                mci(f'play {alias}', None, 0, None)
-                
-                # Poll playback progress until finished or interrupted
-                while True:
-                    if self.stop_requested.is_set():
-                        mci(f'stop {alias}', None, 0, None)
-                        mci(f'close {alias}', None, 0, None)
-                        break
-                    mci(f'status {alias} mode', status_buf, 64, None)
-                    if status_buf.value != 'playing':
-                        # Naturally completed
-                        mci(f'close {alias}', None, 0, None)
-                        self.spoken_sentences.append(text)
-                        break
-                    time.sleep(0.02) # 20ms poll
-                
-                self.is_playing = False
-                self.current_alias = None
-                    
-            except Exception as e:
-                logger.error(f"Error during audio playback: {e}")
-                try:
-                    mci('stop all', None, 0, None)
-                    mci('close all', None, 0, None)
-                except Exception:
-                    pass
-                self.is_playing = False
-                self.current_alias = None
-                
-            finally:
-                self.is_busy = False
-                if output_file and os.path.exists(output_file):
+                text = self.audio_queue.get()
+                if text is None:
                     try:
-                        os.remove(output_file)
+                        self.audio_queue.task_done()
+                    except ValueError:
+                        pass
+                    break
+                    
+                if self.stop_requested.is_set():
+                    try:
+                        self.audio_queue.task_done()
+                    except ValueError:
+                        pass
+                    continue
+                    
+                self.is_busy = True
+                output_file = None
+                try:
+                    counter += 1
+                    output_file = os.path.join(temp_dir, f"tanvi_tts_{os.getpid()}_{counter}.mp3")
+                    alias = f"tanvi_media_{os.getpid()}_{counter}"
+                    self.current_sentence = text
+                    
+                    # Synthesize using active provider
+                    if self.provider == "gcp" and self.gcp_client:
+                        self._synthesize_gcp(text, output_file)
+                    else:
+                        self._synthesize_edge(text, output_file, loop)
+                    
+                    if self.stop_requested.is_set():
+                        continue
+
+                    # Play using native Windows MCI asynchronously
+                    self.current_alias = alias
+                    self.is_playing = True
+                    
+                    mci(f'open "{output_file}" alias {alias}', None, 0, None)
+                    mci(f'play {alias}', None, 0, None)
+                    
+                    # Poll playback progress until finished or interrupted
+                    while True:
+                        if self.stop_requested.is_set():
+                            mci(f'stop {alias}', None, 0, None)
+                            mci(f'close {alias}', None, 0, None)
+                            break
+                        mci(f'status {alias} mode', status_buf, 64, None)
+                        if status_buf.value != 'playing':
+                            # Naturally completed
+                            mci(f'close {alias}', None, 0, None)
+                            self.spoken_sentences.append(text)
+                            break
+                        time.sleep(0.02) # 20ms poll
+                    
+                    self.is_playing = False
+                    self.current_alias = None
+                        
+                except Exception as e:
+                    logger.error(f"Error during audio playback: {e}")
+                    try:
+                        mci('stop all', None, 0, None)
+                        mci('close all', None, 0, None)
                     except Exception:
                         pass
-                self.audio_queue.task_done()
+                    self.is_playing = False
+                    self.current_alias = None
+                    
+                finally:
+                    self.is_busy = False
+                    if output_file and os.path.exists(output_file):
+                        try:
+                            os.remove(output_file)
+                        except Exception:
+                            pass
+                    try:
+                        self.audio_queue.task_done()
+                    except ValueError:
+                        pass
+            except Exception as loop_err:
+                logger.error(f"Unexpected error in TTS worker loop: {loop_err}")
+                self.is_busy = False
+                self.is_playing = False
+                time.sleep(0.05)
         
         loop.close()
 
@@ -236,6 +257,15 @@ class TextToSpeech:
         """Enqueue text for generation and playback."""
         if not text.strip():
             return
+            
+        # Ensure stop_requested is cleared so incoming speech is not discarded
+        self.stop_requested.clear()
+        
+        # Self-healing watchdog: revive worker thread if it ever died
+        if not self.play_thread.is_alive():
+            logger.warning("TTS play thread was not alive! Reviving worker thread...")
+            self.play_thread = threading.Thread(target=self._play_worker, daemon=True)
+            self.play_thread.start()
             
         logger.info(f"Speaking: '{text}'")
         self.audio_queue.put(text)
