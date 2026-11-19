@@ -58,6 +58,10 @@ VK_ESCAPE  = 0x1B
 VK_TAB     = 0x09
 VK_BACK    = 0x08
 VK_SPACE   = 0x20
+VK_DOWN    = 0x28
+VK_UP      = 0x26
+VK_LEFT    = 0x25
+VK_RIGHT   = 0x27
 
 # 64-bit safe Win32 API signatures for Unicode clipboard operations
 _kernel32 = ctypes.windll.kernel32
@@ -176,6 +180,19 @@ APP_LOOKUP = {
     ],
 
     # Development
+    "antigravity": [
+        os.path.expandvars(r"%LOCALAPPDATA%\Programs\Antigravity\Antigravity.exe"),
+        os.path.expandvars(r"%LOCALAPPDATA%\Programs\Antigravity IDE\Antigravity IDE.exe"),
+        shutil.which("antigravity"),
+    ],
+    "anti-gravity": [
+        os.path.expandvars(r"%LOCALAPPDATA%\Programs\Antigravity\Antigravity.exe"),
+        os.path.expandvars(r"%LOCALAPPDATA%\Programs\Antigravity IDE\Antigravity IDE.exe"),
+    ],
+    "antigravity ide": [
+        os.path.expandvars(r"%LOCALAPPDATA%\Programs\Antigravity IDE\Antigravity IDE.exe"),
+        os.path.expandvars(r"%LOCALAPPDATA%\Programs\Antigravity\Antigravity.exe"),
+    ],
     "vs code":       ["code"],
     "vscode":        ["code"],
     "visual studio code": ["code"],
@@ -291,10 +308,18 @@ class DesktopController:
 
     # ──────────────────────── Key Press Simulation ──────────────────────────
     def _press_key(self, vk_code: int):
-        """Simulates a single key press and release using the Win32 API."""
-        self._user32.keybd_event(vk_code, 0, KEYEVENTF_EXTENDEDKEY, 0)
+        """Simulates a single key press and release using Win32 API with hardware scan codes."""
+        scan = self._user32.MapVirtualKeyW(vk_code, 0)
+        extended_keys = {
+            VK_MEDIA_PLAY_PAUSE, VK_MEDIA_NEXT, VK_MEDIA_PREV, VK_MEDIA_STOP,
+            VK_VOLUME_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE,
+            VK_DOWN, VK_UP, VK_LEFT, VK_RIGHT
+        }
+        flags_down = KEYEVENTF_EXTENDEDKEY if vk_code in extended_keys else 0
+        flags_up = (KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP) if vk_code in extended_keys else KEYEVENTF_KEYUP
+        self._user32.keybd_event(vk_code, scan, flags_down, 0)
         time.sleep(0.04)
-        self._user32.keybd_event(vk_code, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0)
+        self._user32.keybd_event(vk_code, scan, flags_up, 0)
 
     # ─────────────────────── 1. Application Launcher ───────────────────────
     def open_application(self, param: str) -> dict:
@@ -354,8 +379,110 @@ class DesktopController:
                 logger.debug(f"Failed to launch '{candidate}': {e}")
                 continue
 
+        # Fallback 1: Search %LOCALAPPDATA%\Programs\<app_name>\
+        local_programs = os.path.expandvars(r"%LOCALAPPDATA%\Programs")
+        if os.path.exists(local_programs):
+            for d in os.listdir(local_programs):
+                if key in d.lower() or d.lower() in key:
+                    target_dir = os.path.join(local_programs, d)
+                    if os.path.isdir(target_dir):
+                        for f in os.listdir(target_dir):
+                            if f.lower().endswith(".exe") and not f.lower().startswith("uninstall"):
+                                exe_path = os.path.join(target_dir, f)
+                                try:
+                                    subprocess.Popen(
+                                        [exe_path] + cmd_args,
+                                        creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW
+                                    )
+                                    logger.info(f"🚀 Launched '{app_name}' from LocalAppData: {exe_path}")
+                                    return {"success": True, "message": f"Opened {app_name}."}
+                                except Exception as e:
+                                    logger.debug(f"Failed to launch from LocalAppData: {e}")
+
+        # Fallback 2: Search Start Menu shortcuts (.lnk)
+        start_menu_dirs = [
+            os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs"),
+            os.path.expandvars(r"%PROGRAMDATA%\Microsoft\Windows\Start Menu\Programs"),
+        ]
+        for sdir in start_menu_dirs:
+            if not os.path.exists(sdir):
+                continue
+            for root, _, files in os.walk(sdir):
+                for f in files:
+                    if f.lower().endswith(".lnk") and (key in f.lower() or f.lower().replace(".lnk", "") in key):
+                        lnk_path = os.path.join(root, f)
+                        try:
+                            os.startfile(lnk_path)
+                            logger.info(f"🚀 Launched '{app_name}' via Start Menu shortcut: {lnk_path}")
+                            return {"success": True, "message": f"Opened {app_name}."}
+                        except Exception as e:
+                            logger.debug(f"Failed to launch shortcut: {e}")
+
+        # Fallback 3: Check running processes to bring already-open window to focus
+        for proc in psutil.process_iter(['name']):
+            try:
+                p_name = proc.info['name'].lower() if proc.info['name'] else ''
+                if key in p_name:
+                    logger.info(f"🚀 Application '{app_name}' is already running ({p_name}).")
+                    return {"success": True, "message": f"{app_name} is already open and active."}
+            except Exception:
+                continue
+
         logger.warning(f"❌ Could not find application: '{app_name}'")
         return {"success": False, "message": f"Sorry, I couldn't find '{app_name}' on your system."}
+
+    def close_application(self, param: str) -> dict:
+        """
+        Closes an application by name (terminating its processes) or closes the active window if no name is specified.
+        Examples:
+          - 'close_app: Notepad'
+          - 'close_app: WhatsApp'
+          - 'close_app: window' (presses Alt+F4)
+        """
+        app_name = param.strip() if param else ""
+        clean_name = app_name.lower().replace(".exe", "").strip()
+
+        if not clean_name or clean_name in ("window", "this", "active", "current", "this window"):
+            logger.info("🖥️ Closing active window via Alt+F4")
+            return self.press_hotkey("alt+f4")
+
+        proc_aliases = {
+            "antigravity": ["antigravity.exe", "antigravity ide.exe"],
+            "anti-gravity": ["antigravity.exe", "antigravity ide.exe"],
+            "whatsapp": ["whatsapp.exe", "whatsapp.root.exe"],
+            "chrome": ["chrome.exe"],
+            "edge": ["msedge.exe"],
+            "notepad": ["notepad.exe"],
+            "calc": ["calculatorapp.exe", "calc.exe"],
+            "calculator": ["calculatorapp.exe", "calc.exe"],
+            "vscode": ["code.exe"],
+            "vs code": ["code.exe"],
+            "spotify": ["spotify.exe"],
+            "terminal": ["windowsterminal.exe", "wt.exe"],
+        }
+        target_names = proc_aliases.get(clean_name, [clean_name, f"{clean_name}.exe"])
+
+        killed_count = 0
+        for proc in psutil.process_iter(['name']):
+            try:
+                p_name = proc.info['name'].lower() if proc.info['name'] else ''
+                if any(t in p_name for t in target_names):
+                    proc.terminate()
+                    killed_count += 1
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+
+        if killed_count > 0:
+            logger.info(f"🛑 Closed {killed_count} process(es) for '{app_name}'.")
+            return {"success": True, "message": f"Closed {app_name}."}
+        else:
+            try:
+                res = subprocess.run(["taskkill", "/F", "/IM", f"{clean_name}.exe"], capture_output=True)
+                if res.returncode == 0:
+                    return {"success": True, "message": f"Closed {app_name}."}
+            except Exception:
+                pass
+            return {"success": False, "message": f"Could not find running process for '{app_name}'."}
 
     # ─────────────────────── 2. Direct YouTube Video Player ────────────────
     def play_youtube(self, query: str) -> dict:
@@ -756,7 +883,7 @@ class DesktopController:
                     time.sleep(0.08)
 
             logger.info(f"🖱️ Clicked at ({x}, {y}) [button={button}, clicks={clicks}]")
-            return {"success": True, "message": f"Clicked at ({x}, {y})."}
+            return {"success": True, "message": f"Clicked at ({x}, {y}).", "button": button, "clicks": clicks}
         except Exception as e:
             logger.error(f"Error executing click at '{param}': {e}")
             return {"success": False, "message": f"Click failed: {e}"}
@@ -863,7 +990,12 @@ class DesktopController:
             "ctrl": VK_CONTROL, "control": VK_CONTROL,
             "alt": VK_MENU,
             "shift": VK_SHIFT,
+            "win": 0x5B, "windows": 0x5B,
+            "delete": 0x2E, "del": 0x2E,
             "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
+            "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73,
+            "f5": 0x74, "f6": 0x75, "f7": 0x76, "f8": 0x77,
+            "f9": 0x78, "f10": 0x79, "f11": 0x7A, "f12": 0x7B,
         }
 
         parts = [p.strip() for p in keys.split("+")]
@@ -913,10 +1045,13 @@ class DesktopController:
             if contact:
                 # Ctrl+F to focus the WhatsApp search bar
                 self.press_hotkey("ctrl+f")
-                time.sleep(0.2)
+                time.sleep(0.3)
                 # Type the contact name into search
                 self.type_text(contact, press_enter=False)
-                time.sleep(0.4)
+                time.sleep(0.5)
+                # Press Down Arrow to highlight first result in dropdown
+                self._press_key(VK_DOWN)
+                time.sleep(0.2)
                 # Press Enter to open the top matched chat and focus the message input field
                 self._press_key(VK_RETURN)
                 time.sleep(0.3)
@@ -951,11 +1086,13 @@ class DesktopController:
 
         logger.info(f"📱 Opening WhatsApp chat for '{contact}'...")
         self.open_application("WhatsApp")
-        time.sleep(0.4)
+        time.sleep(0.5)
         self.press_hotkey("ctrl+f")
-        time.sleep(0.2)
+        time.sleep(0.3)
         self.type_text(contact, press_enter=False)
-        time.sleep(0.4)
+        time.sleep(0.5)
+        self._press_key(VK_DOWN)
+        time.sleep(0.2)
         self._press_key(VK_RETURN)
         time.sleep(0.3)
         return {"success": True, "message": f"Opened {contact}'s chat in WhatsApp."}
@@ -1204,8 +1341,11 @@ class DesktopController:
 
         logger.info(f"🤖 Executing action: type='{action_type}', param='{param}', confirmed={confirmed}")
 
-        if action_type == "open_app":
+        if action_type in ("open_app", "launch", "start_app", "open"):
             return self.open_application(param)
+
+        elif action_type in ("close_app", "close_application", "close", "quit_app", "kill_app"):
+            return self.close_application(param)
 
         elif action_type in ("play_youtube", "youtube", "play_video", "play_stream", "play_song", "play_music"):
             return self.play_youtube(param)

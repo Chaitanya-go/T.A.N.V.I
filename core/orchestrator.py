@@ -538,6 +538,24 @@ class TanviOrchestrator:
                                     audio_q.put(perm_msg)
                                     audio_was_spoken = True
                                     break
+
+                                # If the action failed completely (e.g. app not found, bad file, hotkey failed)
+                                elif not result.get("success"):
+                                    fail_msg = result.get("message", f"I was unable to complete the action for {action_payload}.")
+                                    sentence_buffer = ""
+                                    # Drain any contradictory or premature optimistic claims from audio_q
+                                    while not audio_q.empty():
+                                        try:
+                                            audio_q.get_nowait()
+                                            audio_q.task_done()
+                                        except Exception:
+                                            break
+                                    self.tts.interrupt()
+                                    self.tts.reset_turn_tracking()
+                                    audio_q.put(fail_msg)
+                                    audio_was_spoken = True
+                                    logger.warning(f"⚠️ Action failed. Overrode speech output: '{fail_msg}'")
+                                    break
                                 
                                 # For system_vitals: re-prompt the LLM with the data so she speaks it naturally
                                 elif "system_vitals" in action_payload.lower() and result.get("success"):

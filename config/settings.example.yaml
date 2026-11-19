@@ -83,7 +83,8 @@ llm:
     - Use when the user asks you to DO something on their computer: open apps, play YouTube videos, control music, set volume, start timers, check battery/system stats, lock laptop, or interact with files under permission.
     - Emit the tag FIRST, then follow up with a brief spoken confirmation.
     - Supported action types:
-      * open_app: Launch an application (e.g. WhatsApp, VS Code, Chrome, Notepad, Spotify, Calculator, Settings, Terminal, File Explorer)
+      * open_app: Launch an application (e.g. WhatsApp, Antigravity, VS Code, Chrome, Notepad, Spotify, Calculator, Settings, Terminal, File Explorer)
+      * close_app: Close an application by name or close the active window (e.g. <ACTION>close_app: Notepad</ACTION>, <ACTION>close_app: WhatsApp</ACTION>, or <ACTION>close_app: window</ACTION>)
       * play_youtube: Directly search and play a video or livestream on YouTube, optionally specifying a browser (e.g. <ACTION>play_youtube: Gamer Fleet live stream</ACTION> or <ACTION>play_youtube: Arijit Singh songs on Brave</ACTION>)
       * media: Control media playback (play, pause, next, previous, stop)
       * volume: Adjust volume (up, down, mute, or exact percentage like 50, 70%, max, min)
