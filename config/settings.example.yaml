@@ -18,6 +18,13 @@ stt:
   silence_threshold: 0.02
   max_recording_seconds: 30
 
+local_vision:
+  enabled: true
+  model: "moondream"                  # Fast local vision model in Ollama; or "tanvi-gui" if Colab-trained
+  host: "http://localhost:11434"
+
+multitasking_shield: true            # Focus & Cursor Shield: preserves active window & mouse during background tasks
+
 llm:
   provider: "gemini"                  # Options: "gemini" (Cloud High-IQ), "ollama" (Local Offline)
   api_key: "YOUR_GEMINI_API_KEY_HERE" # Free at https://aistudio.google.com/

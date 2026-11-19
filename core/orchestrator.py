@@ -17,6 +17,7 @@ from modules.tts import TextToSpeech
 from modules.internet import WebSearcher
 from modules.memory import MemoryManager
 from modules.vision import ScreenVision
+from modules.local_vision import LocalVisionEngine
 from modules.hands import DesktopController
 
 logger = get_logger("Orchestrator")
@@ -101,12 +102,21 @@ class TanviOrchestrator:
         # 6. Memory (Storage)
         self.memory = MemoryManager()
         
-        # 7. Vision (Screen Capture)
+        # 7. Vision (Screen Capture & Local Vision-Action Grounding)
         self.vision = ScreenVision()
+        local_vision_conf = self.config.get("local_vision", {})
+        self.local_vision = LocalVisionEngine(
+            model_name=local_vision_conf.get("model", "moondream"),
+            host=local_vision_conf.get("host", "http://localhost:11434")
+        )
         
-        # 8. Hands (Desktop Control with Permission Gate & Timer Alerts)
+        # 8. Hands (Desktop Control with Permission Gate, Focus Shield & Timer Alerts)
         self.pending_permission = None
-        self.hands = DesktopController(notify_callback=self._on_timer_alert)
+        self.hands = DesktopController(
+            notify_callback=self._on_timer_alert,
+            local_vision=self.local_vision,
+            multitasking_shield=self.config.get("multitasking_shield", True)
+        )
         
         logger.info("All systems online and ready.")
 

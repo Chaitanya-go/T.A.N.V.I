@@ -238,15 +238,58 @@ APP_LOOKUP = {
 }
 
 
-class DesktopController:
-    """Non-blocking, thread-safe desktop controller with permission blockage & Recycle Bin safety net."""
+class FocusShield:
+    """
+    Multitasking context manager that preserves the user's active window
+    and physical mouse cursor position across automated desktop actions.
+    Ensures that background tasks performed by TANVI do not hijack the user's
+    active workflow (e.g. typing in an IDE, browsing, reading).
+    """
+    def __init__(self, user32, restore_cursor: bool = True, restore_focus: bool = False, delay: float = 0.05):
+        self._user32 = user32
+        self.restore_cursor = restore_cursor
+        self.restore_focus = restore_focus
+        self.delay = delay
+        self.orig_cursor = None
+        self.orig_hwnd = None
 
-    def __init__(self, notify_callback=None):
+    def __enter__(self):
+        try:
+            # Ensure calling thread has access to interactive desktop
+            h_desk = self._user32.OpenInputDesktop(0, False, 0x10000000)
+            if h_desk:
+                self._user32.SetThreadDesktop(h_desk)
+
+            pt = wintypes.POINT()
+            if self._user32.GetCursorPos(ctypes.byref(pt)):
+                self.orig_cursor = (pt.x, pt.y)
+            self.orig_hwnd = self._user32.GetForegroundWindow()
+        except Exception:
+            pass
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            time.sleep(self.delay)
+            if self.restore_cursor and self.orig_cursor:
+                self._user32.SetCursorPos(self.orig_cursor[0], self.orig_cursor[1])
+            if self.restore_focus and self.orig_hwnd and self._user32.IsWindow(self.orig_hwnd):
+                self._user32.SetForegroundWindow(self.orig_hwnd)
+        except Exception:
+            pass
+
+
+class DesktopController:
+    """Non-blocking, thread-safe desktop controller with permission blockage, Focus Shield & Recycle Bin safety net."""
+
+    def __init__(self, notify_callback=None, local_vision=None, multitasking_shield: bool = True):
         self._user32 = ctypes.windll.user32
         self.notify_callback = notify_callback
         self.active_timers = {}
         self._timer_lock = threading.Lock()
-        logger.info("Desktop Controller (Hands) online with Recycle Bin Safety Net & Permission Gate.")
+        self.local_vision = local_vision
+        self.multitasking_shield = multitasking_shield
+        logger.info("Desktop Controller (Hands) online with Focus Shield, Local Vision & Recycle Bin Safety Net.")
 
     # ──────────────────────── Smart Path Resolution ────────────────────────
     def resolve_filepath(self, filepath: str) -> str:
@@ -808,9 +851,63 @@ class DesktopController:
             return {"success": False, "message": f"Unknown desktop action '{action}'."}
 
     # ─────────────────────── 8. GUI Automation (Click, Type & Hotkey) ──────
-    def click_screen(self, param: str) -> dict:
+    def grounded_click(self, target_description: str) -> dict:
         """
-        Moves the mouse and clicks at specified screen coordinates.
+        Uses Local Vision-Action model (e.g. moondream or tanvi-gui) to locate
+        a target element on screen and click it with Focus Shield.
+        """
+        target = target_description.strip()
+        if not target:
+            return {"success": False, "message": "No target specified for grounded click."}
+
+        if not self.local_vision:
+            try:
+                from modules.local_vision import LocalVisionEngine
+                self.local_vision = LocalVisionEngine()
+            except Exception as e:
+                return {"success": False, "message": f"Local Vision engine unavailable: {e}"}
+
+        if not self.local_vision.is_available():
+            return {
+                "success": False,
+                "message": f"Local vision model '{self.local_vision.model_name}' is not ready in Ollama."
+            }
+
+        # 1. Capture screen
+        try:
+            from modules.vision import ScreenVision
+            sv = ScreenVision()
+            img_bytes = sv.capture_screen()
+        except Exception as e:
+            return {"success": False, "message": f"Failed to capture screen for grounding: {e}"}
+
+        if not img_bytes:
+            return {"success": False, "message": "Failed to capture desktop screenshot."}
+
+        # 2. Locate element via Local Vision
+        sw = self._user32.GetSystemMetrics(0)
+        sh = self._user32.GetSystemMetrics(1)
+        res = self.local_vision.locate_element(img_bytes, target, screen_size=(sw, sh))
+
+        if not res.get("found"):
+            return {
+                "success": False,
+                "message": f"Could not visually locate '{target}' on your screen."
+            }
+
+        nx, ny = res["normalized"]
+        logger.info(f"🎯 Local Vision grounded '{target}' at normalized [{nx}, {ny}]")
+
+        # 3. Perform click with Focus Shield
+        click_res = self.click_screen(f"{nx}, {ny}", preserve_cursor=True)
+        click_res["grounded_coords"] = [nx, ny]
+        click_res["target"] = target
+        return click_res
+
+    def click_screen(self, param: str, preserve_cursor: bool = True) -> dict:
+        """
+        Moves the mouse and clicks at specified screen coordinates with Focus Shield.
+        If non-coordinate text is provided, automatically attempts visual grounding via Local Vision.
         Supports:
           - "500, 300" (normalized 0-1000 or raw pixels)
           - "500, 300, 2" (double click)
@@ -827,10 +924,17 @@ class DesktopController:
 
             parts = [p.strip() for p in param.split(",")]
             if len(parts) < 2:
+                # If param has no comma, check if it's descriptive target
+                if any(c.isalpha() for c in param):
+                    return self.grounded_click(param)
                 return {"success": False, "message": "Click requires at least x and y coordinates."}
 
-            raw_x = float(parts[0])
-            raw_y = float(parts[1])
+            try:
+                raw_x = float(parts[0])
+                raw_y = float(parts[1])
+            except ValueError:
+                # Target like "search bar, top"
+                return self.grounded_click(param)
 
             screen_w = self._user32.GetSystemMetrics(0)
             screen_h = self._user32.GetSystemMetrics(1)
@@ -869,6 +973,13 @@ class DesktopController:
 
             clicks = max(1, min(3, clicks))
 
+            # Preserve user's original cursor position if Focus Shield is active
+            orig_cursor = None
+            if preserve_cursor and self.multitasking_shield:
+                pt = wintypes.POINT()
+                if self._user32.GetCursorPos(ctypes.byref(pt)):
+                    orig_cursor = (pt.x, pt.y)
+
             self._user32.SetCursorPos(x, y)
             time.sleep(0.05)
 
@@ -882,7 +993,12 @@ class DesktopController:
                 if clicks > 1:
                     time.sleep(0.08)
 
-            logger.info(f"🖱️ Clicked at ({x}, {y}) [button={button}, clicks={clicks}]")
+            # Restore original cursor position so user workflow is uninterrupted
+            if orig_cursor:
+                time.sleep(0.04)
+                self._user32.SetCursorPos(orig_cursor[0], orig_cursor[1])
+
+            logger.info(f"🖱️ Clicked at ({x}, {y}) [button={button}, clicks={clicks}] (cursor restored={orig_cursor is not None})")
             return {"success": True, "message": f"Clicked at ({x}, {y}).", "button": button, "clicks": clicks}
         except Exception as e:
             logger.error(f"Error executing click at '{param}': {e}")
@@ -1388,6 +1504,9 @@ class DesktopController:
 
         elif action_type in ("click", "click_screen", "mouse_click"):
             return self.click_screen(param)
+
+        elif action_type in ("grounded_click", "ground_click", "click_element", "click_target", "find_and_click"):
+            return self.grounded_click(param)
 
         elif action_type in ("scroll", "scroll_screen", "mouse_scroll"):
             return self.scroll_screen(param)

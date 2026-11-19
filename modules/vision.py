@@ -78,3 +78,24 @@ class ScreenVision:
         except Exception as e:
             logger.error(f"Failed to capture screen: {e}")
             return None
+
+    def locate_target(self, target_description: str, local_vision_engine=None) -> dict:
+        """
+        Captures the screen and uses the Local Vision engine to locate
+        a UI element, returning normalized [0-1000] and absolute pixel coordinates.
+        """
+        if not local_vision_engine:
+            try:
+                from modules.local_vision import LocalVisionEngine
+                local_vision_engine = LocalVisionEngine()
+            except Exception as e:
+                return {"success": False, "found": False, "message": f"Could not load LocalVisionEngine: {e}"}
+
+        img_bytes = self.capture_screen()
+        if not img_bytes:
+            return {"success": False, "found": False, "message": "Failed to capture screen."}
+
+        user32 = ctypes.windll.user32
+        sw = user32.GetSystemMetrics(0)
+        sh = user32.GetSystemMetrics(1)
+        return local_vision_engine.locate_element(img_bytes, target_description, screen_size=(sw, sh))
