@@ -156,9 +156,20 @@ class TanviOrchestrator:
             "hit send", "fire away", "looks good", "go ahead and send", "you can send", "please send"
         ])
 
+        # Command words that signify a correction, modification or fresh instruction rather than a bare cancellation
+        command_verbs = {
+            "draft", "type", "write", "say", "send", "message", "tell", "look",
+            "open", "change", "instead", "edit", "update", "replace", "put", "make", "click"
+        }
+        has_command_intent = bool(words & command_verbs)
+
         if (has_affirmative_word or phrase_matches) and not has_negative_word:
             return "affirmative"
         elif has_negative_word and not has_affirmative_word:
+            # If user said something complex with command verbs or long sentence (e.g. "No, look at this, you haven't drafted it. Draft the message..."),
+            # it is a correction or new command, NOT a simple abort!
+            if has_command_intent or len(words) > 5:
+                return None
             return "negative"
         return None
 

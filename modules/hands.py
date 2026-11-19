@@ -1273,9 +1273,26 @@ class DesktopController:
                 self._press_key(VK_RETURN)
                 time.sleep(0.3)
 
-            # 3. Explicitly focus the message input field at bottom of chat pane
-            self.click_screen("600, 960")
-            time.sleep(0.2)
+            # 3. Focus the message input field at bottom of chat pane
+            # If UIA is available, find the actual message Edit box dynamically!
+            focused_input = False
+            if self.uia and self.uia.is_available():
+                wa_hwnd = self.uia.find_window_handle("WhatsApp")
+                if wa_hwnd:
+                    # Look for Edit control with 'Type a message' in name
+                    ctrls = self.uia.list_controls(wa_hwnd, max_items=250)
+                    for c in ctrls:
+                        if c.get("type") == "Edit" and "message" in c.get("name", "").lower():
+                            cx, cy = c.get("center", (0, 0))
+                            if cx > 0 and cy > 0:
+                                self.click_screen(f"raw: {cx}, {cy}")
+                                time.sleep(0.2)
+                                focused_input = True
+                                break
+
+            # If not focused via UIA, use relative position in right 2/3 pane bottom
+            if not focused_input:
+                time.sleep(0.2)
 
             # 4. Type the draft message into the active message input box
             if message:

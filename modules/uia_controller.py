@@ -292,7 +292,7 @@ class WindowsUIAutomation:
         Finds a specific control inside a window matching target_name
         by Name, AutomationId, or substring.
         """
-        controls = self.list_controls(window_identifier, max_items=80)
+        controls = self.list_controls(window_identifier, max_items=250)
         if not controls:
             return None
 
