@@ -1035,28 +1035,41 @@ class DesktopController:
             contact = parts[0]
             message = parts[1]
 
+        is_pronoun_or_current = contact.lower() in (
+            "him", "her", "them", "this person", "chat", "current", "active", "it", "", "you"
+        )
+
         if not confirmed:
             logger.info(f"📱 Navigating WhatsApp to draft message for '{contact}'...")
             # 1. Bring WhatsApp to foreground
             self.open_application("WhatsApp")
             time.sleep(0.4)
 
-            # 2. If contact is specified, search and open their chat
-            if contact:
-                # Ctrl+F to focus the WhatsApp search bar
+            # 2. If a specific new contact is requested (not 'him'/'her' when already in chat)
+            if contact and not is_pronoun_or_current:
+                # Ctrl+F to focus search bar
                 self.press_hotkey("ctrl+f")
                 time.sleep(0.3)
+                # Clear any existing search query so it never concatenates
+                self.press_hotkey("ctrl+a")
+                time.sleep(0.1)
+                self._press_key(VK_BACK)
+                time.sleep(0.1)
                 # Type the contact name into search
                 self.type_text(contact, press_enter=False)
                 time.sleep(0.5)
                 # Press Down Arrow to highlight first result in dropdown
                 self._press_key(VK_DOWN)
                 time.sleep(0.2)
-                # Press Enter to open the top matched chat and focus the message input field
+                # Press Enter to open the top matched chat
                 self._press_key(VK_RETURN)
                 time.sleep(0.3)
 
-            # 3. Type the draft message into the active message input box
+            # 3. Explicitly focus the message input field at bottom of chat pane
+            self.click_screen("600, 960")
+            time.sleep(0.2)
+
+            # 4. Type the draft message into the active message input box
             if message:
                 self.type_text(message, press_enter=False)
                 logger.info(f"✍️ Drafted message in WhatsApp: '{message}'")
@@ -1089,6 +1102,11 @@ class DesktopController:
         time.sleep(0.5)
         self.press_hotkey("ctrl+f")
         time.sleep(0.3)
+        # Clear any existing search query so it never concatenates
+        self.press_hotkey("ctrl+a")
+        time.sleep(0.1)
+        self._press_key(VK_BACK)
+        time.sleep(0.1)
         self.type_text(contact, press_enter=False)
         time.sleep(0.5)
         self._press_key(VK_DOWN)

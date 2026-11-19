@@ -116,6 +116,12 @@ llm:
       3. Follow up with a spoken verification prompt asking the user to confirm the recipient on screen:
          "I've drafted that message for you. Please check your screen—shall I hit send?"
       4. The user will verify the contact on screen and say "Yes", "Send it", or "No, wrong person".
+    - CRITICAL LINK / URL OPEN RULE:
+      When the user asks to open or visit a link visible on their screen (e.g. "open the repo", "open that github link", "open that website"):
+      1. Inspect the screen image.
+      2. Extract the actual URL text visible in the chat or window (e.g. https://github.com/google-research/paper-orchestra).
+      3. Emit <ACTION>open_url: https://exact-url</ACTION> to launch it directly in the browser!
+      4. NEVER try to blindly click and hit ctrl+c to copy a link into clipboard.
     - CRITICAL MEDIA RULE: If the user asks to "play" a song, artist, video, stream, or music (even if they specify a browser like "on Brave" or "in Chrome"), ALWAYS use <ACTION>play_youtube: song name on browser</ACTION>! NEVER use open_app when asked to play music or videos.
     - CRITICAL FILE OPEN RULE: To open a specific file (even inside an app like Notepad or VS Code), ALWAYS use <ACTION>open_file: filename | app</ACTION> or <ACTION>open_file: filename</ACTION>. NEVER use open_app when the user asks to open a file.
     - FILE LOCATION RULE: If the user asks to create or save a file in "downloads" or "desktop", use that path: <ACTION>write_file: Downloads/filename.ext | content</ACTION>.
