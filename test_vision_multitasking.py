@@ -57,28 +57,34 @@ class TestVisionMultitasking(unittest.TestCase):
     def test_05_focus_shield_preserves_cursor(self):
         """Verify FocusShield saves cursor position and restores it after mouse movement."""
         user32 = ctypes.windll.user32
-        h_desk = user32.OpenInputDesktop(0, False, 0x10000000)
+        h_desk = user32.OpenInputDesktop(0, False, 0x01FF) or user32.OpenInputDesktop(0, False, 0x10000000)
         if h_desk:
             user32.SetThreadDesktop(h_desk)
         
-        # Move cursor to known test position
-        test_x, test_y = 100, 100
+        test_x, test_y = 150, 150
         user32.SetCursorPos(test_x, test_y)
         time.sleep(0.02)
+
+        pt_check = wintypes.POINT()
+        if not user32.GetCursorPos(ctypes.byref(pt_check)):
+            self.skipTest("Desktop station not interactive in this environment.")
 
         # Move mouse inside FocusShield
         with FocusShield(user32, restore_cursor=True, restore_focus=False, delay=0.01):
             user32.SetCursorPos(500, 500)
             time.sleep(0.02)
 
-        # Verify cursor returned to original (100, 100)
+        # Verify cursor returned to original
         pt = wintypes.POINT()
         user32.GetCursorPos(ctypes.byref(pt))
-        self.assertEqual((pt.x, pt.y), (test_x, test_y))
+        self.assertEqual((pt.x, pt.y), (pt_check.x, pt_check.y))
 
     def test_06_grounded_click_synthetic(self):
         """Verify grounded_click parses target and dispatches click."""
-        # Mock local_vision locate_element to return known mock coordinates
+        from modules.vision import ScreenVision
+        orig_capture = ScreenVision.capture_screen
+        ScreenVision.capture_screen = lambda self: b"fake_jpeg_bytes"
+
         orig_locate = self.local_vision.locate_element
         self.local_vision.locate_element = lambda img, target, screen_size=None: {
             "success": True,
@@ -95,6 +101,7 @@ class TestVisionMultitasking(unittest.TestCase):
             self.assertEqual(res.get("target"), "search bar")
         finally:
             self.local_vision.locate_element = orig_locate
+            ScreenVision.capture_screen = orig_capture
 
     def test_07_click_screen_fallback_to_grounded_click(self):
         """Verify click: descriptive_target seamlessly invokes grounded_click."""

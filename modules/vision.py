@@ -55,8 +55,21 @@ class ScreenVision:
             if h_desk:
                 user32.SetThreadDesktop(h_desk)
 
-            # Capture desktop image
-            img = ImageGrab.grab()
+            # Capture desktop image with mss fallback
+            img = None
+            try:
+                img = ImageGrab.grab()
+            except Exception as grab_err:
+                logger.debug(f"ImageGrab failed ({grab_err}), falling back to mss...")
+                try:
+                    import mss
+                    with mss.MSS() as sct:
+                        mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                        shot = sct.grab(mon)
+                        img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+                except Exception as mss_err:
+                    logger.error(f"Both ImageGrab and mss failed: {mss_err}")
+                    return None
             
             # Downscale proportionally if larger than max_dimension
             w, h = img.size

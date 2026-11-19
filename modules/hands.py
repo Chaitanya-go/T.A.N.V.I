@@ -256,7 +256,7 @@ class FocusShield:
     def __enter__(self):
         try:
             # Ensure calling thread has access to interactive desktop
-            h_desk = self._user32.OpenInputDesktop(0, False, 0x10000000)
+            h_desk = self._user32.OpenInputDesktop(0, False, 0x01FF) or self._user32.OpenInputDesktop(0, False, 0x10000000)
             if h_desk:
                 self._user32.SetThreadDesktop(h_desk)
 
@@ -280,16 +280,28 @@ class FocusShield:
 
 
 class DesktopController:
-    """Non-blocking, thread-safe desktop controller with permission blockage, Focus Shield & Recycle Bin safety net."""
+    """Non-blocking, thread-safe desktop controller with UIA, Focus Shield, Local Vision & Recycle Bin safety net."""
 
-    def __init__(self, notify_callback=None, local_vision=None, multitasking_shield: bool = True):
+    def __init__(self, notify_callback=None, local_vision=None, multitasking_shield: bool = True, uia=None):
         self._user32 = ctypes.windll.user32
         self.notify_callback = notify_callback
         self.active_timers = {}
         self._timer_lock = threading.Lock()
         self.local_vision = local_vision
         self.multitasking_shield = multitasking_shield
-        logger.info("Desktop Controller (Hands) online with Focus Shield, Local Vision & Recycle Bin Safety Net.")
+
+        # Windows UI Automation (Tier 2 Controller)
+        if uia is not None:
+            self.uia = uia
+        else:
+            try:
+                from modules.uia_controller import WindowsUIAutomation
+                self.uia = WindowsUIAutomation()
+            except Exception as e:
+                logger.warning(f"UIA controller not initialized: {e}")
+                self.uia = None
+
+        logger.info("Desktop Controller (Hands) online with UIA, Focus Shield, Local Vision & Recycle Bin Safety Net.")
 
     # ──────────────────────── Smart Path Resolution ────────────────────────
     def resolve_filepath(self, filepath: str) -> str:
@@ -850,7 +862,76 @@ class DesktopController:
         else:
             return {"success": False, "message": f"Unknown desktop action '{action}'."}
 
-    # ─────────────────────── 8. GUI Automation (Click, Type & Hotkey) ──────
+    # ─────────────────────── 8. GUI Automation (UIA Tier 2 & Vision Tier 3) ──
+    def uia_click(self, param: str) -> dict:
+        """
+        Executes a background click on a named UI control via Windows UI Automation.
+        Format: 'window | control' or 'control' (using active window)
+        """
+        if not self.uia or not self.uia.is_available():
+            return {"success": False, "message": "Windows UI Automation is not available."}
+
+        parts = [p.strip() for p in param.split("|", 1)]
+        if len(parts) == 2:
+            win_name, target = parts[0], parts[1]
+        else:
+            hwnd = self._user32.GetForegroundWindow()
+            win_name = hwnd if hwnd else ""
+            target = parts[0]
+
+        res = self.uia.click_control(win_name, target)
+        if not res.get("success"):
+            return res
+
+        # If UIA fell back to center coordinate click
+        if res.get("method") == "center_click" and "center" in res:
+            cx, cy = res["center"]
+            return self.click_screen(f"raw: {cx}, {cy}", preserve_cursor=True)
+
+        return res
+
+    def uia_type(self, param: str) -> dict:
+        """
+        Directly sets text in an input/edit control via Windows UI Automation (ValuePattern).
+        Format: 'window | control | text' or 'control | text'
+        """
+        if not self.uia or not self.uia.is_available():
+            return {"success": False, "message": "Windows UI Automation is not available."}
+
+        parts = [p.strip() for p in param.split("|")]
+        if len(parts) >= 3:
+            win_name, target, text = parts[0], parts[1], parts[2]
+        elif len(parts) == 2:
+            hwnd = self._user32.GetForegroundWindow()
+            win_name = hwnd if hwnd else ""
+            target, text = parts[0], parts[1]
+        else:
+            return {"success": False, "message": "UIA type requires target control and text."}
+
+        res = self.uia.set_text(win_name, target, text)
+        if not res.get("success"):
+            return res
+
+        if res.get("method") == "focus_fallback":
+            return self.type_text(text)
+
+        return res
+
+    def uia_list_controls(self, window_name: str) -> dict:
+        """Returns all interactive UI controls discovered in a given window."""
+        if not self.uia or not self.uia.is_available():
+            return {"success": False, "message": "Windows UI Automation is not available."}
+
+        controls = self.uia.list_controls(window_name, max_items=40)
+        items = [{"name": c["name"], "type": c["type"], "center": c["center"]} for c in controls]
+        return {
+            "success": True,
+            "window": window_name,
+            "count": len(items),
+            "controls": items,
+            "message": f"Found {len(items)} controls in '{window_name}'."
+        }
+
     def grounded_click(self, target_description: str) -> dict:
         """
         Uses Local Vision-Action model (e.g. moondream or tanvi-gui) to locate
@@ -907,13 +988,14 @@ class DesktopController:
     def click_screen(self, param: str, preserve_cursor: bool = True) -> dict:
         """
         Moves the mouse and clicks at specified screen coordinates with Focus Shield.
-        If non-coordinate text is provided, automatically attempts visual grounding via Local Vision.
+        If non-coordinate text is provided, attempts Tier 2 UIA click first, then falls back
+        to Tier 3 Local Vision visual grounding.
         Supports:
           - "500, 300" (normalized 0-1000 or raw pixels)
           - "500, 300, 2" (double click)
           - "500, 300, right" (right click)
           - "raw: 500, 300" (forces exact raw pixel coordinates)
-          - Normalized coordinates 0.0-1.0 or 0-1000 (Gemini visual grounding standard)
+          - "window | control" or "control_name" (UIA/Local Vision auto-routing)
         """
         try:
             param = param.strip()
@@ -925,7 +1007,13 @@ class DesktopController:
             parts = [p.strip() for p in param.split(",")]
             if len(parts) < 2:
                 # If param has no comma, check if it's descriptive target
-                if any(c.isalpha() for c in param):
+                if any(c.isalpha() for c in param) or "|" in param:
+                    # 1. Try UIA first (Tier 2)
+                    if self.uia and self.uia.is_available():
+                        uia_res = self.uia_click(param)
+                        if uia_res.get("success"):
+                            return uia_res
+                    # 2. Fall back to Local Vision (Tier 3)
                     return self.grounded_click(param)
                 return {"success": False, "message": "Click requires at least x and y coordinates."}
 
@@ -934,6 +1022,10 @@ class DesktopController:
                 raw_y = float(parts[1])
             except ValueError:
                 # Target like "search bar, top"
+                if self.uia and self.uia.is_available():
+                    uia_res = self.uia_click(param)
+                    if uia_res.get("success"):
+                        return uia_res
                 return self.grounded_click(param)
 
             screen_w = self._user32.GetSystemMetrics(0)
@@ -1504,6 +1596,15 @@ class DesktopController:
 
         elif action_type in ("click", "click_screen", "mouse_click"):
             return self.click_screen(param)
+
+        elif action_type in ("uia_click", "click_ui", "ui_click", "control_click", "click_button"):
+            return self.uia_click(param)
+
+        elif action_type in ("uia_type", "type_ui", "ui_type", "set_ui_text"):
+            return self.uia_type(param)
+
+        elif action_type in ("uia_list", "list_controls", "inspect_window"):
+            return self.uia_list_controls(param)
 
         elif action_type in ("grounded_click", "ground_click", "click_element", "click_target", "find_and_click"):
             return self.grounded_click(param)
