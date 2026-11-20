@@ -319,6 +319,21 @@ class DesktopController:
         # Strip prefixes like "Tanvi/" or "T.A.N.V.I/" if referring to project directory
         clean_name = re.sub(r'^(?:tanvi|t\.a\.n\.v\.i)[\\/]', '', clean_name, flags=re.IGNORECASE)
 
+        # Handle spoken generic phrases like "random pdf in downloads" or "any pdf"
+        lower_clean = clean_name.lower()
+        if "pdf" in lower_clean and ("random" in lower_clean or "any" in lower_clean or "download" in lower_clean or "recent" in lower_clean):
+            dl_dir = os.path.expanduser("~/Downloads")
+            if os.path.exists(dl_dir):
+                pdf_files = [
+                    os.path.join(dl_dir, f) for f in os.listdir(dl_dir)
+                    if f.lower().endswith(".pdf")
+                ]
+                if pdf_files:
+                    # Pick most recent PDF or first
+                    pdf_files.sort(key=os.path.getmtime, reverse=True)
+                    logger.info(f"📂 Resolved generic PDF request to latest download: {pdf_files[0]}")
+                    return pdf_files[0]
+
         # 1. Direct or expanded check
         expanded = os.path.expanduser(clean_name)
         if os.path.exists(expanded):
@@ -1282,17 +1297,18 @@ class DesktopController:
                     # Look for Edit control with 'Type a message' in name
                     ctrls = self.uia.list_controls(wa_hwnd, max_items=250)
                     for c in ctrls:
-                        if c.get("type") == "Edit" and "message" in c.get("name", "").lower():
+                        if c.get("type") == "Edit" and ("message" in c.get("name", "").lower() or c.get("name") == ""):
                             cx, cy = c.get("center", (0, 0))
-                            if cx > 0 and cy > 0:
+                            if cx > 400 and cy > 500:
                                 self.click_screen(f"raw: {cx}, {cy}")
-                                time.sleep(0.2)
+                                time.sleep(0.3)
                                 focused_input = True
                                 break
 
-            # If not focused via UIA, use relative position in right 2/3 pane bottom
+            # If not focused via UIA, use relative position in right pane bottom
             if not focused_input:
-                time.sleep(0.2)
+                self.click_screen("raw: 1000, 780")
+                time.sleep(0.3)
 
             # 4. Type the draft message into the active message input box
             if message:
@@ -1342,7 +1358,7 @@ class DesktopController:
 
     def draft_email(self, param: str) -> dict:
         """
-        Drafts an email using the Windows mailto: protocol or web mail client.
+        Drafts an email using the user's browser (Gmail) or Windows mail client.
         Format: "recipient | subject | body" or "recipient | body"
         """
         parts = [p.strip() for p in param.split("|")]
@@ -1351,20 +1367,26 @@ class DesktopController:
         body = parts[2] if len(parts) > 2 else (parts[1] if len(parts) > 1 else "")
 
         try:
-            query_params = []
-            if subject:
-                query_params.append(f"subject={urllib.parse.quote(subject)}")
-            if body:
-                query_params.append(f"body={urllib.parse.quote(body)}")
-            query_str = f"?{'&'.join(query_params)}" if query_params else ""
-
-            mailto_url = f"mailto:{recipient}{query_str}"
-            webbrowser.open(mailto_url)
-            logger.info(f"📧 Drafted email to '{recipient}' with subject '{subject}' via default mail client.")
-            return {"success": True, "message": f"I've drafted that email to {recipient} in your mail client."}
+            # 1. Primary: Launch Gmail compose in default browser directly!
+            # This works 100% reliably regardless of whether Windows Mail/Outlook desktop client is configured.
+            gmail_url = (
+                f"https://mail.google.com/mail/?view=cm&fs=1"
+                f"&to={urllib.parse.quote(recipient)}"
+                f"&su={urllib.parse.quote(subject)}"
+                f"&body={urllib.parse.quote(body)}"
+            )
+            webbrowser.open(gmail_url)
+            logger.info(f"📧 Drafted email to '{recipient}' via Gmail Compose in browser.")
+            return {"success": True, "message": f"I've drafted that email to {recipient} with subject '{subject}' in Gmail."}
         except Exception as e:
-            logger.error(f"Failed to draft email: {e}")
-            return {"success": False, "message": f"Could not open mail client: {e}"}
+            logger.error(f"Failed to draft email via browser: {e}")
+            try:
+                # Fallback to mailto
+                mailto_url = f"mailto:{recipient}?subject={urllib.parse.quote(subject)}&body={urllib.parse.quote(body)}"
+                webbrowser.open(mailto_url)
+                return {"success": True, "message": f"I've opened your mail client to draft that email to {recipient}."}
+            except Exception as e2:
+                return {"success": False, "message": f"Could not draft email: {e2}"}
 
     def create_word_report(self, param: str) -> dict:
         """
