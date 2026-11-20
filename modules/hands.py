@@ -1340,6 +1340,72 @@ class DesktopController:
         time.sleep(0.3)
         return {"success": True, "message": f"Opened {contact}'s chat in WhatsApp."}
 
+    def draft_email(self, param: str) -> dict:
+        """
+        Drafts an email using the Windows mailto: protocol or web mail client.
+        Format: "recipient | subject | body" or "recipient | body"
+        """
+        parts = [p.strip() for p in param.split("|")]
+        recipient = parts[0] if len(parts) > 0 else ""
+        subject = parts[1] if len(parts) > 2 else "Message from Chaitanya"
+        body = parts[2] if len(parts) > 2 else (parts[1] if len(parts) > 1 else "")
+
+        try:
+            query_params = []
+            if subject:
+                query_params.append(f"subject={urllib.parse.quote(subject)}")
+            if body:
+                query_params.append(f"body={urllib.parse.quote(body)}")
+            query_str = f"?{'&'.join(query_params)}" if query_params else ""
+
+            mailto_url = f"mailto:{recipient}{query_str}"
+            webbrowser.open(mailto_url)
+            logger.info(f"📧 Drafted email to '{recipient}' with subject '{subject}' via default mail client.")
+            return {"success": True, "message": f"I've drafted that email to {recipient} in your mail client."}
+        except Exception as e:
+            logger.error(f"Failed to draft email: {e}")
+            return {"success": False, "message": f"Could not open mail client: {e}"}
+
+    def create_word_report(self, param: str) -> dict:
+        """
+        Creates a formatted Microsoft Word document (.docx) and opens it in Word.
+        Format: "topic or title | content" or "topic"
+        """
+        parts = [p.strip() for p in param.split("|", 1)]
+        title = parts[0] if parts else "Report"
+        content = parts[1] if len(parts) > 1 else ""
+
+        try:
+            import docx
+            doc = docx.Document()
+            doc.add_heading(title, level=0)
+
+            if content:
+                # Split paragraphs by newline
+                for para in content.split("\n"):
+                    p_clean = para.strip()
+                    if p_clean:
+                        if p_clean.startswith("#"):
+                            doc.add_heading(p_clean.lstrip("#").strip(), level=1)
+                        else:
+                            doc.add_paragraph(p_clean)
+            else:
+                doc.add_paragraph(f"Automated executive report on {title} prepared by TANVI.")
+                doc.add_heading("Key Highlights", level=1)
+                doc.add_paragraph("Overview and preliminary insights gathered for analysis.")
+
+            safe_filename = re.sub(r'[^a-zA-Z0-9_\- ]', '', title).replace(" ", "_")[:40] or "Report"
+            doc_path = os.path.join(os.path.expanduser("~/Documents"), f"{safe_filename}.docx")
+            doc.save(doc_path)
+            logger.info(f"📄 Created Word document: {doc_path}")
+
+            # Open in Word
+            self.open_file(doc_path)
+            return {"success": True, "message": f"Created the report on {title} and opened it in Word."}
+        except Exception as e:
+            logger.error(f"Failed to create Word report: {e}")
+            return {"success": False, "message": f"Could not create Word document: {e}"}
+
     # ─────────────────────── 8. URL / Web Search Opener ────────────────────
     def open_url(self, url: str = None, search_query: str = None) -> dict:
         """Opens a URL or performs a Google search."""
@@ -1424,7 +1490,7 @@ class DesktopController:
             return {"success": False, "message": f"Could not open file: {e}"}
 
     def read_file(self, filepath: str, confirmed: bool = False) -> dict:
-        """Reads content from a file under permission blockage."""
+        """Reads content from a file or PDF/DOCX under permission blockage."""
         resolved_path = self.resolve_filepath(filepath)
         if not resolved_path:
             return {"success": False, "message": f"File '{filepath}' could not be found."}
@@ -1442,10 +1508,36 @@ class DesktopController:
             }
 
         try:
-            with open(resolved_path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read(4000)
+            content = ""
+            ext = os.path.splitext(resolved_path)[1].lower()
+
+            if ext == ".pdf":
+                try:
+                    import pypdf
+                    reader = pypdf.PdfReader(resolved_path)
+                    pdf_texts = []
+                    for page in reader.pages[:10]:
+                        t = page.extract_text()
+                        if t:
+                            pdf_texts.append(t)
+                    content = "\n\n".join(pdf_texts)[:4000]
+                except Exception as pe:
+                    logger.warning(f"pypdf extraction failed, attempting raw read: {pe}")
+
+            elif ext in (".docx", ".doc"):
+                try:
+                    import docx
+                    doc = docx.Document(resolved_path)
+                    content = "\n".join([p.text for p in doc.paragraphs if p.text])[:4000]
+                except Exception as de:
+                    logger.warning(f"docx extraction failed: {de}")
+
+            if not content:
+                with open(resolved_path, "r", encoding="utf-8", errors="replace") as f:
+                    content = f.read(4000)
+
             logger.info(f"📖 Read {len(content)} chars from: {resolved_path}")
-            return {"success": True, "content": content, "message": f"Successfully read '{file_basename}'."}
+            return {"success": True, "target": resolved_path, "content": content, "message": f"Successfully read '{file_basename}'."}
         except Exception as e:
             logger.error(f"Error reading file '{resolved_path}': {e}")
             return {"success": False, "message": f"Could not read file: {e}"}
@@ -1660,6 +1752,12 @@ class DesktopController:
 
         elif action_type in ("whatsapp_open", "open_chat", "whatsapp_chat"):
             return self.whatsapp_open(param)
+
+        elif action_type in ("draft_email", "email_draft", "email", "mail"):
+            return self.draft_email(param)
+
+        elif action_type in ("create_word_report", "word_report", "create_doc", "word_document"):
+            return self.create_word_report(param)
 
         elif action_type == "open_url":
             return self.open_url(url=param)

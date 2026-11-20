@@ -207,13 +207,33 @@ class TanviOrchestrator:
             if perm.get("target") == "send_message":
                 res = self.hands.execute_action("hotkey: enter", confirmed=True)
                 reply = "Sent! Message has been sent."
+                self.tts.speak(reply)
+                self.tts.wait_until_finished()
+                return True
             else:
                 action_str = f"{perm['action_type']}: {param}"
                 res = self.hands.execute_action(action_str, confirmed=True)
                 reply = res.get("message", "Permission granted. Action executed.")
-            self.tts.speak(reply)
-            self.tts.wait_until_finished()
-            return True
+                self.tts.speak(reply)
+                self.tts.wait_until_finished()
+
+                # If the permitted action was read_file, immediately feed contents into LLM so TANVI answers about what's inside!
+                if perm['action_type'] == "read_file" and res.get("success") and "content" in res:
+                    file_content = res.get("content", "")
+                    target_name = os.path.basename(res.get("target", ""))
+                    llm_prompt = (
+                        f"System Note: Content read from file '{target_name}':\n\n{file_content}\n\n"
+                        f"Now speak a helpful, concise spoken answer summarizing what this document is and what is inside. Do NOT use markdown or tool tags."
+                    )
+                    full_llm_reply = ""
+                    for chunk in self.llm.chat_stream(llm_prompt):
+                        full_llm_reply += chunk
+                    cleaned_reply = self._clean_for_speech(full_llm_reply)
+                    if cleaned_reply.strip():
+                        self.tts.speak(cleaned_reply.strip())
+                        self.tts.wait_until_finished()
+
+                return True
 
         elif resp_type == "negative":
             perm = self.pending_permission
