@@ -219,10 +219,17 @@ class WindowsUIAutomation:
             return None
 
     # ──────────────────────── Element Discovery ────────────────────────
-    def list_controls(self, window_identifier: Union[str, int], max_items: int = 50) -> List[Dict[str, Any]]:
+    def list_controls(
+        self,
+        window_identifier: Union[str, int],
+        max_items: int = 50,
+        control_type_id: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
         """
         Inspects a window and returns an indexed list of interactive UI controls
         (Buttons, Edits, Links, Tabs, ListItems) with their bounding boxes.
+        When control_type_id is supplied (e.g. 50004 for Edit), filters directly
+        inside native COM UIA for near-instant (<50ms) lookup.
         """
         root_el = self.get_window_element(window_identifier)
         if not root_el:
@@ -230,7 +237,10 @@ class WindowsUIAutomation:
 
         results = []
         try:
-            cond = self.uia.CreateTrueCondition()
+            if control_type_id is not None:
+                cond = self.uia.CreatePropertyCondition(uia_client.UIA_ControlTypePropertyId, int(control_type_id))
+            else:
+                cond = self.uia.CreateTrueCondition()
             descendants = root_el.FindAll(uia_client.TreeScope_Descendants, cond)
             count = min(descendants.Length, max_items * 3)
 
@@ -281,6 +291,68 @@ class WindowsUIAutomation:
             logger.error(f"Error enumerating controls: {e}")
 
         return results
+
+    def find_first_control(
+        self,
+        window_identifier: Union[str, int],
+        control_type_id: int = 50004,
+        exclude_names: Optional[List[str]] = None
+    ) -> Optional[Dict[str, Any]]:
+        """
+        High-speed (<250ms) UIA lookup using native COM FindFirst + PropertyCondition.
+        Avoids full DOM enumeration in heavy WebView2 apps like WhatsApp.
+        """
+        root_el = self.get_window_element(window_identifier)
+        if not root_el:
+            return None
+
+        try:
+            # Prefer drilling into Document node first for WebView2/Electron windows
+            search_root = root_el
+            try:
+                cond_doc = self.uia.CreatePropertyCondition(
+                    uia_client.UIA_ControlTypePropertyId,
+                    uia_client.UIA_DocumentControlTypeId
+                )
+                doc_el = root_el.FindFirst(uia_client.TreeScope_Descendants, cond_doc)
+                if doc_el:
+                    search_root = doc_el
+            except Exception:
+                pass
+
+            cond = self.uia.CreatePropertyCondition(
+                uia_client.UIA_ControlTypePropertyId,
+                int(control_type_id)
+            )
+            for ex in (exclude_names or []):
+                not_ex = self.uia.CreateNotCondition(
+                    self.uia.CreatePropertyCondition(uia_client.UIA_NamePropertyId, ex)
+                )
+                cond = self.uia.CreateAndCondition(cond, not_ex)
+
+            el = search_root.FindFirst(uia_client.TreeScope_Descendants, cond)
+            if not el:
+                return None
+
+            name = (el.CurrentName or "").strip()
+            rect = el.CurrentBoundingRectangle
+            w = rect.right - rect.left
+            h = rect.bottom - rect.top
+            if w <= 0 or h <= 0:
+                return None
+
+            return {
+                "name": name,
+                "type": CONTROL_TYPE_NAMES.get(control_type_id, f"Control_{control_type_id}"),
+                "type_id": control_type_id,
+                "automation_id": (el.CurrentAutomationId or "").strip(),
+                "rect": (rect.left, rect.top, rect.right, rect.bottom),
+                "center": (rect.left + w // 2, rect.top + h // 2),
+                "element": el
+            }
+        except Exception as e:
+            logger.debug(f"find_first_control error: {e}")
+            return None
 
     def find_control(
         self,

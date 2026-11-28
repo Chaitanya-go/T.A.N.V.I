@@ -112,6 +112,7 @@ class TanviOrchestrator:
         
         # 8. Hands (Desktop Control with Permission Gate, Focus Shield & Timer Alerts)
         self.pending_permission = None
+        self.pending_user_goal = ""
         self.hands = DesktopController(
             notify_callback=self._on_timer_alert,
             local_vision=self.local_vision,
@@ -184,7 +185,9 @@ class TanviOrchestrator:
         resp_type = self._check_permission_response(user_text)
         if resp_type == "affirmative":
             perm = self.pending_permission
+            user_goal = getattr(self, "pending_user_goal", "") or ""
             self.pending_permission = None
+            self.pending_user_goal = ""
             param = perm.get('param', '')
             clean_lower = user_text.lower()
 
@@ -217,18 +220,35 @@ class TanviOrchestrator:
                 self.tts.speak(reply)
                 self.tts.wait_until_finished()
 
-                # If the permitted action was read_file, immediately feed contents into LLM so TANVI answers about what's inside!
+                # If the permitted action was read_file, feed real contents back into LLM to answer/act!
                 if perm['action_type'] == "read_file" and res.get("success") and "content" in res:
                     file_content = res.get("content", "")
-                    target_name = os.path.basename(res.get("target", ""))
+                    target_name = os.path.basename(res.get("target", "")) or res.get("target", "")
+                    goal_clause = f"Original user goal: '{user_goal}'.\n" if user_goal else ""
                     llm_prompt = (
-                        f"System Note: Content read from file '{target_name}':\n\n{file_content}\n\n"
-                        f"Now speak a helpful, concise spoken answer summarizing what this document is and what is inside. Do NOT use markdown or tool tags."
+                        f"System Note: Verified content read from '{target_name}':\n\n{file_content}\n\n"
+                        f"{goal_clause}"
+                        f"Now provide a helpful, concise spoken answer fulfilling the user's request based strictly on the real content above. "
+                        f"Only emit an <ACTION> tag if the user also explicitly asked you to create/save a report or file next; otherwise use plain spoken text with no markdown or tool tags."
                     )
                     full_llm_reply = ""
                     for chunk in self.llm.chat_stream(llm_prompt):
                         full_llm_reply += chunk
+
+                    followup_actions = re.findall(r'<ACTION>(.*?)</ACTION>', full_llm_reply, re.IGNORECASE | re.DOTALL)
                     cleaned_reply = self._clean_for_speech(full_llm_reply)
+                    if followup_actions:
+                        for fa in followup_actions:
+                            fres = self.hands.execute_action(fa.strip(), confirmed=False)
+                            if fres.get("requires_permission"):
+                                self.pending_permission = fres
+                                self.pending_user_goal = user_goal
+                                cleaned_reply = fres.get("message", "I need your permission before proceeding.")
+                                break
+                            elif not fres.get("success"):
+                                cleaned_reply = fres.get("message", "Follow-up action failed.")
+                                break
+
                     if cleaned_reply.strip():
                         self.tts.speak(cleaned_reply.strip())
                         self.tts.wait_until_finished()
@@ -238,19 +258,76 @@ class TanviOrchestrator:
         elif resp_type == "negative":
             perm = self.pending_permission
             self.pending_permission = None
+            self.pending_user_goal = ""
             logger.info(f"🛡️ User DENIED permission for {perm['action_type']} on '{perm.get('target')}'")
             if perm.get("target") == "send_message":
                 self.tts.speak("Understood, message cancelled. I haven't sent it.")
             else:
-                self.tts.speak("Understood, action cancelled. I won't touch that file.")
+                self.tts.speak("Understood, action cancelled.")
             self.tts.wait_until_finished()
             return True
 
         return False
 
     # ------------------------------------------------------------------
-    # Helper methods for clean speech output and history management
+    # Helper methods for clean speech output, closed-loop observations & history
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _should_defer_speech(full_response: str) -> bool:
+        """
+        True once the streaming LLM response includes a tool tag (<ACTION>, <SEARCH>, <SCREEN>)
+        so TTS never speaks speculative promises ('I've drafted it' / 'Reading line by line')
+        before the tool actually runs and verifies.
+        """
+        lower = full_response.lower()
+        return any(tag in lower for tag in ("<action", "<search", "<screen"))
+
+    @staticmethod
+    def _format_observation_prompt(action_payload: str, result: dict, user_text: str) -> str:
+        """Formats tool observation payloads for multi-step LLM reasoning."""
+        act_lower = action_payload.lower()
+        if "system_vitals" in act_lower:
+            return (
+                f"System Note: Here are the user's current system vitals:\n\n{result.get('summary', '')}\n\n"
+                f"Now report these stats to the user in a natural, conversational way. "
+                f"Be concise and friendly. Do NOT use markdown or tool tags."
+            )
+        if "read_file" in act_lower and "content" in result:
+            return (
+                f"System Note: Verified content read from '{result.get('target', '')}':\n\n{result.get('content', '')}\n\n"
+                f"Original user request: '{user_text}'.\n"
+                f"Provide an accurate, helpful spoken response based strictly on this content. Do NOT use markdown or unnecessary tool tags."
+            )
+        if any(k in act_lower for k in ("list_files", "dir", "ls", "scan_folder", "list_dir")):
+            return (
+                f"System Note: Directory listing observation:\n\n{result.get('summary', '')}\n\n"
+                f"Original user request: '{user_text}'.\n"
+                f"Use the exact filenames above for your next <ACTION> step (such as read_file or open_file), or answer the user directly."
+            )
+        if any(k in act_lower for k in ("uia_list", "list_controls", "inspect_window")):
+            ctrls = result.get("controls", [])[:25]
+            ctrl_lines = "\n".join([f"- {c.get('name')} ({c.get('type')}) @ {c.get('center')}" for c in ctrls])
+            return (
+                f"System Note: UI controls in '{result.get('window', '')}':\n{ctrl_lines}\n\n"
+                f"Original user request: '{user_text}'. Use the exact control names above for your next action or answer the user."
+            )
+        if any(k in act_lower for k in ("get_active_window", "active_window", "window_info", "check_window")):
+            return (
+                f"System Note: Window state observation:\n{result.get('summary', '')}\n\n"
+                f"Original user request: '{user_text}'. Proceed with the next verified step or answer the user."
+            )
+        return ""
+
+    @staticmethod
+    def _is_recoverable_failure(step_count: int, result: dict) -> bool:
+        """True if an action failure should be fed back to the LLM to diagnose and retry."""
+        if step_count >= 3 or result.get("success") or result.get("requires_permission"):
+            return False
+        msg = result.get("message", "")
+        if "Safety Shield" in msg:
+            return False
+        return True
 
     def _clean_for_speech(self, text):
         """Strips all XML tool tags and their content, cleans markdown, returns speakable text."""
@@ -270,7 +347,7 @@ class TanviOrchestrator:
         return '<' in stripped
 
     def _cleanup_history(self):
-        """Remove intermediate search tool calls and web result blobs from conversation history
+        """Remove intermediate search tool calls and observation blobs from conversation history
         to keep the context window clean and fast for the LLM."""
         cleaned = [self.llm.history[0]]  # Always keep the system prompt
         i = 1
@@ -279,16 +356,15 @@ class TanviOrchestrator:
             content = msg.get('content', '')
             
             # Skip assistant messages that were pure tool calls (only contained tags, no real text)
-            if msg['role'] == 'assistant' and re.search(r'<SEARCH>.*?</SEARCH>', content, re.DOTALL):
+            if msg['role'] == 'assistant' and re.search(r'<(?:SEARCH|ACTION|SCREEN)>.*?</(?:SEARCH|ACTION|SCREEN)>', content, re.DOTALL | re.IGNORECASE):
                 real_text = self._clean_for_speech(content)
                 if not real_text:
-                    # Pure tool call — skip it AND the following search-results message
                     i += 1
-                    if i < len(self.llm.history) and 'Web Search Results' in self.llm.history[i].get('content', ''):
+                    if i < len(self.llm.history) and self.llm.history[i].get('content', '').lstrip().startswith('System Note:'):
                         i += 1
                     continue
             
-            # Skip injected system-note search results from user role
+            # Skip injected system-note intermediate results from user role
             if msg['role'] == 'user' and content.lstrip().startswith('System Note:'):
                 i += 1
                 continue
@@ -306,6 +382,186 @@ class TanviOrchestrator:
     # ------------------------------------------------------------------
     # Main run loop
     # ------------------------------------------------------------------
+
+    def _drain_audio_queue(self, audio_q):
+        """Safely clears any queued speech sentences."""
+        while not audio_q.empty():
+            try:
+                audio_q.get_nowait()
+                audio_q.task_done()
+            except Exception:
+                break
+
+    def _build_system_context(self, cached_memory: str = ""):
+        """Refreshes history[0] with live time/date and cached semantic memories."""
+        now = datetime.datetime.now()
+        system_bg = f"Current System Time: {now.strftime('%I:%M %p')} | Date: {now.strftime('%A, %B %d, %Y')}"
+        full_system_context = f"{self.llm.system_prompt}\n\n[SYSTEM BACKGROUND]\n{system_bg}"
+        if cached_memory:
+            full_system_context += f"\n\n[RELEVANT USER MEMORIES]\n{cached_memory}"
+        if self.llm.history and self.llm.history[0]['role'] == 'system':
+            self.llm.history[0]['content'] = full_system_context
+
+    def _execute_action_sequence(self, action_matches, user_text: str, current_image, step_count: int) -> dict:
+        """
+        Executes extracted <ACTION> payloads with:
+        - Blind-click visual grounding guard
+        - Messaging Enter safety net
+        - Permission Gate + multi-step goal preservation
+        - Observation loop continuation (list_files, read_file, system_vitals, uia_list, get_active_window)
+        - Closed-loop self-healing recovery on recoverable action failures
+        """
+        has_typed_in_turn = False
+        is_messaging_turn = bool(re.search(r'\b(?:send|message|text|tell|whatsapp)\b', user_text, re.IGNORECASE))
+        last_verified_speech = None
+
+        for action_payload in action_matches:
+            action_payload = action_payload.strip()
+
+            # 1. BLIND CLICK GUARD
+            if action_payload.lower().startswith("click:") and not current_image:
+                logger.info("👁️ Blind click intercepted! Capturing desktop for visual grounding...")
+                return {
+                    "status": "blind_click",
+                    "active_image": self.vision.capture_screen(),
+                    "llm_prompt": (
+                        f"System Note: You attempted to click screen coordinates without inspecting the user's screen. "
+                        f"A fresh screenshot has been captured and attached.\n"
+                        f"User request: '{user_text}'.\n"
+                        f"Now inspect the attached screen image, locate the exact target element or contact, "
+                        f"and output the visually verified click coordinates or tool. Do NOT guess coordinates."
+                    )
+                }
+
+            # 2. SAFETY GATE: Intercept immediate Enter after typing or during messaging turns
+            is_enter_hotkey = action_payload.lower().strip() in (
+                "hotkey: enter", "hotkey: return", "key: enter", "press_key: enter"
+            )
+            if (has_typed_in_turn or is_messaging_turn) and is_enter_hotkey:
+                logger.info("🛡️ Messaging Safety Net: Intercepted immediate Enter after typing. Holding for confirmation.")
+                result = {
+                    "success": False,
+                    "requires_permission": True,
+                    "action_type": "hotkey",
+                    "target": "send_message",
+                    "param": "enter",
+                    "message": "I've drafted that message in your chat. Please check the recipient on your screen—shall I hit send?"
+                }
+            else:
+                logger.info(f"🤖 AI triggered system action: '{action_payload}'")
+                result = self.hands.execute_action(action_payload, confirmed=False)
+
+            if action_payload.lower().startswith(("type:", "type_text:", "write_text:")):
+                has_typed_in_turn = True
+                if is_messaging_turn and not self.pending_permission:
+                    self.pending_permission = {
+                        "success": False,
+                        "requires_permission": True,
+                        "action_type": "hotkey",
+                        "target": "send_message",
+                        "param": "enter",
+                        "message": "I've drafted that message in your chat. Please check the recipient on your screen—shall I hit send?"
+                    }
+
+            # 3. Permission Gate
+            if result.get("requires_permission"):
+                self.pending_permission = result
+                self.pending_user_goal = user_text
+                return {
+                    "status": "permission",
+                    "result": result,
+                    "speech": result.get("message", "I need your permission before proceeding.")
+                }
+
+            # 4. Failure handling with closed-loop self-healing retry
+            if not result.get("success"):
+                fail_msg = result.get("message", f"I was unable to complete the action for {action_payload}.")
+                if self._is_recoverable_failure(step_count, result):
+                    logger.info(f"🔄 Self-healing retry (step {step_count}) for failed action '{action_payload}': {fail_msg}")
+                    return {
+                        "status": "self_heal",
+                        "llm_prompt": (
+                            f"System Note: Action '{action_payload}' failed with error: '{fail_msg}'.\n"
+                            f"Original user request: '{user_text}'.\n"
+                            f"Diagnose what went wrong and either call an observation tool (such as list_files, "
+                            f"get_active_window, uia_list, or <SCREEN>) to fix it and retry, or honestly explain the issue to the user without tool tags."
+                        )
+                    }
+                return {"status": "error", "speech": fail_msg}
+
+            # 5. Observation tools feed back into the LLM for the next autonomous step
+            obs_prompt = self._format_observation_prompt(action_payload, result, user_text)
+            if obs_prompt:
+                return {"status": "observe", "llm_prompt": obs_prompt}
+
+            # Track authoritative verified feedback for email/word actions
+            if any(action_payload.lower().startswith(p) for p in ("draft_email", "email_draft", "email", "mail", "create_word_report", "word_report", "create_doc")):
+                last_verified_speech = result.get("message")
+
+        return {"status": "done", "verified_speech": last_verified_speech}
+
+    def process_text_turn(self, user_text: str, max_steps: int = 5) -> dict:
+        """
+        Executes a complete multi-step text turn synchronously through the orchestrator's
+        closed-loop pipeline (used for headless verification and E2E testing).
+        """
+        if self._execute_pending_permission(user_text):
+            return {"status": "permission_handled", "speech": "", "steps": 0}
+
+        llm_prompt = user_text
+        active_image = self.vision.capture_screen() if self.vision.is_visual_request(user_text) else None
+        cached_memory = self.memory.search_memory(user_text)
+        step_count = 0
+        final_speech = ""
+        actions_trace = []
+
+        while step_count < max_steps:
+            step_count += 1
+            self._build_system_context(cached_memory)
+            current_image = active_image
+            active_image = None
+
+            full_response = "".join(self.llm.chat_stream(llm_prompt, image_bytes=current_image))
+            action_matches = re.findall(r'<ACTION>(.*?)</ACTION>', full_response, re.IGNORECASE | re.DOTALL)
+            search_match = re.search(r'<SEARCH>(.*?)</SEARCH>', full_response, re.IGNORECASE | re.DOTALL)
+            screen_match = re.search(r'<SCREEN>(.*?)</SCREEN>', full_response, re.IGNORECASE | re.DOTALL)
+            memory_match = re.search(r'<MEMORY>(.*?)</MEMORY>', full_response, re.IGNORECASE | re.DOTALL)
+
+            if memory_match:
+                self.memory.save_memory(memory_match.group(1).strip())
+
+            if action_matches:
+                actions_trace.extend([a.strip() for a in action_matches])
+                outcome = self._execute_action_sequence(action_matches, user_text, current_image, step_count)
+                st = outcome["status"]
+                if st in ("blind_click", "observe", "self_heal"):
+                    if outcome.get("active_image"):
+                        active_image = outcome["active_image"]
+                    llm_prompt = outcome["llm_prompt"]
+                    continue
+                if st in ("permission", "error"):
+                    final_speech = outcome["speech"]
+                    break
+                final_speech = outcome.get("verified_speech") or self._clean_for_speech(full_response)
+                break
+
+            if search_match:
+                query = search_match.group(1).strip()
+                web_results = self.web_searcher.search(query)[:4000]
+                llm_prompt = f"System Note: Web Search Results for '{query}':\n\n{web_results}\n\nAnswer cleanly without tool tags."
+                continue
+
+            if screen_match:
+                visual_focus = screen_match.group(1).strip()
+                active_image = self.vision.capture_screen()
+                llm_prompt = f"System Note: Fresh screenshot captured. Answer '{user_text}'. Focus: {visual_focus}."
+                continue
+
+            final_speech = self._clean_for_speech(full_response)
+            break
+
+        self._cleanup_history()
+        return {"status": "complete", "speech": final_speech, "steps": step_count, "actions": actions_trace}
 
     def run(self):
         """Main Event-Driven State Machine"""
@@ -378,38 +634,27 @@ class TanviOrchestrator:
                     continue
                 
                 # ==========================================
-                # STATE 3: THINKING & SPEAKING (Agentic Loop)
+                # STATE 3: THINKING & SPEAKING (Closed-Loop Agentic Engine)
                 # ==========================================
                 llm_prompt = user_text
                 agent_loop = True
-                audio_was_spoken = False  # Track if she actually said anything
+                audio_was_spoken = False
+                step_count = 0
+                max_agent_steps = 6
                 self.tts.reset_turn_tracking()
                 
-                # Check for proactive visual intent (e.g. "look at my screen", "what am I looking at")
                 active_image = None
                 if self.vision.is_visual_request(user_text):
                     logger.info("👁️ Screen vision triggered: capturing desktop screenshot...")
                     active_image = self.vision.capture_screen()
                 
-                # Cache the memory search ONCE per user turn (avoids redundant embedding on re-prompts)
                 cached_memory = self.memory.search_memory(user_text)
                 
-                while agent_loop:
-                    agent_loop = False  # Exit loop unless a tool triggers re-prompt
+                while agent_loop and step_count < max_agent_steps:
+                    agent_loop = False
+                    step_count += 1
+                    self._build_system_context(cached_memory)
                     
-                    # --- Inject time & memory into the system prompt (not the user message!) ---
-                    now = datetime.datetime.now()
-                    system_bg = f"Current System Time: {now.strftime('%I:%M %p')} | Date: {now.strftime('%A, %B %d, %Y')}"
-                    
-                    # Overwrite history[0] from the clean base each time
-                    full_system_context = f"{self.llm.system_prompt}\n\n[SYSTEM BACKGROUND]\n{system_bg}"
-                    if cached_memory:
-                        full_system_context += f"\n\n[RELEVANT USER MEMORIES]\n{cached_memory}"
-                        
-                    if self.llm.history and self.llm.history[0]['role'] == 'system':
-                        self.llm.history[0]['content'] = full_system_context
-                    
-                    # --- Set up a background TTS worker thread for this turn ---
                     audio_q = queue.Queue()
                     
                     def tts_worker():
@@ -423,13 +668,13 @@ class TanviOrchestrator:
                     tts_thread = threading.Thread(target=tts_worker, daemon=True)
                     tts_thread.start()
                     
-                    # --- Stream the LLM response token by token ---
                     sentence_buffer = ""
+                    deferred_speech_sentences = []
                     full_response = ""
                     in_code_block = False
                     
                     current_image = active_image
-                    active_image = None  # Consume image for this iteration
+                    active_image = None
                     
                     interrupted = False
                     for token in self.llm.chat_stream(llm_prompt, image_bytes=current_image):
@@ -439,12 +684,14 @@ class TanviOrchestrator:
                             break
                         full_response += token
                         
-                        # Track code blocks by counting triple-backtick occurrences
                         backtick_count = full_response.count("```")
                         if backtick_count % 2 != 0 and not in_code_block:
                             in_code_block = True
-                            audio_q.put("I have generated the code.")
-                            audio_was_spoken = True
+                            if self._should_defer_speech(full_response):
+                                deferred_speech_sentences.append("I have generated the code.")
+                            else:
+                                audio_q.put("I have generated the code.")
+                                audio_was_spoken = True
                             sentence_buffer = ""
                         elif backtick_count % 2 == 0 and in_code_block:
                             in_code_block = False
@@ -453,28 +700,28 @@ class TanviOrchestrator:
                         if not in_code_block:
                             sentence_buffer += token
                             
-                            # Extract complete sentences ending with [.!?] followed by whitespace or newline
                             m = re.search(r"^(.*?[.!?])(?:\s+|\n+)(.*)$", sentence_buffer, re.DOTALL)
                             while m:
                                 complete_sent = m.group(1).strip()
                                 sentence_buffer = m.group(2)
                                 
-                                # If an XML tag is still open in this chunk, don't flush yet
                                 if self._has_unclosed_tag(complete_sent):
                                     sentence_buffer = complete_sent + " " + sentence_buffer
                                     break
                                 
                                 clean = self._clean_for_speech(complete_sent)
                                 if clean:
-                                    audio_q.put(clean)
-                                    audio_was_spoken = True
+                                    # Defer TTS whenever the LLM has emitted a tool tag so we never speak premature promises
+                                    if self._should_defer_speech(full_response):
+                                        deferred_speech_sentences.append(clean)
+                                    else:
+                                        audio_q.put(clean)
+                                        audio_was_spoken = True
                                 
                                 m = re.search(r"^(.*?[.!?])(?:\s+|\n+)(.*)$", sentence_buffer, re.DOTALL)
                     
-                    # === End of LLM stream for this iteration ===
-                    
+                    # === End of LLM stream for this step ===
                     if not interrupted:
-                        # Check if the LLM used any tools
                         search_match = re.search(r'<SEARCH>(.*?)</SEARCH>', full_response, re.IGNORECASE | re.DOTALL)
                         memory_match = re.search(r'<MEMORY>(.*?)</MEMORY>', full_response, re.IGNORECASE | re.DOTALL)
                         screen_match = re.search(r'<SCREEN>(.*?)</SCREEN>', full_response, re.IGNORECASE | re.DOTALL)
@@ -498,151 +745,61 @@ class TanviOrchestrator:
                                 except Exception:
                                     pass
                             self.tts.set_speed(new_speed)
-                        
+
+                        if memory_match:
+                            fact = memory_match.group(1).strip()
+                            logger.info(f"🧠 AI initiated memory save: '{fact}'")
+                            self.memory.save_memory(fact)
+
                         if action_matches:
-                            action_loop_reprompt = False
-                            has_typed_in_turn = False
-                            is_messaging_turn = bool(re.search(r'\b(?:send|message|text|tell|whatsapp)\b', user_text, re.IGNORECASE))
+                            outcome = self._execute_action_sequence(action_matches, user_text, current_image, step_count)
+                            st = outcome["status"]
 
-                            for action_payload in action_matches:
-                                action_payload = action_payload.strip()
-
-                                # BLIND CLICK GUARD: Intercept clicks attempted without visual grounding
-                                if action_payload.lower().startswith("click:") and not current_image:
-                                    logger.info("👁️ Blind click intercepted! No screenshot was active. Capturing desktop for visual grounding...")
-                                    active_image = self.vision.capture_screen()
-                                    while not audio_q.empty():
-                                        try:
-                                            audio_q.get_nowait()
-                                            audio_q.task_done()
-                                        except Exception:
-                                            break
-                                    self.tts.interrupt()
-                                    self.tts.reset_turn_tracking()
-
-                                    llm_prompt = (
-                                        f"System Note: You attempted to click screen coordinates without inspecting the user's screen. "
-                                        f"A fresh screenshot has been captured and attached.\n"
-                                        f"User request: '{user_text}'.\n"
-                                        f"Now inspect the attached screen image, locate the exact target element or contact, and output the visually verified click coordinates or tool. Do NOT guess coordinates."
-                                    )
-                                    agent_loop = True
-                                    audio_was_spoken = False
-                                    action_loop_reprompt = True
-                                    break
-
-                                # SAFETY GATE: Intercept immediate Enter if we just typed text or are in a messaging turn
-                                is_enter_hotkey = action_payload.lower().strip() in (
-                                    "hotkey: enter", "hotkey: return", "key: enter", "press_key: enter"
-                                )
-                                if (has_typed_in_turn or is_messaging_turn) and is_enter_hotkey:
-                                    logger.info("🛡️ Messaging Safety Net: Intercepted immediate Enter after typing. Holding for recipient confirmation.")
-                                    result = {
-                                        "success": False,
-                                        "requires_permission": True,
-                                        "action_type": "hotkey",
-                                        "target": "send_message",
-                                        "param": "enter",
-                                        "message": "I've drafted that message in your chat. Please check the recipient on your screen—shall I hit send?"
-                                    }
-                                else:
-                                    logger.info(f"🤖 AI triggered system action: '{action_payload}'")
-                                    result = self.hands.execute_action(action_payload, confirmed=False)
-
-                                if action_payload.lower().startswith(("type:", "type_text:", "write_text:")):
-                                    has_typed_in_turn = True
-                                    if is_messaging_turn and not self.pending_permission:
-                                        self.pending_permission = {
-                                            "success": False,
-                                            "requires_permission": True,
-                                            "action_type": "hotkey",
-                                            "target": "send_message",
-                                            "param": "enter",
-                                            "message": "I've drafted that message in your chat. Please check the recipient on your screen—shall I hit send?"
-                                        }
-                                
-                                # If this action is blocked by the Permission Gate, save it and ask the user
-                                if result.get("requires_permission"):
-                                    self.pending_permission = result
-                                    perm_msg = result.get("message", "I need your permission before proceeding.")
-                                    # Clear sentence buffer so trailing speculative text is discarded
-                                    sentence_buffer = ""
-                                    # Drain any contradictory claims from audio_q
-                                    while not audio_q.empty():
-                                        try:
-                                            audio_q.get_nowait()
-                                            audio_q.task_done()
-                                        except Exception:
-                                            break
-                                    self.tts.interrupt()
-                                    self.tts.reset_turn_tracking()
-                                    audio_q.put(perm_msg)
-                                    audio_was_spoken = True
-                                    break
-
-                                # If the action failed completely (e.g. app not found, bad file, hotkey failed)
-                                elif not result.get("success"):
-                                    fail_msg = result.get("message", f"I was unable to complete the action for {action_payload}.")
-                                    sentence_buffer = ""
-                                    # Drain any contradictory or premature optimistic claims from audio_q
-                                    while not audio_q.empty():
-                                        try:
-                                            audio_q.get_nowait()
-                                            audio_q.task_done()
-                                        except Exception:
-                                            break
-                                    self.tts.interrupt()
-                                    self.tts.reset_turn_tracking()
-                                    audio_q.put(fail_msg)
-                                    audio_was_spoken = True
-                                    logger.warning(f"⚠️ Action failed. Overrode speech output: '{fail_msg}'")
-                                    break
-                                
-                                # For system_vitals: re-prompt the LLM with the data so she speaks it naturally
-                                elif "system_vitals" in action_payload.lower() and result.get("success"):
-                                    vitals_summary = result.get("summary", "")
-                                    audio_q.put(None)
-                                    tts_thread.join()
-                                    self.tts.wait_until_finished()
-                                    
-                                    llm_prompt = (
-                                        f"System Note: Here are the user's current system vitals:\n\n{vitals_summary}\n\n"
-                                        f"Now report these stats to the user in a natural, conversational way. "
-                                        f"Be concise and friendly. Do NOT use markdown or tool tags."
-                                    )
-                                    agent_loop = True
-                                    audio_was_spoken = False
-                                    action_loop_reprompt = True
-                                    break
-
-                                # For read_file: feed contents back to LLM to summarize/read
-                                elif "read_file" in action_payload.lower() and result.get("success") and "content" in result:
-                                    file_content = result.get("content", "")
-                                    audio_q.put(None)
-                                    tts_thread.join()
-                                    self.tts.wait_until_finished()
-                                    
-                                    llm_prompt = (
-                                        f"System Note: Content read from file '{result.get('target', '')}':\n\n{file_content}\n\n"
-                                        f"Now provide a helpful, natural summary or answer to the user based on this file content. Do NOT use markdown or tool tags."
-                                    )
-                                    agent_loop = True
-                                    audio_was_spoken = False
-                                    action_loop_reprompt = True
-                                    break
-
-                            if action_loop_reprompt:
+                            if st in ("blind_click", "observe", "self_heal"):
+                                self._drain_audio_queue(audio_q)
+                                audio_q.put(None)
+                                tts_thread.join()
+                                self.tts.wait_until_finished()
+                                if outcome.get("active_image"):
+                                    active_image = outcome["active_image"]
+                                llm_prompt = outcome["llm_prompt"]
+                                agent_loop = True
+                                audio_was_spoken = False
                                 continue
-                        
-                        if search_match:
+
+                            elif st in ("permission", "error"):
+                                self._drain_audio_queue(audio_q)
+                                self.tts.interrupt()
+                                self.tts.reset_turn_tracking()
+                                sentence_buffer = ""
+                                deferred_speech_sentences.clear()
+                                audio_q.put(outcome["speech"])
+                                audio_was_spoken = True
+                                if st == "error":
+                                    logger.warning(f"⚠️ Action failed: '{outcome['speech']}'")
+
+                            elif st == "done":
+                                verified_override = outcome.get("verified_speech")
+                                if verified_override:
+                                    deferred_speech_sentences.clear()
+                                    sentence_buffer = ""
+                                    audio_q.put(verified_override)
+                                    audio_was_spoken = True
+                                else:
+                                    for d_sent in deferred_speech_sentences:
+                                        audio_q.put(d_sent)
+                                        audio_was_spoken = True
+                                    deferred_speech_sentences.clear()
+
+                        elif search_match:
                             search_query = search_match.group(1).strip()
                             logger.info(f"🔍 AI initiated web search: '{search_query}'")
+                            self._drain_audio_queue(audio_q)
                             audio_q.put("Let me check the web for that.")
-                            audio_q.put(None)  # Close the TTS thread
+                            audio_q.put(None)
                             tts_thread.join()
                             self.tts.wait_until_finished()
                             
-                            # Execute the search and feed results back in
                             web_results = self.web_searcher.search(search_query)
                             if len(web_results) > 4000:
                                 web_results = web_results[:4000] + "... [truncated]"
@@ -656,12 +813,13 @@ class TanviOrchestrator:
                                 f"5. Answer thoroughly, naturally, and conversationally so the user gets a complete, satisfying explanation without cutting important details short. Speak in smooth sentences without visual markdown bullet points or asterisks. Do NOT output tool tags."
                             )
                             agent_loop = True
-                            audio_was_spoken = False  # Reset for the answer turn
-                            continue  # Re-enter the while loop
+                            audio_was_spoken = False
+                            continue
                         
-                        if screen_match:
+                        elif screen_match:
                             visual_focus = screen_match.group(1).strip()
                             logger.info(f"👁️ AI requested screen inspection: '{visual_focus}'")
+                            self._drain_audio_queue(audio_q)
                             audio_q.put("Let me take a look at your screen.")
                             audio_q.put(None)
                             tts_thread.join()
@@ -675,12 +833,12 @@ class TanviOrchestrator:
                             agent_loop = True
                             audio_was_spoken = False
                             continue
-                        
-                        if memory_match:
-                            fact = memory_match.group(1).strip()
-                            logger.info(f"🧠 AI initiated memory save: '{fact}'")
-                            self.memory.save_memory(fact)
-                        
+                        else:
+                            for d_sent in deferred_speech_sentences:
+                                audio_q.put(d_sent)
+                                audio_was_spoken = True
+                            deferred_speech_sentences.clear()
+
                         # Flush any remaining text sitting in the sentence buffer
                         if sentence_buffer.strip():
                             clean = self._clean_for_speech(sentence_buffer)

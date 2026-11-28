@@ -9,22 +9,79 @@ import io
 logger = logging.getLogger(__name__)
 
 class SpeechToText:
-    def __init__(self, api_key: str, model_size="whisper-large-v3", language="en", silence_threshold=0.015, max_recording_seconds=30, prompt_context=None):
+    def __init__(self, api_key: str, model_size="whisper-large-v3", language="en", silence_threshold=0.015, max_recording_seconds=30, prompt_context=None, offline_model_size="base.en"):
         self.api_key = api_key
         self.model_size = model_size
         self.language = language
         self.silence_threshold = silence_threshold
         self.max_recording_seconds = max_recording_seconds
         self.sample_rate = 16000
+        self.offline_model_size = offline_model_size
+        self._local_whisper = None
         self.prompt_context = prompt_context or (
             "T.A.N.V.I., Tanvi, Chaitanya, Parth, Parth1, Tanvir Ranade, WhatsApp, "
             "How are you doing, message, chat, video call, dinner, bro, desktop, screen, timer."
         )
         
         if not self.api_key:
-            logger.error("No Groq API key found! STT will fail.")
+            logger.warning("No Groq API key found! Will rely on local offline Whisper fallback if available.")
         else:
-            logger.info(f"Loaded Groq Cloud STT (Model: {model_size}) with Vocabulary Conditioning")
+            logger.info(f"Loaded Groq Cloud STT (Model: {model_size}) + Local Offline Fallback ({offline_model_size})")
+
+    def _transcribe_offline(self, audio_data: np.ndarray) -> str:
+        """Offline fallback transcription using local faster-whisper when Groq is unreachable."""
+        try:
+            from faster_whisper import WhisperModel
+        except ImportError:
+            logger.error("faster-whisper is not installed for offline fallback.")
+            return ""
+
+        try:
+            if self._local_whisper is None:
+                logger.info(f"Loading local offline Whisper model '{self.offline_model_size}' (int8 CPU)...")
+                self._local_whisper = WhisperModel(self.offline_model_size, device="cpu", compute_type="int8")
+
+            segments, _ = self._local_whisper.transcribe(
+                audio_data.astype(np.float32),
+                language=self.language if self.language else "en",
+                initial_prompt=self.prompt_context,
+                beam_size=2,
+                vad_filter=True
+            )
+            text = " ".join(seg.text.strip() for seg in segments if seg.text).strip()
+            logger.info(f"Offline Whisper transcribed: '{text}'")
+            return text
+        except Exception as e:
+            logger.error(f"Offline Whisper fallback error: {e}")
+            return ""
+
+    def _filter_hallucinations(self, text: str) -> str:
+        """Filters Whisper timestamp/bracket/silence artifacts cleanly."""
+        import re
+        import string
+        if not text:
+            return ""
+        text = text.strip()
+        if re.match(r'^(?:\[?\d{1,2}:\d{2}(?:\.\d+)?(?:\]|(?:\s*-->\s*\d{1,2}:\d{2}))?)+$', text):
+            logger.debug(f"Ignored Whisper timestamp artifact: '{text}'")
+            return ""
+        if re.match(r'^[\[\(].*?[\]\)]$', text) or text == '♪':
+            logger.debug(f"Ignored Whisper bracket annotation: '{text}'")
+            return ""
+        hallucinations = {
+            "thank you.", "thank you", "subscribe to my channel",
+            "thanks for watching", "i'm sorry.", "i'm sorry",
+            "the", "you", "bye", "subtitles by", "captioned by",
+            "thank you for watching."
+        }
+        if text.lower().strip() in hallucinations:
+            logger.debug(f"Ignored known Whisper hallucination: '{text}'")
+            return ""
+        clean_text = text.translate(str.maketrans('', '', string.punctuation)).strip()
+        if len(clean_text) < 2:
+            logger.debug(f"Ignored stray punctuation/noise: '{text}'")
+            return ""
+        return text
 
     def record_audio(self, silence_duration=1.5):
         """
@@ -165,6 +222,9 @@ class SpeechToText:
         wav_io.seek(0)
         
         try:
+            if not self.api_key:
+                raise requests.exceptions.ConnectionError("Missing Groq API key; switching to offline Whisper.")
+
             data_payload = {
                 "model": self.model_size,
                 "language": self.language,
@@ -185,46 +245,18 @@ class SpeechToText:
             
             result = response.json()
             text = result.get('text', '').strip()
+            return self._filter_hallucinations(text)
             
-            # 2. Filter out timestamp-only artifacts (e.g., "00:00", "0:00", "[00:00 --> 00:01]")
-            import re
-            if re.match(r'^(?:\[?\d{1,2}:\d{2}(?:\.\d+)?(?:\]|(?:\s*-->\s*\d{1,2}:\d{2}))?)+$', text):
-                logger.debug(f"Ignored Whisper timestamp artifact: '{text}'")
-                return ""
-                
-            # 3. Filter out audio bracket annotations (e.g. "[Music]", "[Applause]", "♪", "[Silence]")
-            if re.match(r'^[\[\(].*?[\]\)]$', text) or text == '♪':
-                logger.debug(f"Ignored Whisper bracket annotation: '{text}'")
-                return ""
-            
-            # 4. Filter known silence hallucinations
-            hallucinations = {
-                "thank you.", "thank you", "subscribe to my channel", 
-                "thanks for watching", "i'm sorry.", "i'm sorry", 
-                "the", "you", "bye", "subtitles by", "captioned by",
-                "thank you for watching."
-            }
-            if text.lower().strip() in hallucinations:
-                logger.debug(f"Ignored known Whisper hallucination: '{text}'")
-                return ""
-                
-            # 5. Filter out stray punctuation noise (e.g. ".", "...", "!")
-            import string
-            clean_text = text.translate(str.maketrans('', '', string.punctuation)).strip()
-            if len(clean_text) < 2:
-                logger.debug(f"Ignored stray punctuation/noise: '{text}'")
-                return ""
-                
-            return text
-            
-        except requests.exceptions.ConnectionError:
-            logger.error("❌ Cannot reach Groq API — check your internet connection.")
-            return ""
-        except Exception as e:
-            logger.error(f"Groq API Error: {e}")
-            if hasattr(e, 'response') and e.response is not None:
-                logger.error(f"Response body: {e.response.text}")
-            return ""
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout, Exception) as e:
+            if isinstance(e, requests.exceptions.ConnectionError):
+                logger.warning("Cannot reach Groq API — falling back to local offline Whisper...")
+            else:
+                logger.warning(f"Groq API error ({e}) — attempting local offline Whisper fallback...")
+                if hasattr(e, 'response') and e.response is not None:
+                    logger.debug(f"Groq response body: {e.response.text}")
+
+            offline_text = self._transcribe_offline(audio_data)
+            return self._filter_hallucinations(offline_text)
 
     def listen_and_transcribe(self):
         """Helper function that records and immediately transcribes."""

@@ -77,7 +77,13 @@ def set_clipboard(text: str) -> bool:
     """Sets unicode string to Windows clipboard (supports full emoji & international characters)."""
     CF_UNICODETEXT = 13
     GMEM_MOVEABLE = 0x0002
-    if not _user32.OpenClipboard(None):
+    opened = False
+    for _ in range(6):
+        if _user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.015)
+    if not opened:
         return False
     try:
         _user32.EmptyClipboard()
@@ -304,9 +310,99 @@ class DesktopController:
         logger.info("Desktop Controller (Hands) online with UIA, Focus Shield, Local Vision & Recycle Bin Safety Net.")
 
     # ──────────────────────── Smart Path Resolution ────────────────────────
+    def _resolve_folder_path(self, folder_path: str) -> str:
+        """
+        Resolves named folders and relative subfolders (e.g., 'Downloads', 'Downloads/da' -> 'Downloads/DAA',
+        'Desktop', 'Documents', 'workspace') including case-insensitive & fuzzy subfolder matching.
+        """
+        import difflib
+        if not folder_path:
+            return os.getcwd()
+
+        clean = folder_path.strip().strip('"').strip("'").replace("\\", "/")
+        clean = re.sub(r'\bunderscore\b', '_', clean, flags=re.IGNORECASE).strip()
+        clean = re.sub(r'^(?:tanvi|t\.a\.n\.v\.i)[/\\]?', '', clean, flags=re.IGNORECASE)
+
+        if not clean or clean in (".", "workspace", "project", "tanvi"):
+            return os.getcwd()
+
+        expanded = os.path.expanduser(clean)
+        if os.path.isdir(expanded):
+            return os.path.abspath(expanded)
+
+        # Map leading root aliases
+        alias_roots = {
+            "downloads": os.path.expanduser("~/Downloads"),
+            "download": os.path.expanduser("~/Downloads"),
+            "desktop": os.path.expanduser("~/Desktop"),
+            "documents": os.path.expanduser("~/Documents"),
+            "document": os.path.expanduser("~/Documents"),
+        }
+
+        parts = [p for p in clean.split("/") if p]
+        first_lower = parts[0].lower()
+        if first_lower in alias_roots:
+            cur_dir = alias_roots[first_lower]
+            sub_parts = parts[1:]
+        elif os.path.isabs(expanded):
+            parent_dir, trailing_seg = os.path.split(os.path.abspath(expanded))
+            if trailing_seg and os.path.isdir(parent_dir):
+                cur_dir = parent_dir
+                sub_parts = [trailing_seg]
+            else:
+                return os.path.abspath(expanded)
+        else:
+            # Check if first part exists inside workspace or standard user roots
+            cur_dir = os.getcwd()
+            sub_parts = parts
+            if not any(os.path.exists(os.path.join(cur_dir, parts[0])) for _ in [0]):
+                for cand_root in [os.path.expanduser("~/Downloads"), os.path.expanduser("~/Desktop"), os.path.expanduser("~/Documents")]:
+                    cand_sub = os.path.join(cand_root, parts[0])
+                    if os.path.isdir(cand_sub):
+                        cur_dir = cand_root
+                        break
+
+        # Walk segments with exact -> case-insensitive -> fuzzy directory matching
+        for seg in sub_parts:
+            exact = os.path.join(cur_dir, seg)
+            if os.path.isdir(exact):
+                cur_dir = os.path.abspath(exact)
+                continue
+            try:
+                dirs = [d for d in os.listdir(cur_dir) if os.path.isdir(os.path.join(cur_dir, d))]
+            except Exception:
+                return os.path.abspath(os.path.join(cur_dir, seg))
+
+            ci_match = next((d for d in dirs if d.lower() == seg.lower()), None)
+            if ci_match:
+                cur_dir = os.path.abspath(os.path.join(cur_dir, ci_match))
+                continue
+
+            prefix_match = next((d for d in dirs if seg.lower() in d.lower() or d.lower().startswith(seg.lower())), None)
+            if prefix_match:
+                cur_dir = os.path.abspath(os.path.join(cur_dir, prefix_match))
+                continue
+
+            fuzzy = difflib.get_close_matches(seg, dirs, n=1, cutoff=0.55)
+            if fuzzy:
+                cur_dir = os.path.abspath(os.path.join(cur_dir, fuzzy[0]))
+                continue
+
+            return os.path.abspath(os.path.join(cur_dir, seg))
+
+        return cur_dir
+
+    def _is_generic_pdf_query(self, clean_name: str) -> bool:
+        """True only when the user asks generically for 'random/any/latest pdf' without a concrete filename."""
+        lower_clean = clean_name.lower()
+        if "pdf" not in lower_clean:
+            return False
+        generic_markers = ("random", "any ", "any_", "latest", "recent", "newest", "last ")
+        return any(m in lower_clean for m in generic_markers)
+
     def resolve_filepath(self, filepath: str) -> str:
         """
-        Intelligently resolves a filename or partial path across standard folders
+        Intelligently resolves a filename, subfolder path, or directory across standard folders
         (workspace, Downloads, Desktop, Documents), common extensions, and fuzzy matching.
         """
         if not filepath:
@@ -319,33 +415,64 @@ class DesktopController:
         # Strip prefixes like "Tanvi/" or "T.A.N.V.I/" if referring to project directory
         clean_name = re.sub(r'^(?:tanvi|t\.a\.n\.v\.i)[\\/]', '', clean_name, flags=re.IGNORECASE)
 
-        # Handle spoken generic phrases like "random pdf in downloads" or "any pdf"
-        lower_clean = clean_name.lower()
-        if "pdf" in lower_clean and ("random" in lower_clean or "any" in lower_clean or "download" in lower_clean or "recent" in lower_clean):
-            dl_dir = os.path.expanduser("~/Downloads")
-            if os.path.exists(dl_dir):
+        norm_slash = clean_name.replace("\\", "/")
+
+        # 1. Generic "random/latest pdf" request (resolve inside target folder if specified, else Downloads)
+        if self._is_generic_pdf_query(clean_name):
+            target_dir = os.path.expanduser("~/Downloads")
+            if "/" in norm_slash:
+                dir_hint = norm_slash.rsplit("/", 1)[0]
+                cand_dir = self._resolve_folder_path(dir_hint)
+                if os.path.isdir(cand_dir):
+                    target_dir = cand_dir
+            if os.path.exists(target_dir):
                 pdf_files = [
-                    os.path.join(dl_dir, f) for f in os.listdir(dl_dir)
+                    os.path.join(target_dir, f) for f in os.listdir(target_dir)
                     if f.lower().endswith(".pdf")
                 ]
                 if pdf_files:
-                    # Pick most recent PDF or first
                     pdf_files.sort(key=os.path.getmtime, reverse=True)
-                    logger.info(f"📂 Resolved generic PDF request to latest download: {pdf_files[0]}")
+                    logger.info(f"📂 Resolved generic PDF request to latest: {pdf_files[0]}")
                     return pdf_files[0]
 
-        # 1. Direct or expanded check
+        # 2. Direct or alias folder resolution (e.g., "Downloads/DAA" or "Downloads/da")
         expanded = os.path.expanduser(clean_name)
         if os.path.exists(expanded):
             return os.path.abspath(expanded)
 
-        # 2. Check if relative to standard root folders
+        if "/" in norm_slash or norm_slash.lower() in ("downloads", "desktop", "documents"):
+            dir_part, file_part = (norm_slash.rsplit("/", 1) if "/" in norm_slash else (norm_slash, ""))
+            resolved_dir = self._resolve_folder_path(dir_part)
+            if not file_part and os.path.isdir(resolved_dir):
+                return resolved_dir
+            if os.path.isdir(resolved_dir) and file_part:
+                for ext in COMMON_EXTS:
+                    cand = os.path.join(resolved_dir, file_part + ext)
+                    if os.path.exists(cand):
+                        return os.path.abspath(cand)
+                # Case-insensitive or fuzzy match inside the resolved directory
+                try:
+                    entries = os.listdir(resolved_dir)
+                    ci = next((e for e in entries if e.lower() == file_part.lower()), None)
+                    if ci:
+                        return os.path.abspath(os.path.join(resolved_dir, ci))
+                    matches = difflib.get_close_matches(file_part, entries, n=1, cutoff=0.55)
+                    if matches:
+                        matched_cand = os.path.abspath(os.path.join(resolved_dir, matches[0]))
+                        logger.info(f"🔍 Fuzzy matched '{filepath}' inside '{resolved_dir}' -> '{matched_cand}'")
+                        return matched_cand
+                except Exception:
+                    pass
+                # Concrete path inside explicit folder was not found — do NOT cross-match into unrelated folders
+                return None
+
+        # 3. Check if relative to standard root folders
         for base in [os.getcwd(), os.path.expanduser("~")]:
             cand = os.path.join(base, clean_name)
             if os.path.exists(cand):
                 return os.path.abspath(cand)
 
-        # 3. Search in common folders with extension fallback
+        # 4. Search in common folders with extension fallback
         base_name = os.path.basename(clean_name)
         for folder in COMMON_DIRS:
             if not os.path.exists(folder):
@@ -355,7 +482,7 @@ class DesktopController:
                 if os.path.exists(cand):
                     return os.path.abspath(cand)
 
-        # 4. Fuzzy search across common folders (handles speech typos like text_delete vs test_delete)
+        # 5. Fuzzy search across common folders (handles speech typos like text_delete vs test_delete)
         for folder in COMMON_DIRS:
             if not os.path.exists(folder):
                 continue
@@ -375,6 +502,106 @@ class DesktopController:
                 continue
 
         return None
+
+    def list_files(self, folder_path: str = "Downloads") -> dict:
+        """
+        Safely lists files and subfolders inside Downloads, Desktop, Documents, or workspace
+        so TANVI never has to guess filenames before reading or opening them.
+        """
+        resolved_dir = self._resolve_folder_path(folder_path or "Downloads")
+        if not os.path.isdir(resolved_dir):
+            return {"success": False, "message": f"Directory '{folder_path}' could not be found."}
+
+        norm_dir = os.path.abspath(resolved_dir).lower()
+        blocked_sys = (r"c:\windows", r"c:\program files", r"c:\program files (x86)")
+        if any(norm_dir == b or norm_dir.startswith(b + "\\") for b in blocked_sys):
+            return {"success": False, "message": "Safety Shield: Listing protected Windows system directories is restricted."}
+
+        try:
+            entries = sorted(os.listdir(resolved_dir))
+            hidden_secrets = {".env", "settings.yaml"}
+            items = []
+            lines = []
+            for name in entries:
+                if name.startswith(".") or name.lower() in hidden_secrets or name.endswith(".key"):
+                    continue
+                full = os.path.join(resolved_dir, name)
+                is_dir = os.path.isdir(full)
+                size_bytes = 0 if is_dir else os.path.getsize(full)
+                size_str = "[DIR]" if is_dir else (
+                    f"{size_bytes / (1024*1024):.1f} MB" if size_bytes >= 1024 * 1024 else f"{max(1, size_bytes // 1024)} KB"
+                )
+                items.append({"name": name, "path": full, "is_dir": is_dir, "size_bytes": size_bytes})
+                lines.append(f"- {name} ({size_str})")
+
+            max_show = 50
+            shown_lines = "\n".join(lines[:max_show])
+            if len(lines) > max_show:
+                shown_lines += f"\n... and {len(lines) - max_show} more items."
+
+            summary = f"Directory '{resolved_dir}' contains {len(items)} items:\n{shown_lines}" if items else f"Directory '{resolved_dir}' is empty."
+            logger.info(f"📁 Listed {len(items)} items in '{resolved_dir}'")
+            return {
+                "success": True,
+                "directory": resolved_dir,
+                "count": len(items),
+                "files": items,
+                "summary": summary,
+                "message": f"Found {len(items)} items in {os.path.basename(resolved_dir) or resolved_dir}."
+            }
+        except Exception as e:
+            logger.error(f"Error listing directory '{resolved_dir}': {e}")
+            return {"success": False, "message": f"Could not list directory: {e}"}
+
+    def _bring_window_to_foreground(self, title_substring: str) -> int:
+        """Restores a minimized desktop window matching title_substring and brings it to focus."""
+        try:
+            h_desk = self._user32.OpenInputDesktop(0, False, 0x01FF) or self._user32.OpenInputDesktop(0, False, 0x10000000)
+            if h_desk:
+                self._user32.SetThreadDesktop(h_desk)
+
+            hwnd = None
+            if self.uia and self.uia.is_available():
+                hwnd = self.uia.find_window_handle(title_substring)
+            if hwnd and self._user32.IsWindow(hwnd):
+                if self._user32.IsIconic(hwnd):
+                    self._user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                else:
+                    self._user32.ShowWindow(hwnd, 5)  # SW_SHOW
+                self._user32.SetForegroundWindow(hwnd)
+                return hwnd
+        except Exception as e:
+            logger.debug(f"Could not bring '{title_substring}' to foreground: {e}")
+        return 0
+
+    def get_active_window(self) -> dict:
+        """Returns the current foreground window title and list of visible open windows."""
+        try:
+            h_desk = self._user32.OpenInputDesktop(0, False, 0x01FF) or self._user32.OpenInputDesktop(0, False, 0x10000000)
+            if h_desk:
+                self._user32.SetThreadDesktop(h_desk)
+            fg_hwnd = self._user32.GetForegroundWindow()
+            length = self._user32.GetWindowTextLengthW(fg_hwnd) if fg_hwnd else 0
+            buff = ctypes.create_unicode_buffer(length + 1)
+            if fg_hwnd and length > 0:
+                self._user32.GetWindowTextW(fg_hwnd, buff, length + 1)
+            fg_title = buff.value
+
+            open_titles = []
+            if self.uia and self.uia.is_available():
+                open_titles = [w["title"] for w in self.uia.get_open_windows()[:15] if w.get("title")]
+
+            summary = f"Active foreground window: '{fg_title or 'None'}'. Open windows: {', '.join(open_titles[:10])}"
+            return {
+                "success": True,
+                "active_hwnd": fg_hwnd,
+                "active_title": fg_title,
+                "open_windows": open_titles,
+                "summary": summary,
+                "message": f"Active window is {fg_title or 'unknown'}."
+            }
+        except Exception as e:
+            return {"success": False, "message": f"Could not inspect active window: {e}"}
 
     # ──────────────────────── Key Press Simulation ──────────────────────────
     def _press_key(self, vk_code: int):
@@ -823,8 +1050,8 @@ class DesktopController:
         return {"success": True, "vitals": vitals, "summary": summary}
 
     # ─────────────────────── 7. Desktop Actions ────────────────────────────
-    def desktop_action(self, action: str) -> dict:
-        """Performs desktop-level actions: show desktop, lock, minimize, screenshot."""
+    def desktop_action(self, action: str, confirmed: bool = False) -> dict:
+        """Performs desktop-level actions: show desktop, lock, sleep, minimize, maximize, screenshot."""
         action = action.strip().lower()
 
         if action in ("show", "show_desktop", "show desktop", "desktop"):
@@ -837,10 +1064,29 @@ class DesktopController:
             logger.info("🖥️ Showing desktop (Win+D)")
             return {"success": True, "message": "Showing your desktop."}
 
-        elif action in ("lock", "lock_screen", "lock screen", "sleep"):
+        elif action in ("lock", "lock_screen", "lock screen"):
             self._user32.LockWorkStation()
             logger.info("🔒 Workstation locked")
             return {"success": True, "message": "Locked your laptop."}
+
+        elif action in ("sleep", "suspend", "sleep_pc"):
+            if not confirmed:
+                logger.info("🛡️ Permission Gate: Blocked desktop sleep. Awaiting confirmation.")
+                return {
+                    "success": False,
+                    "requires_permission": True,
+                    "action_type": "desktop",
+                    "target": "sleep_pc",
+                    "param": "sleep",
+                    "message": "I'm ready to put your laptop to sleep. Shall I go ahead?"
+                }
+            try:
+                ctypes.windll.powrprof.SetSuspendState(0, 1, 0)
+                logger.info("😴 Laptop suspended to sleep")
+                return {"success": True, "message": "Putting your laptop to sleep now."}
+            except Exception as e:
+                logger.error(f"Sleep failed: {e}")
+                return {"success": False, "message": f"Could not put laptop to sleep: {e}"}
 
         elif action in ("minimize", "minimize_all", "minimize all"):
             VK_LWIN, VK_D = 0x5B, 0x44
@@ -1264,9 +1510,11 @@ class DesktopController:
 
         if not confirmed:
             logger.info(f"📱 Navigating WhatsApp to draft message for '{contact}'...")
-            # 1. Bring WhatsApp to foreground
+            # 1. Launch / focus WhatsApp and restore window if minimized
             self.open_application("WhatsApp")
             time.sleep(0.4)
+            self._bring_window_to_foreground("WhatsApp")
+            time.sleep(0.3)
 
             # 2. If a specific new contact is requested (not 'him'/'her' when already in chat)
             if contact and not is_pronoun_or_current:
@@ -1280,49 +1528,71 @@ class DesktopController:
                 time.sleep(0.1)
                 # Type the contact name into search
                 self.type_text(contact, press_enter=False)
-                time.sleep(0.5)
+                time.sleep(0.7)
                 # Press Down Arrow to highlight first result in dropdown
                 self._press_key(VK_DOWN)
-                time.sleep(0.2)
+                time.sleep(0.25)
                 # Press Enter to open the top matched chat
                 self._press_key(VK_RETURN)
-                time.sleep(0.3)
+                time.sleep(0.4)
 
-            # 3. Focus the message input field at bottom of chat pane
-            # If UIA is available, find the actual message Edit box dynamically!
+            # 3. Focus the message input field dynamically via high-speed COM FindFirst (<250ms!)
             focused_input = False
+            detected_recipient = ""
+            message_edit_el = None
             if self.uia and self.uia.is_available():
                 wa_hwnd = self.uia.find_window_handle("WhatsApp")
                 if wa_hwnd:
-                    # Look for Edit control with 'Type a message' in name
-                    ctrls = self.uia.list_controls(wa_hwnd, max_items=250)
-                    for c in ctrls:
-                        if c.get("type") == "Edit" and ("message" in c.get("name", "").lower() or c.get("name") == ""):
-                            cx, cy = c.get("center", (0, 0))
-                            if cx > 400 and cy > 500:
-                                self.click_screen(f"raw: {cx}, {cy}")
-                                time.sleep(0.3)
-                                focused_input = True
-                                break
+                    msg_ctrl = self.uia.find_first_control(
+                        wa_hwnd,
+                        control_type_id=50004,
+                        exclude_names=["Search or start a new chat", ""]
+                    )
+                    if msg_ctrl:
+                        cname = msg_ctrl.get("name", "")
+                        cx, cy = msg_ctrl.get("center", (0, 0))
+                        if cx > 300 and cy > 400:
+                            if "type a message to " in cname.lower():
+                                detected_recipient = cname.split("to ", 1)[-1].strip()
+                            message_edit_el = msg_ctrl.get("element")
+                            self.click_screen(f"raw: {cx}, {cy}")
+                            time.sleep(0.2)
+                            focused_input = True
 
-            # If not focused via UIA, use relative position in right pane bottom
             if not focused_input:
                 self.click_screen("raw: 1000, 780")
-                time.sleep(0.3)
+                time.sleep(0.2)
 
             # 4. Type the draft message into the active message input box
+            verified_draft = False
             if message:
                 self.type_text(message, press_enter=False)
                 logger.info(f"✍️ Drafted message in WhatsApp: '{message}'")
+                if message_edit_el is not None and self.uia:
+                    try:
+                        # Check ONLY inside that single Edit element (instant <20ms)
+                        cond_true = self.uia.uia.CreateTrueCondition()
+                        sub_nodes = message_edit_el.FindAll(4, cond_true)  # 4 == TreeScope_Descendants
+                        msg_snippet = message[:20].lower()
+                        for i in range(min(sub_nodes.Length, 10)):
+                            s_name = (sub_nodes.GetElement(i).CurrentName or "").lower()
+                            if msg_snippet in s_name:
+                                verified_draft = True
+                                break
+                    except Exception:
+                        pass
 
-            target_label = contact if contact else "recipient"
+            target_label = contact if contact else (detected_recipient or "recipient")
+            recipient_note = f" (chat box reports: '{detected_recipient}')" if detected_recipient else ""
             return {
                 "success": False,
                 "requires_permission": True,
                 "action_type": "hotkey",
                 "target": "send_message",
                 "param": "enter",
-                "message": f"I've opened {target_label}'s chat and drafted that message for you. Please check your screen—shall I hit send?"
+                "verified": verified_draft,
+                "detected_recipient": detected_recipient,
+                "message": f"I've opened {target_label}'s chat{recipient_note} and drafted that message for you. Please check your screen—shall I hit send?"
             }
         else:
             self._press_key(VK_RETURN)
@@ -1340,7 +1610,9 @@ class DesktopController:
 
         logger.info(f"📱 Opening WhatsApp chat for '{contact}'...")
         self.open_application("WhatsApp")
-        time.sleep(0.5)
+        time.sleep(0.4)
+        self._bring_window_to_foreground("WhatsApp")
+        time.sleep(0.3)
         self.press_hotkey("ctrl+f")
         time.sleep(0.3)
         # Clear any existing search query so it never concatenates
@@ -1349,81 +1621,182 @@ class DesktopController:
         self._press_key(VK_BACK)
         time.sleep(0.1)
         self.type_text(contact, press_enter=False)
-        time.sleep(0.5)
+        time.sleep(0.6)
         self._press_key(VK_DOWN)
         time.sleep(0.2)
         self._press_key(VK_RETURN)
         time.sleep(0.3)
         return {"success": True, "message": f"Opened {contact}'s chat in WhatsApp."}
 
+    def _find_preferred_browser(self) -> tuple:
+        """
+        Finds the best desktop browser executable to open web apps (e.g. Gmail).
+        Prefers currently running browsers (Chrome -> Brave -> Edge -> Firefox), then installed Chrome.
+        Returns (browser_name, exe_path) or (None, None).
+        """
+        running_procs = set()
+        for p in psutil.process_iter(["name"]):
+            try:
+                if p.info["name"]:
+                    running_procs.add(p.info["name"].lower())
+            except Exception:
+                pass
+
+        browser_order = [
+            ("Google Chrome", "chrome.exe", APP_LOOKUP.get("chrome", [])),
+            ("Brave", "brave.exe", APP_LOOKUP.get("brave", [])),
+            ("Microsoft Edge", "msedge.exe", APP_LOOKUP.get("edge", [])),
+        ]
+
+        # Pass 1: Prefer an already-running browser (Chrome > Brave > Edge)
+        for label, proc_name, cands in browser_order:
+            if proc_name in running_procs:
+                for c in cands:
+                    exe = shutil.which(c) if c and not os.path.isabs(c) else c
+                    if exe and os.path.exists(exe):
+                        return label, exe
+
+        # Pass 2: Any installed preferred browser
+        for label, _, cands in browser_order:
+            for c in cands:
+                exe = shutil.which(c) if c and not os.path.isabs(c) else c
+                if exe and os.path.exists(exe):
+                    return label, exe
+
+        return None, None
+
     def draft_email(self, param: str) -> dict:
         """
-        Drafts an email using the user's browser (Gmail) or Windows mail client.
+        Drafts an email in Gmail Compose using the user's active/preferred browser
+        and verifies that the browser window came up cleanly.
         Format: "recipient | subject | body" or "recipient | body"
         """
-        parts = [p.strip() for p in param.split("|")]
+        parts = [p.strip() for p in param.split("|", 2)]
         recipient = parts[0] if len(parts) > 0 else ""
         subject = parts[1] if len(parts) > 2 else "Message from Chaitanya"
         body = parts[2] if len(parts) > 2 else (parts[1] if len(parts) > 1 else "")
 
+        if not recipient or "@" not in recipient:
+            return {
+                "success": False,
+                "message": f"Please specify a valid recipient email address (received '{recipient}')."
+            }
+
+        gmail_url = (
+            f"https://mail.google.com/mail/?view=cm&fs=1"
+            f"&to={urllib.parse.quote(recipient)}"
+            f"&su={urllib.parse.quote(subject)}"
+            f"&body={urllib.parse.quote(body)}"
+        )
+
         try:
-            # 1. Primary: Launch Gmail compose in default browser directly!
-            # This works 100% reliably regardless of whether Windows Mail/Outlook desktop client is configured.
-            gmail_url = (
-                f"https://mail.google.com/mail/?view=cm&fs=1"
-                f"&to={urllib.parse.quote(recipient)}"
-                f"&su={urllib.parse.quote(subject)}"
-                f"&body={urllib.parse.quote(body)}"
-            )
-            webbrowser.open(gmail_url)
-            logger.info(f"📧 Drafted email to '{recipient}' via Gmail Compose in browser.")
-            return {"success": True, "message": f"I've drafted that email to {recipient} with subject '{subject}' in Gmail."}
+            browser_name, browser_exe = self._find_preferred_browser()
+            if browser_exe:
+                subprocess.Popen(
+                    [browser_exe, gmail_url],
+                    creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW
+                )
+                used_client = browser_name
+            else:
+                webbrowser.open(gmail_url)
+                used_client = "default browser"
+
+            time.sleep(0.8)
+            if browser_name:
+                self._bring_window_to_foreground("Chrome" if "Chrome" in browser_name else browser_name.split()[-1])
+
+            win_state = self.get_active_window()
+            active_title = win_state.get("active_title", "")
+            open_titles = " | ".join(win_state.get("open_windows", []))
+            verified = any(k in (active_title + " " + open_titles).lower() for k in ["gmail", "compose", "chrome", "brave", "edge"])
+
+            logger.info(f"📧 Launched Gmail Compose for '{recipient}' in {used_client} (verified={verified}, active='{active_title}').")
+            return {
+                "success": True,
+                "verified": verified,
+                "browser": used_client,
+                "url": gmail_url,
+                "message": f"I've opened Gmail Compose in {used_client} with a draft to {recipient} about '{subject}'. Please review your screen before sending."
+            }
         except Exception as e:
-            logger.error(f"Failed to draft email via browser: {e}")
-            try:
-                # Fallback to mailto
-                mailto_url = f"mailto:{recipient}?subject={urllib.parse.quote(subject)}&body={urllib.parse.quote(body)}"
-                webbrowser.open(mailto_url)
-                return {"success": True, "message": f"I've opened your mail client to draft that email to {recipient}."}
-            except Exception as e2:
-                return {"success": False, "message": f"Could not draft email: {e2}"}
+            logger.error(f"Failed to draft email: {e}")
+            return {"success": False, "message": f"Could not launch Gmail compose window: {e}"}
+
+    def _save_docx(self, filepath: str, title: str, content: str) -> str:
+        """
+        Shared helper that writes valid, formatted Word (.docx) documents using python-docx.
+        Supports markdown headings (#, ##, ###), bullets (-, *, •), and paragraphs.
+        """
+        import docx
+        doc = docx.Document()
+        if title:
+            doc.add_heading(title, level=0)
+
+        text_body = (content or "").replace("\\n", "\n").strip()
+        if text_body:
+            for line in text_body.split("\n"):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if stripped.startswith("### "):
+                    doc.add_heading(stripped[4:].replace("**", "").strip(), level=3)
+                elif stripped.startswith("## "):
+                    doc.add_heading(stripped[3:].replace("**", "").strip(), level=2)
+                elif stripped.startswith("#"):
+                    doc.add_heading(stripped.lstrip("#").replace("**", "").strip(), level=1)
+                elif stripped.startswith(("- ", "* ", "• ")):
+                    item_txt = stripped[2:].replace("**", "").strip()
+                    try:
+                        doc.add_paragraph(item_txt, style="List Bullet")
+                    except Exception:
+                        doc.add_paragraph(f"• {item_txt}")
+                else:
+                    doc.add_paragraph(stripped.replace("**", ""))
+        else:
+            doc.add_paragraph(f"Document: {title or 'Untitled'} (prepared by TANVI).")
+
+        os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
+        doc.save(filepath)
+        return filepath
 
     def create_word_report(self, param: str) -> dict:
         """
         Creates a formatted Microsoft Word document (.docx) and opens it in Word.
-        Format: "topic or title | content" or "topic"
+        Formats:
+          - "topic or title | content"
+          - "Downloads/Folder/file.docx | title | content"
         """
-        parts = [p.strip() for p in param.split("|", 1)]
-        title = parts[0] if parts else "Report"
-        content = parts[1] if len(parts) > 1 else ""
-
-        try:
-            import docx
-            doc = docx.Document()
-            doc.add_heading(title, level=0)
-
-            if content:
-                # Split paragraphs by newline
-                for para in content.split("\n"):
-                    p_clean = para.strip()
-                    if p_clean:
-                        if p_clean.startswith("#"):
-                            doc.add_heading(p_clean.lstrip("#").strip(), level=1)
-                        else:
-                            doc.add_paragraph(p_clean)
+        parts = [p.strip() for p in param.split("|")]
+        if len(parts) >= 3 and parts[0].lower().endswith(".docx"):
+            raw_path, title, content = parts[0], parts[1], parts[2]
+            doc_path = self._resolve_target_write_path(raw_path)
+        elif len(parts) >= 2:
+            first, content = parts[0], parts[1]
+            if first.lower().endswith(".docx") or "/" in first or "\\" in first:
+                doc_path = self._resolve_target_write_path(first if first.lower().endswith(".docx") else first + ".docx")
+                title = os.path.splitext(os.path.basename(doc_path))[0].replace("_", " ")
             else:
-                doc.add_paragraph(f"Automated executive report on {title} prepared by TANVI.")
-                doc.add_heading("Key Highlights", level=1)
-                doc.add_paragraph("Overview and preliminary insights gathered for analysis.")
-
+                title = first or "Report"
+                safe_filename = re.sub(r'[^a-zA-Z0-9_\- ]', '', title).replace(" ", "_")[:40] or "Report"
+                doc_path = os.path.join(os.path.expanduser("~/Documents"), f"{safe_filename}.docx")
+        else:
+            title = parts[0] if parts and parts[0] else "Report"
+            content = ""
             safe_filename = re.sub(r'[^a-zA-Z0-9_\- ]', '', title).replace(" ", "_")[:40] or "Report"
             doc_path = os.path.join(os.path.expanduser("~/Documents"), f"{safe_filename}.docx")
-            doc.save(doc_path)
-            logger.info(f"📄 Created Word document: {doc_path}")
 
-            # Open in Word
+        try:
+            self._save_docx(doc_path, title, content)
+            if not os.path.exists(doc_path) or os.path.getsize(doc_path) < 1000:
+                return {"success": False, "message": "Generated Word document failed size verification."}
+
+            logger.info(f"📄 Created Word document: {doc_path} ({os.path.getsize(doc_path)} bytes)")
             self.open_file(doc_path)
-            return {"success": True, "message": f"Created the report on {title} and opened it in Word."}
+            return {
+                "success": True,
+                "target": doc_path,
+                "message": f"Created '{os.path.basename(doc_path)}' and opened it in Word."
+            }
         except Exception as e:
             logger.error(f"Failed to create Word report: {e}")
             return {"success": False, "message": f"Could not create Word document: {e}"}
@@ -1511,79 +1884,132 @@ class DesktopController:
             logger.error(f"Error opening file '{resolved_path}': {e}")
             return {"success": False, "message": f"Could not open file: {e}"}
 
+    @staticmethod
+    def _clean_extracted_text(text: str) -> str:
+        """Cleans null characters and spacing artifacts from PDF/document text extraction."""
+        if not text:
+            return ""
+        # Replace stray null glyphs (common font-encoding artifact in PDFs) and normalize whitespace
+        cleaned = text.replace("\x00", "")
+        cleaned = re.sub(r'[ \t]{2,}', ' ', cleaned)
+        cleaned = re.sub(r'\n{3,}', '\n\n', cleaned)
+        return cleaned.strip()
+
+    def _extract_single_file_text(self, path: str, max_chars: int = 12000) -> str:
+        """Extracts readable text from .pdf, .docx/.doc, or plain-text files."""
+        ext = os.path.splitext(path)[1].lower()
+        content = ""
+        if ext == ".pdf":
+            try:
+                import pypdf
+                reader = pypdf.PdfReader(path)
+                pdf_texts = []
+                total_len = 0
+                for idx, page in enumerate(reader.pages[:25], start=1):
+                    t = self._clean_extracted_text(page.extract_text() or "")
+                    if t:
+                        pdf_texts.append(f"[Page {idx}]\n{t}")
+                        total_len += len(t)
+                        if total_len >= max_chars:
+                            break
+                content = "\n\n".join(pdf_texts)[:max_chars]
+            except Exception as pe:
+                logger.warning(f"pypdf extraction failed for '{path}': {pe}")
+        elif ext in (".docx", ".doc"):
+            try:
+                import docx
+                doc = docx.Document(path)
+                content = "\n".join([p.text for p in doc.paragraphs if p.text.strip()])[:max_chars]
+            except Exception as de:
+                logger.warning(f"docx extraction failed for '{path}': {de}")
+
+        if not content:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read(max_chars)
+        return self._clean_extracted_text(content)
+
     def read_file(self, filepath: str, confirmed: bool = False) -> dict:
-        """Reads content from a file or PDF/DOCX under permission blockage."""
+        """
+        Reads content from a file (txt, code, PDF, DOCX) or batch-reads all documents
+        inside a folder under permission blockage.
+        """
         resolved_path = self.resolve_filepath(filepath)
         if not resolved_path:
-            return {"success": False, "message": f"File '{filepath}' could not be found."}
+            # Also try resolving as directory (e.g., "Downloads/DAA")
+            cand_dir = self._resolve_folder_path(filepath)
+            if os.path.isdir(cand_dir):
+                resolved_path = cand_dir
+            else:
+                return {"success": False, "message": f"File or folder '{filepath}' could not be found."}
 
-        file_basename = os.path.basename(resolved_path)
+        file_basename = os.path.basename(resolved_path) or resolved_path
+        is_dir = os.path.isdir(resolved_path)
         if not confirmed:
-            logger.info(f"🛡️ Permission Gate: Blocked read_file for '{resolved_path}'. Awaiting user confirmation.")
+            kind_label = "all documents in folder" if is_dir else "file"
+            logger.info(f"🛡️ Permission Gate: Blocked read_file for {kind_label} '{resolved_path}'. Awaiting user confirmation.")
             return {
                 "success": False,
                 "requires_permission": True,
                 "action_type": "read_file",
                 "target": resolved_path,
                 "param": resolved_path,
-                "message": f"I need your permission before reading '{file_basename}'. Should I proceed?"
+                "message": f"I need your permission before reading {kind_label} '{file_basename}'. Should I proceed?"
             }
 
         try:
-            content = ""
-            ext = os.path.splitext(resolved_path)[1].lower()
+            if is_dir:
+                supported_exts = (".pdf", ".docx", ".txt", ".md")
+                doc_files = sorted([
+                    os.path.join(resolved_path, f) for f in os.listdir(resolved_path)
+                    if os.path.isfile(os.path.join(resolved_path, f)) and f.lower().endswith(supported_exts)
+                ])
+                if not doc_files:
+                    return {"success": False, "message": f"No readable PDF, Word, or text files found inside '{file_basename}'."}
 
-            if ext == ".pdf":
-                try:
-                    import pypdf
-                    reader = pypdf.PdfReader(resolved_path)
-                    pdf_texts = []
-                    for page in reader.pages[:10]:
-                        t = page.extract_text()
-                        if t:
-                            pdf_texts.append(t)
-                    content = "\n\n".join(pdf_texts)[:4000]
-                except Exception as pe:
-                    logger.warning(f"pypdf extraction failed, attempting raw read: {pe}")
+                per_file_budget = max(900, min(2500, 14000 // len(doc_files)))
+                sections = []
+                for fpath in doc_files[:15]:
+                    fname = os.path.basename(fpath)
+                    extracted = self._extract_single_file_text(fpath, max_chars=per_file_budget)
+                    sections.append(f"=== FILE: {fname} ===\n{extracted[:per_file_budget]}")
+                content = "\n\n".join(sections)[:15000]
+                logger.info(f"📚 Batch-read {len(sections)} files ({len(content)} chars) from folder: {resolved_path}")
+                return {
+                    "success": True,
+                    "target": resolved_path,
+                    "content": content,
+                    "files_read": [os.path.basename(p) for p in doc_files[:15]],
+                    "message": f"Successfully read {len(sections)} files from '{file_basename}'."
+                }
 
-            elif ext in (".docx", ".doc"):
-                try:
-                    import docx
-                    doc = docx.Document(resolved_path)
-                    content = "\n".join([p.text for p in doc.paragraphs if p.text])[:4000]
-                except Exception as de:
-                    logger.warning(f"docx extraction failed: {de}")
-
-            if not content:
-                with open(resolved_path, "r", encoding="utf-8", errors="replace") as f:
-                    content = f.read(4000)
-
+            content = self._extract_single_file_text(resolved_path, max_chars=12000)
             logger.info(f"📖 Read {len(content)} chars from: {resolved_path}")
             return {"success": True, "target": resolved_path, "content": content, "message": f"Successfully read '{file_basename}'."}
         except Exception as e:
-            logger.error(f"Error reading file '{resolved_path}': {e}")
+            logger.error(f"Error reading '{resolved_path}': {e}")
             return {"success": False, "message": f"Could not read file: {e}"}
 
+    def _resolve_target_write_path(self, raw_path: str) -> str:
+        """Resolves destination paths for writing files, supporting fuzzy subfolder aliases (e.g. Downloads/da -> Downloads/DAA)."""
+        clean_path = re.sub(r'^(?:tanvi|t\.a\.n\.v\.i)[\\/]', '', raw_path.strip().strip('"').strip("'"), flags=re.IGNORECASE)
+        clean_path = clean_path.replace("\\", "/")
+
+        if "/" in clean_path and not os.path.isabs(clean_path):
+            dir_part, fname = clean_path.rsplit("/", 1)
+            resolved_dir = self._resolve_folder_path(dir_part)
+            return os.path.abspath(os.path.join(resolved_dir, fname))
+
+        if not os.path.isabs(clean_path) and not clean_path.startswith((".", "/")):
+            return os.path.abspath(clean_path)
+        return os.path.abspath(os.path.expanduser(clean_path))
+
     def write_file(self, param: str, confirmed: bool = False) -> dict:
-        """Writes content to a file under permission blockage. Format: filepath | content"""
+        """Writes content to a file (automatically generating valid .docx for Word files) under permission blockage."""
         parts = param.split("|", 1)
         raw_path = parts[0].strip().strip('"').strip("'")
         content = parts[1].strip() if len(parts) > 1 else ""
 
-        # Strip redundant "Tanvi/" prefix if present
-        clean_path = re.sub(r'^(?:tanvi|t\.a\.n\.v\.i)[\\/]', '', raw_path, flags=re.IGNORECASE)
-
-        if not os.path.isabs(clean_path) and not clean_path.startswith((".", "/", "\\")):
-            if clean_path.lower().startswith("downloads"):
-                sub_name = re.sub(r"^downloads[\\/]", "", clean_path, flags=re.IGNORECASE)
-                filepath = os.path.join(os.path.expanduser("~/Downloads"), sub_name)
-            elif clean_path.lower().startswith("desktop"):
-                sub_name = re.sub(r"^desktop[\\/]", "", clean_path, flags=re.IGNORECASE)
-                filepath = os.path.join(os.path.expanduser("~/Desktop"), sub_name)
-            else:
-                filepath = os.path.abspath(clean_path)
-        else:
-            filepath = os.path.abspath(os.path.expanduser(clean_path))
+        filepath = self._resolve_target_write_path(raw_path)
 
         file_basename = os.path.basename(filepath)
         if not confirmed:
@@ -1600,10 +2026,14 @@ class DesktopController:
 
         try:
             os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
-            with open(filepath, "w", encoding="utf-8") as f:
-                f.write(content)
+            if filepath.lower().endswith(".docx"):
+                title = os.path.splitext(file_basename)[0].replace("_", " ")
+                self._save_docx(filepath, title, content)
+            else:
+                with open(filepath, "w", encoding="utf-8") as f:
+                    f.write(content)
             logger.info(f"✍️ Wrote {len(content)} chars to: {filepath}")
-            return {"success": True, "message": f"Successfully created and wrote to '{file_basename}'."}
+            return {"success": True, "target": filepath, "message": f"Successfully created and wrote to '{file_basename}'."}
         except Exception as e:
             logger.error(f"Error writing file '{filepath}': {e}")
             return {"success": False, "message": f"Could not write file: {e}"}
@@ -1723,7 +2153,13 @@ class DesktopController:
             return self.get_system_vitals()
 
         elif action_type == "desktop":
-            return self.desktop_action(param)
+            return self.desktop_action(param, confirmed=confirmed)
+
+        elif action_type in ("list_files", "dir", "ls", "scan_folder", "list_dir"):
+            return self.list_files(param)
+
+        elif action_type in ("get_active_window", "active_window", "window_info", "check_window"):
+            return self.get_active_window()
 
         elif action_type in ("click", "click_screen", "mouse_click"):
             return self.click_screen(param)
