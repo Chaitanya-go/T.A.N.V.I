@@ -1895,26 +1895,96 @@ class DesktopController:
         cleaned = re.sub(r'\n{3,}', '\n\n', cleaned)
         return cleaned.strip()
 
-    def _extract_single_file_text(self, path: str, max_chars: int = 12000) -> str:
-        """Extracts readable text from .pdf, .docx/.doc, or plain-text files."""
+    def _get_ocr_engine(self):
+        """Lazy-loads RapidOCR (ONNX CPU) only when a scanned/image PDF page is encountered."""
+        if not hasattr(self, "_ocr_engine") or self._ocr_engine is None:
+            try:
+                from rapidocr_onnxruntime import RapidOCR
+                self._ocr_engine = RapidOCR()
+                logger.info("🔍 RapidOCR (ONNX CPU) engine initialized for scanned document pages.")
+            except Exception as e:
+                logger.warning(f"RapidOCR unavailable: {e}")
+                self._ocr_engine = False
+        return self._ocr_engine if self._ocr_engine is not False else None
+
+    def _extract_pdf_smart(self, path: str, max_chars: int = 20000) -> str:
+        """
+        Extracts PDF text with PyMuPDF (fast, layout-clean), sampling across the full document
+        for long books, and automatically falls back to RapidOCR on scanned/image-only pages.
+        """
+        try:
+            import pymupdf
+            doc = pymupdf.open(path)
+            total_pages = len(doc)
+            if total_pages == 0:
+                return ""
+
+            # Sample evenly across huge books (e.g. 78-page notes) so summary covers start, middle, and end
+            if total_pages <= 30:
+                page_indices = list(range(total_pages))
+            else:
+                step = total_pages / 30.0
+                page_indices = sorted({min(total_pages - 1, int(i * step)) for i in range(30)})
+
+            pdf_texts = []
+            total_len = 0
+            per_page_cap = max(600, max_chars // max(1, len(page_indices)))
+            ocr_pages_done = 0
+
+            for idx in page_indices:
+                page = doc[idx]
+                txt = self._clean_extracted_text(page.get_text("text") or "")
+
+                # Scanned/image-only page fallback -> RapidOCR (cap OCR at 6 pages per call for speed)
+                if len(txt) < 40 and ocr_pages_done < 6:
+                    ocr = self._get_ocr_engine()
+                    if ocr is not None:
+                        try:
+                            pix = page.get_pixmap(dpi=150)
+                            ocr_res, _ = ocr(pix.tobytes("png"))
+                            if ocr_res:
+                                txt = self._clean_extracted_text("\n".join(line[1] for line in ocr_res if len(line) > 1))
+                                ocr_pages_done += 1
+                        except Exception as oe:
+                            logger.debug(f"RapidOCR page {idx + 1} failed: {oe}")
+
+                if txt:
+                    snippet = txt[:per_page_cap] if total_pages > 30 else txt
+                    pdf_texts.append(f"[Page {idx + 1}/{total_pages}]\n{snippet}")
+                    total_len += len(snippet)
+                    if total_len >= max_chars:
+                        break
+
+            doc.close()
+            if pdf_texts:
+                return "\n\n".join(pdf_texts)[:max_chars]
+        except Exception as e:
+            logger.debug(f"PyMuPDF extraction fallback to pypdf for '{path}': {e}")
+
+        # Fallback to pypdf
+        try:
+            import pypdf
+            reader = pypdf.PdfReader(path)
+            pdf_texts = []
+            total_len = 0
+            for idx, page in enumerate(reader.pages[:25], start=1):
+                t = self._clean_extracted_text(page.extract_text() or "")
+                if t:
+                    pdf_texts.append(f"[Page {idx}]\n{t}")
+                    total_len += len(t)
+                    if total_len >= max_chars:
+                        break
+            return "\n\n".join(pdf_texts)[:max_chars]
+        except Exception as pe:
+            logger.warning(f"pypdf extraction failed for '{path}': {pe}")
+            return ""
+
+    def _extract_single_file_text(self, path: str, max_chars: int = 20000) -> str:
+        """Extracts readable text from .pdf (with OCR fallback), .docx/.doc, or plain-text files."""
         ext = os.path.splitext(path)[1].lower()
         content = ""
         if ext == ".pdf":
-            try:
-                import pypdf
-                reader = pypdf.PdfReader(path)
-                pdf_texts = []
-                total_len = 0
-                for idx, page in enumerate(reader.pages[:25], start=1):
-                    t = self._clean_extracted_text(page.extract_text() or "")
-                    if t:
-                        pdf_texts.append(f"[Page {idx}]\n{t}")
-                        total_len += len(t)
-                        if total_len >= max_chars:
-                            break
-                content = "\n\n".join(pdf_texts)[:max_chars]
-            except Exception as pe:
-                logger.warning(f"pypdf extraction failed for '{path}': {pe}")
+            content = self._extract_pdf_smart(path, max_chars=max_chars)
         elif ext in (".docx", ".doc"):
             try:
                 import docx

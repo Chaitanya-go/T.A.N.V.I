@@ -229,7 +229,8 @@ class TanviOrchestrator:
                         f"System Note: Verified content read from '{target_name}':\n\n{file_content}\n\n"
                         f"{goal_clause}"
                         f"Now provide a helpful, concise spoken answer fulfilling the user's request based strictly on the real content above. "
-                        f"Only emit an <ACTION> tag if the user also explicitly asked you to create/save a report or file next; otherwise use plain spoken text with no markdown or tool tags."
+                        f"Only emit an <ACTION> tag if the user also explicitly asked you to create/save a report or file (`create_word_report` / `write_file`) "
+                        f"or draft/send the summary via WhatsApp or email (`whatsapp_draft` / `draft_email`); otherwise use plain spoken text with no markdown or tool tags."
                     )
                     full_llm_reply = ""
                     for chunk in self.llm.chat_stream(llm_prompt):

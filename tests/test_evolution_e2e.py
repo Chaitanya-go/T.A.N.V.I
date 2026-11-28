@@ -271,6 +271,36 @@ class TestEvolutionE2E(unittest.TestCase):
             mock_off.assert_called_once()
             self.assertEqual(text, "Open WhatsApp please")
 
+    # ── 9. Scanned / Image-Only PDF RapidOCR Fallback ──────────────────
+    def test_13_scanned_image_pdf_rapidocr_fallback(self):
+        """Image-only PDFs with 0 selectable text trigger RapidOCR automatically and extract text."""
+        import pymupdf
+        from PIL import Image, ImageDraw, ImageFont
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            img_path = os.path.join(tmpdir, "scan.png")
+            pdf_path = os.path.join(tmpdir, "scanned_notes.pdf")
+
+            img = Image.new("RGB", (900, 300), "white")
+            draw = ImageDraw.Draw(img)
+            try:
+                font = ImageFont.truetype("arial.ttf", 44)
+            except Exception:
+                font = ImageFont.load_default()
+            draw.text((40, 100), "TANVI OCR TEST PASSED", fill="black", font=font)
+            img.save(img_path)
+
+            doc = pymupdf.open()
+            page = doc.new_page(width=900, height=300)
+            page.insert_image(page.rect, filename=img_path)
+            doc.save(pdf_path)
+            doc.close()
+
+            res = self.hands.read_file(pdf_path, confirmed=True)
+            self.assertTrue(res["success"])
+            self.assertIn("TANVI", res["content"].upper())
+            self.assertIn("PASSED", res["content"].upper())
+
 
 if __name__ == "__main__":
     unittest.main()
