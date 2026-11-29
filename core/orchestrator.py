@@ -308,10 +308,14 @@ class TanviOrchestrator:
             )
         if any(k in act_lower for k in ("uia_list", "list_controls", "inspect_window")):
             ctrls = result.get("controls", [])[:25]
-            ctrl_lines = "\n".join([f"- {c.get('name')} ({c.get('type')}) @ {c.get('center')}" for c in ctrls])
+            ctrl_lines = "\n".join([
+                f"- [{c.get('ref', '')}] {c.get('name')} ({c.get('type')}) @ {c.get('center')}"
+                for c in ctrls
+            ])
             return (
-                f"System Note: UI controls in '{result.get('window', '')}':\n{ctrl_lines}\n\n"
-                f"Original user request: '{user_text}'. Use the exact control names above for your next action or answer the user."
+                f"System Note: UI controls snapshot for '{result.get('window', '')}':\n{ctrl_lines}\n\n"
+                f"Original user request: '{user_text}'. Use the short @eN reference IDs directly "
+                f"(e.g. <ACTION>uia_click: @e1</ACTION> or <ACTION>uia_type: @e3 | text</ACTION>) or answer the user."
             )
         if any(k in act_lower for k in ("get_active_window", "active_window", "window_info", "check_window")):
             return (

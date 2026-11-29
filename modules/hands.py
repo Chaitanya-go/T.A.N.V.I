@@ -1179,18 +1179,31 @@ class DesktopController:
         return res
 
     def uia_list_controls(self, window_name: str) -> dict:
-        """Returns all interactive UI controls discovered in a given window."""
+        """Returns all interactive UI controls discovered in a given window with @eN snapshot refs."""
         if not self.uia or not self.uia.is_available():
             return {"success": False, "message": "Windows UI Automation is not available."}
 
-        controls = self.uia.list_controls(window_name, max_items=40)
-        items = [{"name": c["name"], "type": c["type"], "center": c["center"]} for c in controls]
+        target_win = window_name.strip() if window_name else ""
+        if not target_win:
+            hwnd = self._user32.GetForegroundWindow()
+            target_win = hwnd if hwnd else ""
+
+        controls = self.uia.list_controls(target_win, max_items=40)
+        items = [
+            {
+                "ref": c.get("ref", ""),
+                "name": c["name"],
+                "type": c["type"],
+                "center": c["center"]
+            }
+            for c in controls
+        ]
         return {
             "success": True,
-            "window": window_name,
+            "window": str(target_win),
             "count": len(items),
             "controls": items,
-            "message": f"Found {len(items)} controls in '{window_name}'."
+            "message": f"Found {len(items)} controls in '{target_win}'."
         }
 
     def grounded_click(self, target_description: str) -> dict:

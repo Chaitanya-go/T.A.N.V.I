@@ -127,6 +127,32 @@ class TestWindowsUIAutomation(unittest.TestCase):
         finally:
             self.hands.uia_click = orig_uia_click
 
+    def test_12_snapshot_ref_ids_assigned_and_cached(self):
+        """Verify list_controls assigns @e1, @e2... refs and caches them for O(1) lookup."""
+        windows = self.uia.get_open_windows()
+        if not windows:
+            self.skipTest("No open windows available.")
+        sample_hwnd = windows[0]["hwnd"]
+        controls = self.uia.list_controls(sample_hwnd, max_items=5)
+        if not controls:
+            self.skipTest("Sample window exposed 0 interactive controls.")
+        self.assertEqual(controls[0]["ref"], "@e1")
+        cached = self.uia.get_control_by_ref("@e1")
+        self.assertIsNotNone(cached)
+        self.assertEqual(cached["name"], controls[0]["name"])
+        # Without '@' prefix also resolves cleanly
+        self.assertEqual(self.uia.get_control_by_ref("e1")["ref"], "@e1")
+
+    def test_13_unknown_snapshot_ref_fails_safely(self):
+        """Verify missing @e9999 ref returns a clean error without crashing or scanning."""
+        res_click = self.hands.execute_action("uia_click: @e9999")
+        self.assertFalse(res_click["success"])
+        self.assertIn("@e9999", res_click["message"])
+
+        res_type = self.hands.execute_action("uia_type: @e9999 | hello")
+        self.assertFalse(res_type["success"])
+        self.assertIn("@e9999", res_type["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

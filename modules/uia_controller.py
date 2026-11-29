@@ -84,6 +84,7 @@ class WindowsUIAutomation:
         self._ole32 = ctypes.windll.ole32
         self.uia = None
         self._is_ready = False
+        self._ref_cache: Dict[str, Dict[str, Any]] = {}
         self._init_uia()
 
     def _ensure_desktop_access(self):
@@ -273,7 +274,9 @@ class WindowsUIAutomation:
                         if w > 0 and h > 0:
                             cx = rect.left + w // 2
                             cy = rect.top + h // 2
+                            ref_id = f"@e{len(results) + 1}"
                             results.append({
+                                "ref": ref_id,
                                 "name": name.strip(),
                                 "type": type_name,
                                 "type_id": ctrl_type,
@@ -290,7 +293,29 @@ class WindowsUIAutomation:
         except Exception as e:
             logger.error(f"Error enumerating controls: {e}")
 
+        if control_type_id is None and results:
+            self._ref_cache = {c["ref"]: c for c in results}
+
         return results
+
+    @staticmethod
+    def _is_ref_id(target_name: str) -> bool:
+        """True if target_name looks like an element ref such as '@e4' or 'e4'."""
+        if not target_name:
+            return False
+        s = target_name.strip().lower()
+        if s.startswith("@"):
+            s = s[1:]
+        return len(s) >= 2 and s[0] == "e" and s[1:].isdigit()
+
+    def get_control_by_ref(self, ref_id: str) -> Optional[Dict[str, Any]]:
+        """Resolves a cached snapshot element reference ('@e4' or 'e4') in O(1) time."""
+        if not ref_id:
+            return None
+        norm = ref_id.strip().lower()
+        if not norm.startswith("@"):
+            norm = "@" + norm
+        return self._ref_cache.get(norm)
 
     def find_first_control(
         self,
@@ -391,18 +416,35 @@ class WindowsUIAutomation:
         return None
 
     # ──────────────────────── Background Control Execution ────────────────────────
+    def _resolve_target_control(
+        self,
+        window_identifier: Union[str, int],
+        target_name: str,
+        control_type: Optional[str] = None
+    ) -> Tuple[Optional[Dict[str, Any]], str]:
+        """Resolves a control by cached '@eN' snapshot ref or by searching the window UIA tree."""
+        if self._is_ref_id(target_name):
+            ctrl = self.get_control_by_ref(target_name)
+            if not ctrl:
+                return None, f"Snapshot reference '{target_name}' not found. Run uia_list first."
+            return ctrl, ""
+
+        ctrl = self.find_control(window_identifier, target_name, control_type=control_type)
+        if not ctrl and control_type:
+            ctrl = self.find_control(window_identifier, target_name)
+        if not ctrl:
+            return None, f"Could not find control '{target_name}' in window '{window_identifier}'."
+        return ctrl, ""
+
     def click_control(self, window_identifier: Union[str, int], target_name: str) -> Dict[str, Any]:
         """
-        Clicks a control inside a window.
+        Clicks a control inside a window (accepts '@eN' snapshot ref or control name).
         Uses InvokePattern first (100% background, zero mouse movement).
         Falls back to clicking the bounding box center with cursor restoration.
         """
-        ctrl = self.find_control(window_identifier, target_name)
+        ctrl, err = self._resolve_target_control(window_identifier, target_name)
         if not ctrl:
-            return {
-                "success": False,
-                "message": f"Could not find control '{target_name}' in window '{window_identifier}'."
-            }
+            return {"success": False, "message": err}
 
         el = ctrl["element"]
 
@@ -451,20 +493,13 @@ class WindowsUIAutomation:
 
     def set_text(self, window_identifier: Union[str, int], target_name: str, text: str) -> Dict[str, Any]:
         """
-        Sets text into an Edit/Input field.
+        Sets text into an Edit/Input field (accepts '@eN' snapshot ref or control name).
         Uses ValuePattern first (100% background, zero focus/keystroke hijacking).
         Falls back to setting focus and clipboard paste.
         """
-        ctrl = self.find_control(window_identifier, target_name, control_type="edit")
+        ctrl, err = self._resolve_target_control(window_identifier, target_name, control_type="edit")
         if not ctrl:
-            # Try finding without control_type constraint
-            ctrl = self.find_control(window_identifier, target_name)
-
-        if not ctrl:
-            return {
-                "success": False,
-                "message": f"Could not find input control '{target_name}' in window '{window_identifier}'."
-            }
+            return {"success": False, "message": err}
 
         el = ctrl["element"]
 
@@ -502,10 +537,10 @@ class WindowsUIAutomation:
             }
 
     def get_text(self, window_identifier: Union[str, int], target_name: str) -> Dict[str, Any]:
-        """Reads text from an element via ValuePattern or CurrentName."""
-        ctrl = self.find_control(window_identifier, target_name)
+        """Reads text from an element via ValuePattern or CurrentName (accepts '@eN' ref or name)."""
+        ctrl, err = self._resolve_target_control(window_identifier, target_name)
         if not ctrl:
-            return {"success": False, "message": f"Control '{target_name}' not found."}
+            return {"success": False, "message": err}
 
         el = ctrl["element"]
         try:
