@@ -896,10 +896,13 @@ class TanviOrchestrator:
                 self._apply_speed_change(speed_val)
 
             saved_any_mem = False
+            replaced_notes = []
             for m_txt in n_mems_save + [m.strip() for m in memory_matches if m.strip()]:
                 logger.info(f"🧠 AI initiated memory save: '{m_txt}'")
-                self.memory.save_memory(m_txt)
+                mem_res = self.memory.save_memory(m_txt)
                 saved_any_mem = True
+                if isinstance(mem_res, dict) and mem_res.get("replaced"):
+                    replaced_notes.extend(mem_res["replaced"])
 
             for f_txt in n_mems_forget:
                 if hasattr(self.memory, "forget_memory"):
@@ -979,6 +982,9 @@ class TanviOrchestrator:
                 continue
 
             final_speech = self._clean_for_speech(full_response)
+            if replaced_notes:
+                notice = f"Updated memory (replaced: {'; '.join(replaced_notes)})."
+                final_speech = f"{final_speech} {notice}".strip() if final_speech else notice
             if on_sentence:
                 for d_sent in deferred_speech:
                     on_sentence(d_sent)
@@ -986,7 +992,9 @@ class TanviOrchestrator:
                     rem = self._clean_for_speech(sentence_buffer)
                     if rem and not in_code_block:
                         on_sentence(rem)
-                if saved_any_mem and not final_speech:
+                if replaced_notes:
+                    on_sentence(f"Updated memory, replacing: {'; '.join(replaced_notes)}.")
+                elif saved_any_mem and not final_speech:
                     final_speech = "Got it, I'll remember that."
                     on_sentence(final_speech)
             break

@@ -362,7 +362,11 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
                     v = [0.0] * 384
                     v[0] = 1.0 if "colour" in tl or "color" in tl else 0.0
                     v[1] = 0.2 if "blue" in tl else (-0.2 if "black" in tl else 0.0)
-                    v[2] = 1.0 if "coffee" in tl else 0.0
+                    v[2] = 1.0 if "coffee" in tl or "espresso" in tl else 0.0
+                    v[3] = 1.0 if "dosa" in tl or "like" in tl else 0.0
+                    v[4] = 1.0 if "laptop" in tl else 0.0
+                    v[5] = 0.5 if "password" in tl or "hint" in tl else 0.0
+                    v[6] = 0.1 if all(x == 0.0 for x in v[:6]) else 0.0
                     vecs.append(v)
                 return vecs
 
@@ -370,16 +374,38 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
             db_path = os.path.join(tmpdir, "mem.db")
             mem = MemoryManager(db_path=db_path, legacy_file=os.path.join(tmpdir, "none.txt"), embedder=FakeEmbedder())
             try:
-                mem.save_memory("Favourite colour is blue")
-                mem.save_memory("Favourite colour is black")
+                # 1. Exact same-subject+attribute update archives old fact without deleting DB history
+                res1 = mem.save_memory("Favourite colour is blue")
+                self.assertEqual(res1["replaced"], [])
+                res2 = mem.save_memory("Favourite colour is black")
+                self.assertIn("Favourite colour is blue", res2["replaced"])
+
                 recalled = mem.search_memory("What is my favourite colour?", k=5)
                 self.assertIn("black", recalled)
                 self.assertNotIn("blue", recalled)
+                archived_rows = mem.db.execute(
+                    "SELECT content, status FROM facts WHERE content = 'Favourite colour is blue'"
+                ).fetchall()
+                self.assertEqual(archived_rows, [("Favourite colour is blue", "replaced")])
 
-                mem.save_memory("User likes coffee")
-                removed = mem.forget_memory("coffee")
+                # 2. Unrelated preferences/attributes sharing opening words MUST NOT be replaced
+                mem.save_memory("I like dosa for breakfast")
+                res_coffee = mem.save_memory("I like coffee in the evening")
+                self.assertEqual(res_coffee["replaced"], [])
+                food_recall = mem.search_memory("What do I like?", k=5)
+                self.assertIn("dosa", food_recall)
+
+                mem.save_memory("My laptop is an HP ProBook")
+                res_hint = mem.save_memory("My laptop password hint is abc")
+                self.assertEqual(res_hint["replaced"], [])
+                laptop_recall = mem.search_memory("What is my laptop?", k=5)
+                self.assertIn("HP ProBook", laptop_recall)
+
+                # 3. Forget archives matching active facts
+                mem.save_memory("User likes espresso")
+                removed = mem.forget_memory("espresso")
                 self.assertEqual(removed, 1)
-                self.assertNotIn("coffee", mem.search_memory("coffee", k=5))
+                self.assertNotIn("espresso", mem.search_memory("espresso", k=5))
             finally:
                 mem.close()
 
