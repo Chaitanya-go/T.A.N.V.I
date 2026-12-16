@@ -384,7 +384,7 @@ class LLMClient:
                 "messages": clean_msgs,
                 "stream": True,
                 "options": self.options,
-                "keep_alive": -1,
+                "keep_alive": "5m",
             }
             ollama_tools = self._to_ollama_tools(tools)
             if ollama_tools:
