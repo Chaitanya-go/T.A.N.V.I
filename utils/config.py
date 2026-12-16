@@ -48,7 +48,7 @@ class STTConfig(BaseModel):
 class LLMConfig(BaseModel):
     provider: str = "gemini"
     api_key: str = ""
-    model: str = "gemini-2.5-flash"
+    model: str = "gemini-3.5-flash-lite"
     fallback_model: str = "qwen2.5:3b"
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     num_ctx: int = Field(default=8192, ge=512)

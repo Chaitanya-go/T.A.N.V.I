@@ -319,6 +319,8 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
     def test_config_validation_and_env_override(self):
         cfg = load_config("config/settings.example.yaml")
         self.assertIsInstance(cfg, TanviConfig)
+        self.assertEqual(cfg.llm.model, "gemini-3.5-flash-lite")
+        self.assertEqual(TanviConfig().llm.model, "gemini-3.5-flash-lite")
         with patch.dict(os.environ, {"GEMINI_API_KEY": "env-test-key"}):
             cfg2 = load_config("config/settings.example.yaml")
             self.assertEqual(cfg2.llm.api_key, "env-test-key")
