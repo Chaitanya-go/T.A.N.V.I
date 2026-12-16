@@ -56,35 +56,41 @@ class MessagingMixin:
 
     def confirm_whatsapp_send(self, expected_recipient: str = "") -> dict:
         """
-        Brings WhatsApp back to the foreground, verifies it is active and matches
-        expected_recipient via UIA before pressing Enter to send.
+        Brings WhatsApp back to the foreground, strictly requires WhatsApp to be the
+        active foreground window, and requires UIA verification of the active chat
+        recipient before pressing Enter to send.
         """
-        hwnd = self._bring_window_to_foreground("WhatsApp")
+        self._bring_window_to_foreground("WhatsApp")
         time.sleep(0.15)
         win = self.get_active_window()
         fg_title = (win.get("active_title") or "").lower()
-        if fg_title and "whatsapp" not in fg_title and not hwnd:
+        if "whatsapp" not in fg_title:
             return {
                 "success": False,
-                "message": f"Safety check: Active window is '{win.get('active_title')}', not WhatsApp. Refusing to send.",
+                "message": f"Safety check: Active foreground window is '{win.get('active_title') or 'unknown'}', not WhatsApp. Refusing to send.",
             }
 
-        if self.uia and self.uia.is_available():
-            msg_ctrl, detected_recipient, _ = self._inspect_whatsapp_chat_box()
-            if not msg_ctrl:
-                return {
-                    "success": False,
-                    "message": "Safety check: Could not verify the WhatsApp message input box before sending. Cancelled.",
-                }
-            if expected_recipient and detected_recipient and not _recipients_match(expected_recipient, detected_recipient):
-                return {
-                    "success": False,
-                    "message": f"Safety check: Expected '{expected_recipient}' on WhatsApp, but chat is '{detected_recipient}'. Refusing to send.",
-                }
-            cx, cy = msg_ctrl.get("center", (0, 0))
-            if cx and cy:
-                self.click_screen(f"raw: {cx}, {cy}")
-                time.sleep(0.08)
+        if not self.uia or not self.uia.is_available():
+            return {
+                "success": False,
+                "message": "Safety check: Windows UI Automation is unavailable to verify the active WhatsApp recipient before sending. Refusing to send.",
+            }
+
+        msg_ctrl, detected_recipient, _ = self._inspect_whatsapp_chat_box()
+        if not msg_ctrl:
+            return {
+                "success": False,
+                "message": "Safety check: Could not verify the WhatsApp message input box before sending. Cancelled.",
+            }
+        if expected_recipient and detected_recipient and not _recipients_match(expected_recipient, detected_recipient):
+            return {
+                "success": False,
+                "message": f"Safety check: Expected '{expected_recipient}' on WhatsApp, but chat is '{detected_recipient}'. Refusing to send.",
+            }
+        cx, cy = msg_ctrl.get("center", (0, 0))
+        if cx and cy:
+            self.click_screen(f"raw: {cx}, {cy}")
+            time.sleep(0.08)
 
         self._press_key(VK_RETURN)
         logger.info("⌨️ Confirmed verified send in WhatsApp: pressed Enter.")

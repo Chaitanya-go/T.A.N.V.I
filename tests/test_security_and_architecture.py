@@ -220,12 +220,23 @@ class TestSecurityFixes(unittest.TestCase):
         self.assertFalse(res_mismatch["success"])
         self.assertIn("Bob", res_mismatch["message"])
 
-        # Case 3: confirm_whatsapp_send refuses if active window is NOT WhatsApp
+        # Case 3: confirm_whatsapp_send refuses if active window is NOT WhatsApp EVEN when hwnd != 0
+        hands._press_key.reset_mock()
         hands.get_active_window = lambda: {"success": True, "active_title": "Untitled - Notepad"}
-        hands._bring_window_to_foreground = lambda t: 0
+        hands._bring_window_to_foreground = lambda t: 999
         res_wrong_win = hands.confirm_whatsapp_send(expected_recipient="Alex")
         self.assertFalse(res_wrong_win["success"])
         self.assertIn("not WhatsApp", res_wrong_win["message"])
+        hands._press_key.assert_not_called()
+
+        # Case 4: confirm_whatsapp_send refuses when UIA is unavailable even if WhatsApp is foreground
+        hands._press_key.reset_mock()
+        hands.get_active_window = lambda: {"success": True, "active_title": "WhatsApp"}
+        mock_uia.is_available.return_value = False
+        res_no_uia = hands.confirm_whatsapp_send(expected_recipient="Alex")
+        self.assertFalse(res_no_uia["success"])
+        self.assertIn("UI Automation", res_no_uia["message"])
+        hands._press_key.assert_not_called()
 
     def test_write_file_protects_project_files_and_warns_on_overwrite(self):
         hands = DesktopController(uia=MagicMock(is_available=lambda: False))
