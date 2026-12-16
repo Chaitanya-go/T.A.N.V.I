@@ -19,6 +19,7 @@ from modules.hands_pkg.common import (
     DANGEROUS_FILE_EXTENSIONS,
     DANGEROUS_SHELL_APPS,
     PROJECT_ROOT,
+    SAFE_DOCUMENT_EXTENSIONS,
     is_protected_path,
     logger,
     send_to_recycle_bin,
@@ -294,12 +295,12 @@ class FilesMixin:
 
         file_basename = os.path.basename(resolved_path)
         ext = os.path.splitext(resolved_path)[1].lower()
-        is_dangerous_ext = ext in DANGEROUS_FILE_EXTENSIONS
+        is_dangerous_ext = (ext in DANGEROUS_FILE_EXTENSIONS) or (not os.path.isdir(resolved_path) and ext not in SAFE_DOCUMENT_EXTENSIONS)
         is_shell_app = bool(app_name and app_name.lower().strip().replace(".exe", "") in DANGEROUS_SHELL_APPS)
 
         if (is_dangerous_ext or is_shell_app or match_kind == "fuzzy") and not confirmed:
             reason = (
-                f"it is an executable/script/shortcut ({ext})" if is_dangerous_ext
+                f"it is an executable, script, or non-standard file type ('{ext or 'no extension'}')" if is_dangerous_ext
                 else f"it fuzzy-matched '{target_file}' to '{file_basename}'" if match_kind == "fuzzy"
                 else f"it uses '{app_name}'"
             )

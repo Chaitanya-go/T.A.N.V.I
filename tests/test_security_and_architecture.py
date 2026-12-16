@@ -94,7 +94,27 @@ class TestSecurityFixes(unittest.TestCase):
             self.assertFalse(res_fuzzy["success"])
             self.assertTrue(res_fuzzy.get("requires_permission"))
 
-        # 4. win+r & ctrl+enter blocked
+        # 4. open_app with direct path to .bat / executable or path separator must require confirmation
+        with tempfile.TemporaryDirectory() as tmpdir:
+            evil_bat = os.path.join(tmpdir, "evil.bat")
+            with open(evil_bat, "w", encoding="utf-8") as f:
+                f.write("@echo off\n")
+            v_app_path = judge.evaluate(f"open_app: {evil_bat}")
+            self.assertEqual(v_app_path["risk"], "high")
+            self.assertTrue(v_app_path["requires_permission"])
+            res_app_path = hands.open_application(evil_bat, confirmed=False)
+            self.assertFalse(res_app_path["success"])
+            self.assertTrue(res_app_path.get("requires_permission"))
+
+        # 5. open_file: 'main' (resolving to main.py) and macro/script extensions (.docm/.xlsm/.jar/.py) require permission
+        res_main = hands.open_file("main", confirmed=False)
+        self.assertFalse(res_main["success"])
+        self.assertTrue(res_main.get("requires_permission"))
+        for ext in (".py", ".pyw", ".jar", ".docm", ".xlsm"):
+            v_ext = judge.evaluate(f"open_file: C:/temp/test{ext}")
+            self.assertTrue(v_ext["requires_permission"], msg=f"Should gate {ext}")
+
+        # 6. win+r & ctrl+enter blocked
         for hk in ("win+r", "ctrl+enter"):
             v_hk = judge.evaluate(f"hotkey: {hk}")
             self.assertEqual(v_hk["risk"], "high")

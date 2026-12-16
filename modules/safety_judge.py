@@ -20,6 +20,7 @@ from modules.hands_pkg.apps import _looks_like_shell_launch
 from modules.hands_pkg.common import (
     DANGEROUS_FILE_EXTENSIONS,
     DANGEROUS_HOTKEYS,
+    SAFE_DOCUMENT_EXTENSIONS,
     normalize_hotkey,
 )
 from utils.logger import get_logger
@@ -110,13 +111,13 @@ class SafetyJudge:
             elif canonical == "open_file":
                 target_part = param.split("|", 1)[0].strip() if "|" in param else param
                 ext = os.path.splitext(target_part.strip().strip('"').strip("'"))[1].lower()
-                if ext in DANGEROUS_FILE_EXTENSIONS:
-                    logger.warning(f"🛡️ SafetyJudge blocked dangerous open_file '{param}' ({ext}).")
+                if ext in DANGEROUS_FILE_EXTENSIONS or (ext and ext not in SAFE_DOCUMENT_EXTENSIONS):
+                    logger.warning(f"🛡️ SafetyJudge blocked non-document open_file '{param}' ({ext}).")
                     return {
                         "risk": "high",
                         "requires_permission": True,
                         "dry_run_block": self.dry_run,
-                        "reason": f"Opening executable/script/shortcut '{target_part}' requires confirmation.",
+                        "reason": f"Opening executable, script, or macro file '{target_part}' requires confirmation.",
                         "action_type": act,
                         "param": param,
                     }

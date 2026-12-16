@@ -162,6 +162,14 @@ DANGEROUS_FILE_EXTENSIONS = {
     ".exe", ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe",
     ".js", ".jse", ".wsf", ".wsh", ".msc", ".msi", ".msp",
     ".lnk", ".url", ".scr", ".hta", ".reg", ".com", ".pif",
+    ".py", ".pyw", ".pyc", ".jar", ".docm", ".xlsm", ".pptm", ".dotm",
+}
+
+SAFE_DOCUMENT_EXTENSIONS = {
+    ".txt", ".md", ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".csv",
+    ".pptx", ".ppt", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp",
+    ".svg", ".mp3", ".wav", ".ogg", ".mp4", ".mkv", ".html", ".htm",
+    ".json", ".yaml", ".yml", ".xml", ".log", ".ini", ".cfg",
 }
 
 DANGEROUS_HOTKEYS = {

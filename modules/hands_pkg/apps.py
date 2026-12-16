@@ -16,6 +16,7 @@ import requests
 from modules.action_registry import action
 from modules.hands_pkg.common import (
     APP_LOOKUP,
+    DANGEROUS_FILE_EXTENSIONS,
     DANGEROUS_SHELL_APPS,
     DANGEROUS_SHELL_FLAGS,
     logger,
@@ -23,8 +24,12 @@ from modules.hands_pkg.common import (
 
 
 def _looks_like_shell_launch(app_name: str, arg_val: str = None) -> bool:
-    app_base = os.path.basename((app_name or "").strip().lower())
+    raw_app = (app_name or "").strip().strip('"').strip("'")
+    app_base = os.path.basename(raw_app.lower())
     if app_base in DANGEROUS_SHELL_APPS or (app_base.replace(".exe", "") in DANGEROUS_SHELL_APPS):
+        return True
+    ext = os.path.splitext(app_base)[1].lower()
+    if ext in DANGEROUS_FILE_EXTENSIONS or ("\\" in raw_app or "/" in raw_app):
         return True
     if arg_val:
         lower_arg = arg_val.lower()
