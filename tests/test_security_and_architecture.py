@@ -211,6 +211,19 @@ class TestSecurityFixes(unittest.TestCase):
         called_write = orch.hands.execute_action.call_args[0][0]
         self.assertIn("Downloads", called_write)
 
+        # Natural confirmations with pending action's verb MUST be accepted
+        self.assertEqual(orch._check_permission_response("yes delete it", "delete_file"), "affirmative")
+        self.assertEqual(orch._check_permission_response("okay go ahead and delete it", "delete_file"), "affirmative")
+        self.assertEqual(orch._check_permission_response("yes, read it", "read_file"), "affirmative")
+        self.assertEqual(orch._check_permission_response("yes open it", "open_file"), "affirmative")
+
+        # Natural denial "no don't send it" cancels cleanly AND speaks cancellation
+        orch.tts.speak.reset_mock()
+        orch._set_pending_permission({"action_type": "whatsapp_draft", "target": "send_message", "param": "enter"})
+        self.assertTrue(orch._execute_pending_permission("no don't send it"))
+        spoken_msgs = " ".join(str(c[0][0]).lower() for c in orch.tts.speak.call_args_list)
+        self.assertIn("cancelled", spoken_msgs)
+
     def test_run_command_speaks_exact_command(self):
         hands = DesktopController(uia=MagicMock(is_available=lambda: False))
         res = hands.run_command("ipconfig /all", confirmed=False)

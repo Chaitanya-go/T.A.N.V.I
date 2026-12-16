@@ -194,12 +194,12 @@ class TanviOrchestrator:
         self.pending_remaining_actions = list(remaining_actions or [])
         self.pending_tainted = bool(tainted)
 
-    def _check_permission_response(self, text: str) -> Optional[str]:
+    def _check_permission_response(self, text: str, pending_action_type: str = "") -> Optional[str]:
         """
-        Strict permission parser:
-        - Accepts ONLY short, pure confirmations or denials (<= 6 words, no question words or new commands).
-        - Unrelated sentences like "okay, what's the weather in Pune" return None so they cancel pending
-          permissions rather than accidentally approving destructive actions.
+        Strict yet natural permission parser:
+        - Accepts short pure confirmations/denials, optionally naming the pending action's own verb
+          (e.g. 'yes delete it', 'yes, read it', 'okay go ahead and delete it', 'no don't send it').
+        - Rejects unrelated questions or fresh commands ('okay, what's the weather in Pune').
         """
         clean_lower = (text or "").lower().strip()
         clean_no_apos = clean_lower.replace("'", "")
@@ -209,19 +209,44 @@ class TanviOrchestrator:
         if not words:
             return None
 
+        act_key = (pending_action_type or "").strip().lower()
+        action_verb_map = {
+            "delete_file": {"delete", "trash", "recycle", "remove"},
+            "recycle_file": {"delete", "trash", "recycle", "remove"},
+            "trash_file": {"delete", "trash", "recycle", "remove"},
+            "read_file": {"read", "open", "summarize"},
+            "open_file": {"open", "launch"},
+            "open_app": {"open", "launch", "start", "run"},
+            "write_file": {"write", "save", "create"},
+            "create_word_report": {"create", "write", "save", "open"},
+            "run_command": {"run", "execute"},
+            "command": {"run", "execute"},
+            "whatsapp_draft": {"send", "hit", "message"},
+            "type_enter": {"send", "hit", "message"},
+            "hotkey": {"send", "press", "hit"},
+            "click": {"click"},
+            "uia_click": {"click", "press"},
+            "grounded_click": {"click"},
+            "desktop": {"sleep", "lock"},
+        }
+        pending_verbs = action_verb_map.get(act_key, set())
+
         question_or_topic_words = {
             "what", "whats", "why", "how", "when", "where", "who", "which",
             "weather", "time", "news", "tell", "open", "search", "read",
             "delete", "click", "explain", "check", "find", "remind", "draft",
             "type", "write", "look", "change", "instead", "edit", "update",
             "replace", "put", "play",
-        }
+        } - pending_verbs
 
         pure_affirmatives = {
             "yes", "yeah", "yep", "sure", "proceed", "confirm", "confirmed",
             "approved", "approve", "ok", "okay", "execute", "grant", "granted",
-            "yup", "alright", "absolutely", "definitely", "positive", "send",
+            "yup", "alright", "absolutely", "definitely", "positive",
         }
+        if not pending_verbs or "send" in pending_verbs:
+            pure_affirmatives = pure_affirmatives | {"send"}
+
         pure_negatives = {
             "no", "nope", "cancel", "dont", "stop", "never", "abort",
             "reject", "negative", "deny", "denied", "wait", "hold", "mind",
@@ -229,9 +254,9 @@ class TanviOrchestrator:
         allowed_fillers = {
             "it", "that", "this", "please", "go", "ahead", "do", "for", "run",
             "hit", "the", "now", "you", "can", "fire", "away", "looks", "good",
-            "save", "in", "to", "downloads", "download", "desktop",
-            "thing", "permission", "make", "happen", "on",
-        }
+            "save", "in", "to", "downloads", "download", "desktop", "from",
+            "thing", "permission", "make", "happen", "on", "and",
+        } | pending_verbs
 
         exact_idioms = {
             "do it", "go ahead", "go for it", "run it", "send it",
@@ -240,25 +265,29 @@ class TanviOrchestrator:
         if clean_lower.rstrip(".!?") in exact_idioms:
             return "affirmative"
 
-        if len(words) > 6:
+        if len(words) > 7:
             return None
         if word_set & question_or_topic_words:
             return None
 
-        has_aff = bool(word_set & pure_affirmatives)
         has_neg = bool(word_set & pure_negatives)
+        has_aff = bool(word_set & (pure_affirmatives | pending_verbs))
 
-        if has_aff and not has_neg:
-            unknown = word_set - pure_affirmatives - allowed_fillers - {"from"}
-            if unknown:
+        # Explicit negatives (e.g. "no don't send it", "no, don't delete it") win cleanly unless mixed with contradictions like "yes wait"
+        if has_neg:
+            mixed_yes = bool(word_set & (pure_affirmatives - {"send"}))
+            if mixed_yes:
                 return None
-            return "affirmative"
-
-        if has_neg and not has_aff:
-            unknown = word_set - pure_negatives - allowed_fillers
+            unknown = word_set - pure_negatives - allowed_fillers - {"send", "delete", "read", "open", "write", "save", "run"}
             if unknown:
                 return None
             return "negative"
+
+        if has_aff:
+            unknown = word_set - pure_affirmatives - allowed_fillers
+            if unknown:
+                return None
+            return "affirmative"
 
         return None
 
@@ -282,7 +311,10 @@ class TanviOrchestrator:
             self.pending_tainted = False
             return False
 
-        resp_type = self._check_permission_response(user_text)
+        resp_type = self._check_permission_response(
+            user_text,
+            pending_action_type=self.pending_permission.get("action_type", ""),
+        )
         if resp_type == "affirmative":
             perm = self.pending_permission
             user_goal = getattr(self, "pending_user_goal", "") or ""
