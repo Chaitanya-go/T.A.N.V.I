@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from modules.hands import (
@@ -21,7 +22,19 @@ from modules.hands import (
 class TestHandsModule(unittest.TestCase):
 
     def setUp(self):
-        self.hands = DesktopController()
+        self._clip_patcher = patch("modules.hands_pkg.input_ctrl.set_clipboard", return_value=True)
+        self._clip_patcher.start()
+        self.addCleanup(self._clip_patcher.stop)
+
+        self.hands = DesktopController(
+            uia=MagicMock(is_available=lambda: False),
+            local_vision=MagicMock(is_available=lambda: False),
+        )
+        fake_user32 = MagicMock()
+        fake_user32.GetSystemMetrics.side_effect = lambda idx: 1536 if idx == 0 else 864
+        fake_user32.GetCursorPos.return_value = True
+        fake_user32.MapVirtualKeyW.return_value = 0
+        self.hands._user32 = fake_user32
 
     def test_01_init(self):
         """Verify DesktopController initializes with active timer dictionary and Win32 handles."""

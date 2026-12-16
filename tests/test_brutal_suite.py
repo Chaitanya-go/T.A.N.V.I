@@ -23,6 +23,7 @@ import tempfile
 import unittest
 import threading
 import time
+from unittest.mock import MagicMock, patch
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from modules.hands import (
@@ -40,11 +41,22 @@ class TestBrutalSuite(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        from unittest.mock import MagicMock
-        mock_lv = MagicMock()
-        mock_lv.is_available.return_value = False
-        cls.hands = DesktopController(local_vision=mock_lv, uia=MagicMock(is_available=lambda: False))
+        cls._clip_patcher = patch("modules.hands_pkg.input_ctrl.set_clipboard", return_value=True)
+        cls._clip_patcher.start()
+        cls.hands = DesktopController(
+            local_vision=MagicMock(is_available=lambda: False),
+            uia=MagicMock(is_available=lambda: False),
+        )
+        fake_user32 = MagicMock()
+        fake_user32.GetSystemMetrics.side_effect = lambda idx: 1920 if idx == 0 else 1080
+        fake_user32.GetCursorPos.return_value = True
+        fake_user32.MapVirtualKeyW.return_value = 0
+        cls.hands._user32 = fake_user32
         cls.vision = ScreenVision()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._clip_patcher.stop()
 
     # =========================================================================
     # TIER 1: COORDINATE ENGINE & VISUAL GROUNDING (EASY -> WORST-CASE)
