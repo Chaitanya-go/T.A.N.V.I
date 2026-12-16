@@ -1,4 +1,6 @@
 import time
+import ctypes
+import threading
 import numpy as np
 import sounddevice as sd
 from utils.logger import get_logger
@@ -98,3 +100,95 @@ class HotkeyDetector:
                 time.sleep(0.015)  # 15ms sleep uses virtually 0% CPU
             except KeyboardInterrupt:
                 return False
+
+
+class PanicMonitor:
+    """
+    Freefall/Skydive-style Double-Esc Emergency Panic Switch.
+    Detects two rapid Esc presses (<= 0.45s apart) anywhere on Windows,
+    sets abort_event, releases stuck modifier keys, and fires on_panic().
+    """
+
+    def __init__(self, on_panic=None, double_tap_window: float = 0.45, key_state_fn=None):
+        self.on_panic = on_panic
+        self.double_tap_window = double_tap_window
+        self._key_state_fn = key_state_fn
+        self.abort_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._prev_down = False
+        self._last_tap_time = 0.0
+
+    def _is_esc_down(self) -> bool:
+        if self._key_state_fn is not None:
+            return bool(self._key_state_fn())
+        if not HAS_WIN32:
+            return False
+        return bool(win32api.GetAsyncKeyState(win32con.VK_ESCAPE) & 0x8000)
+
+    @staticmethod
+    def release_stuck_modifiers():
+        """Releases Ctrl/Shift/Alt/Win in case an automation turn was aborted mid-hotkey."""
+        try:
+            user32 = ctypes.windll.user32
+            KEYEVENTF_KEYUP = 0x0002
+            for vk in (0x11, 0x10, 0x12, 0x5B):  # Ctrl, Shift, Alt, LWin
+                user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+        except Exception:
+            pass
+
+    def poll_once(self, now: float = None) -> bool:
+        """
+        Polls Esc edge state once. Returns True if a double-tap panic triggered.
+        Exposed directly for deterministic unit testing.
+        """
+        ts = now if now is not None else time.monotonic()
+        down = self._is_esc_down()
+        triggered = False
+
+        if down and not self._prev_down:
+            if (ts - self._last_tap_time) <= self.double_tap_window and self._last_tap_time > 0:
+                triggered = True
+                self._last_tap_time = 0.0
+                self.trigger_panic()
+            else:
+                self._last_tap_time = ts
+
+        self._prev_down = down
+        return triggered
+
+    def trigger_panic(self):
+        """Immediately signals abort, releases modifiers, and invokes callback."""
+        self.abort_event.set()
+        self.release_stuck_modifiers()
+        logger.warning("⛔ PANIC SWITCH (Esc×2) triggered! Halting active workflow.")
+        if self.on_panic:
+            try:
+                self.on_panic()
+            except Exception as e:
+                logger.debug(f"Panic callback error: {e}")
+
+    def clear(self):
+        """Clears abort_event before starting a fresh user turn."""
+        self.abort_event.clear()
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        logger.info("🛡️ Double-Esc Panic Monitor armed.")
+
+    def stop(self):
+        self._stop_event.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=0.5)
+
+    def _loop(self):
+        while not self._stop_event.is_set():
+            try:
+                self.poll_once()
+            except Exception:
+                pass
+            time.sleep(0.025)

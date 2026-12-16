@@ -288,13 +288,14 @@ class FocusShield:
 class DesktopController:
     """Non-blocking, thread-safe desktop controller with UIA, Focus Shield, Local Vision & Recycle Bin safety net."""
 
-    def __init__(self, notify_callback=None, local_vision=None, multitasking_shield: bool = True, uia=None):
+    def __init__(self, notify_callback=None, local_vision=None, multitasking_shield: bool = True, uia=None, hud=None):
         self._user32 = ctypes.windll.user32
         self.notify_callback = notify_callback
         self.active_timers = {}
         self._timer_lock = threading.Lock()
         self.local_vision = local_vision
         self.multitasking_shield = multitasking_shield
+        self.hud = hud
 
         # Windows UI Automation (Tier 2 Controller)
         if uia is not None:
@@ -1144,6 +1145,10 @@ class DesktopController:
         if not res.get("success"):
             return res
 
+        if self.hud and "center" in res:
+            cx, cy = res["center"]
+            self.hud.show_target_highlight(cx, cy, label=res.get("control", target))
+
         # If UIA fell back to center coordinate click
         if res.get("method") == "center_click" and "center" in res:
             cx, cy = res["center"]
@@ -1345,6 +1350,9 @@ class DesktopController:
                 pt = wintypes.POINT()
                 if self._user32.GetCursorPos(ctypes.byref(pt)):
                     orig_cursor = (pt.x, pt.y)
+
+            if self.hud:
+                self.hud.show_target_highlight(x, y, label=f"Click ({x}, {y})")
 
             self._user32.SetCursorPos(x, y)
             time.sleep(0.05)

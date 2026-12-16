@@ -24,6 +24,8 @@ local_vision:
   host: "http://localhost:11434"
 
 multitasking_shield: true            # Focus & Cursor Shield: preserves active window & mouse during background tasks
+hud_enabled: true                    # Floating Wispr-Flow-style status pill & click-through target reticle
+dry_run: false                       # Dry-Run preview mode: shows visual target highlight without executing mutating actions
 
 llm:
   provider: "gemini"                  # Options: "gemini" (Cloud High-IQ), "ollama" (Local Offline)

@@ -10,7 +10,7 @@ import time
 import sounddevice as sd
 from utils.logger import get_logger
 from modules.wake_word import WakeWordDetector
-from modules.hotkey import HotkeyDetector
+from modules.hotkey import HotkeyDetector, PanicMonitor
 from modules.stt import SpeechToText
 from modules.llm import LLMClient
 from modules.tts import TextToSpeech
@@ -19,12 +19,14 @@ from modules.memory import MemoryManager
 from modules.vision import ScreenVision
 from modules.local_vision import LocalVisionEngine
 from modules.hands import DesktopController
+from modules.hud import TanviHUD
+from modules.safety_judge import SafetyJudge
 
 logger = get_logger("Orchestrator")
 
 
 class TanviOrchestrator:
-    def __init__(self):
+    def __init__(self, headless_hud: bool = False):
         logger.info("Initializing T.A.N.V.I. Core Systems...")
         
         # Load unified configuration
@@ -110,16 +112,71 @@ class TanviOrchestrator:
             host=local_vision_conf.get("host", "http://localhost:11434")
         )
         
-        # 8. Hands (Desktop Control with Permission Gate, Focus Shield & Timer Alerts)
+        # 8. HUD, Safety Judge, Hardware Panic Switch & Hands
+        self.hud = TanviHUD(
+            enabled=self.config.get("hud_enabled", True),
+            headless=headless_hud
+        )
+        self.safety_judge = SafetyJudge(
+            dry_run=self.config.get("dry_run", False)
+        )
+        self.panic_monitor = PanicMonitor(on_panic=self._on_panic)
+
         self.pending_permission = None
         self.pending_user_goal = ""
         self.hands = DesktopController(
             notify_callback=self._on_timer_alert,
             local_vision=self.local_vision,
-            multitasking_shield=self.config.get("multitasking_shield", True)
+            multitasking_shield=self.config.get("multitasking_shield", True),
+            hud=self.hud
         )
         
         logger.info("All systems online and ready.")
+
+    def _on_panic(self):
+        """Hardware Double-Esc panic handler: abort speech & active actions."""
+        logger.warning("🛑 HARDWARE PANIC (Double-Esc): Aborting active T.A.N.V.I. execution!")
+        self.pending_permission = None
+        self.pending_user_goal = ""
+        tts = getattr(self, "tts", None)
+        if tts:
+            try:
+                tts.interrupt()
+            except Exception:
+                pass
+        hud = getattr(self, "hud", None)
+        if hud:
+            hud.set_state("aborted", "Double-Esc Panic Stop")
+
+    def _handle_runtime_command(self, user_text: str):
+        """Handles instant local runtime commands like toggling dry-run preview mode."""
+        normalized = (user_text or "").strip().lower().rstrip(".!?,")
+        judge = getattr(self, "safety_judge", None)
+        hud = getattr(self, "hud", None)
+        if normalized in ("enable dry run", "turn on dry run", "start dry run", "dry run on", "enable dry-run", "turn on dry-run"):
+            if judge:
+                judge.set_dry_run(True)
+            if hud:
+                hud.set_state("dry_run", "Dry-Run Enabled")
+            return "Dry-run preview mode is now enabled. I will preview actions without executing clicks or edits."
+        if normalized in ("disable dry run", "turn off dry run", "stop dry run", "dry run off", "exit dry run", "disable dry-run", "turn off dry-run"):
+            if judge:
+                judge.set_dry_run(False)
+            if hud:
+                hud.set_state("ready", "Dry-Run Disabled")
+            return "Dry-run preview mode is now disabled. Normal execution is restored."
+        if normalized in ("toggle dry run", "toggle dry-run"):
+            new_state = not bool(judge.dry_run) if judge else True
+            if judge:
+                judge.set_dry_run(new_state)
+            if hud:
+                hud.set_state("dry_run" if new_state else "ready", "Dry-Run On" if new_state else "Dry-Run Off")
+            return (
+                "Dry-run preview mode is now enabled."
+                if new_state
+                else "Dry-run preview mode is now disabled."
+            )
+        return None
 
     def _on_timer_alert(self, message):
         """Asynchronous callback fired when a background timer expires."""
@@ -423,6 +480,14 @@ class TanviOrchestrator:
         for action_payload in action_matches:
             action_payload = action_payload.strip()
 
+            panic_monitor = getattr(self, "panic_monitor", None)
+            if panic_monitor and panic_monitor.abort_event.is_set():
+                return {"status": "aborted", "speech": "Stopped immediately."}
+
+            hud = getattr(self, "hud", None)
+            if hud:
+                hud.set_state("acting", action_payload)
+
             # 1. BLIND CLICK GUARD
             if action_payload.lower().startswith("click:") and not current_image:
                 logger.info("👁️ Blind click intercepted! Capturing desktop for visual grounding...")
@@ -453,6 +518,43 @@ class TanviOrchestrator:
                     "message": "I've drafted that message in your chat. Please check the recipient on your screen—shall I hit send?"
                 }
             else:
+                judge = getattr(self, "safety_judge", None)
+                if judge:
+                    verdict = judge.evaluate(action_payload, user_text=user_text, confirmed=False)
+                    if verdict.get("dry_run_block"):
+                        if hud:
+                            hud.set_state("dry_run", action_payload)
+                            if verdict.get("action_type") == "click":
+                                coords = re.findall(r'\d+', verdict.get("param", ""))
+                                if len(coords) >= 2:
+                                    hud.show_target_highlight(
+                                        int(coords[0]), int(coords[1]),
+                                        label=f"DRY-RUN ({coords[0]}, {coords[1]})",
+                                        color="#f59e0b"
+                                    )
+                        return {
+                            "status": "done",
+                            "verified_speech": f"Dry-run preview: {verdict['reason']}"
+                        }
+                    if verdict.get("requires_permission"):
+                        perm_result = {
+                            "success": False,
+                            "requires_permission": True,
+                            "action_type": verdict["action_type"],
+                            "target": verdict["param"] or action_payload,
+                            "param": verdict["param"],
+                            "message": f"Safety check: {verdict['reason']} Should I proceed?"
+                        }
+                        self.pending_permission = perm_result
+                        self.pending_user_goal = user_text
+                        if hud:
+                            hud.set_state("permission", verdict["param"] or verdict["action_type"])
+                        return {
+                            "status": "permission",
+                            "result": perm_result,
+                            "speech": perm_result["message"]
+                        }
+
                 logger.info(f"🤖 AI triggered system action: '{action_payload}'")
                 result = self.hands.execute_action(action_payload, confirmed=False)
 
@@ -472,6 +574,8 @@ class TanviOrchestrator:
             if result.get("requires_permission"):
                 self.pending_permission = result
                 self.pending_user_goal = user_text
+                if hud:
+                    hud.set_state("permission", result.get("target") or result.get("action_type", ""))
                 return {
                     "status": "permission",
                     "result": result,
@@ -510,8 +614,16 @@ class TanviOrchestrator:
         Executes a complete multi-step text turn synchronously through the orchestrator's
         closed-loop pipeline (used for headless verification and E2E testing).
         """
+        panic_monitor = getattr(self, "panic_monitor", None)
+        if panic_monitor:
+            panic_monitor.clear()
+
         if self._execute_pending_permission(user_text):
             return {"status": "permission_handled", "speech": "", "steps": 0}
+
+        cmd_reply = self._handle_runtime_command(user_text)
+        if cmd_reply:
+            return {"status": "complete", "speech": cmd_reply, "steps": 0, "actions": []}
 
         llm_prompt = user_text
         active_image = self.vision.capture_screen() if self.vision.is_visual_request(user_text) else None
@@ -521,12 +633,19 @@ class TanviOrchestrator:
         actions_trace = []
 
         while step_count < max_steps:
+            if panic_monitor and panic_monitor.abort_event.is_set():
+                return {"status": "aborted", "speech": "Stopped immediately.", "steps": step_count, "actions": actions_trace}
             step_count += 1
             self._build_system_context(cached_memory)
             current_image = active_image
             active_image = None
 
-            full_response = "".join(self.llm.chat_stream(llm_prompt, image_bytes=current_image))
+            chunks = []
+            for chunk in self.llm.chat_stream(llm_prompt, image_bytes=current_image):
+                if panic_monitor and panic_monitor.abort_event.is_set():
+                    return {"status": "aborted", "speech": "Stopped immediately.", "steps": step_count, "actions": actions_trace}
+                chunks.append(chunk)
+            full_response = "".join(chunks)
             action_matches = re.findall(r'<ACTION>(.*?)</ACTION>', full_response, re.IGNORECASE | re.DOTALL)
             search_match = re.search(r'<SEARCH>(.*?)</SEARCH>', full_response, re.IGNORECASE | re.DOTALL)
             screen_match = re.search(r'<SCREEN>(.*?)</SCREEN>', full_response, re.IGNORECASE | re.DOTALL)
@@ -539,6 +658,9 @@ class TanviOrchestrator:
                 actions_trace.extend([a.strip() for a in action_matches])
                 outcome = self._execute_action_sequence(action_matches, user_text, current_image, step_count)
                 st = outcome["status"]
+                if st == "aborted":
+                    self._cleanup_history()
+                    return {"status": "aborted", "speech": outcome["speech"], "steps": step_count, "actions": actions_trace}
                 if st in ("blind_click", "observe", "self_heal"):
                     if outcome.get("active_image"):
                         active_image = outcome["active_image"]
@@ -570,21 +692,34 @@ class TanviOrchestrator:
 
     def run(self):
         """Main Event-Driven State Machine"""
+        hud = getattr(self, "hud", None)
+        panic_monitor = getattr(self, "panic_monitor", None)
         try:
+            if hud:
+                hud.start()
+            if panic_monitor:
+                panic_monitor.start()
+
             while True:
                 user_text = ""
+                if panic_monitor:
+                    panic_monitor.clear()
                 
                 # ==========================================
                 # STATE 1 & 2: WAKE & RECORD SPEECH
                 # ==========================================
                 if self.activation_mode == "push_to_talk":
                     combo_name = self.hotkey.key_combination.upper()
+                    if hud:
+                        hud.set_state("ready", f"Hold {combo_name}")
                     logger.info(f"\n[STATE: READY] Hold [{combo_name}] to talk (release to send)...")
                     if not self.hotkey.wait_for_press():
                         break  # Interrupted (Ctrl+C)
                         
                     # Play immediate start chirp
                     self.hotkey.play_start_chime()
+                    if hud:
+                        hud.set_state("listening", "Recording...")
                     logger.info(f"[STATE: RECORDING] Listening while [{combo_name}] is held...")
                     
                     # Record while the key combination is held down
@@ -597,10 +732,14 @@ class TanviOrchestrator:
                         logger.debug("Empty or micro-tap audio. Waiting again...")
                         continue
                         
+                    if hud:
+                        hud.set_state("transcribing", "Transcribing speech...")
                     logger.info("[STATE: TRANSCRIBING] Transcribing speech...")
                     user_text = self.stt.transcribe(audio)
 
                 elif self.activation_mode == "wake_word":
+                    if hud:
+                        hud.set_state("ready", "Waiting for wake word")
                     logger.info("\n[STATE: LISTENING] Waiting for wake word...")
                     ww_detected = self.wake_word.listen_for_wake_word()
                     
@@ -610,22 +749,32 @@ class TanviOrchestrator:
                     short_greetings = ["Yes?", "I'm here.", "Listening.", "Go ahead."]
                     greeting = random.choice(short_greetings)
                     
+                    if hud:
+                        hud.set_state("listening", f"Wake word: {ww_detected}")
                     logger.info(f"\n[STATE: RECORDING] '{ww_detected}' detected! Acknowledging user...")
                     self.tts.speak(greeting)
                     self.tts.wait_until_finished()
                     time.sleep(0.2)
+                    if hud:
+                        hud.set_state("transcribing", "Transcribing speech...")
                     user_text = self.stt.listen_and_transcribe()
 
                 else: # Default fallback to push_to_talk
                     combo_name = self.hotkey.key_combination.upper()
+                    if hud:
+                        hud.set_state("ready", f"Hold {combo_name}")
                     logger.info(f"\n[STATE: READY] Hold [{combo_name}] to talk...")
                     if not self.hotkey.wait_for_press():
                         break
                     self.hotkey.play_start_chime()
+                    if hud:
+                        hud.set_state("listening", "Recording...")
                     audio = self.stt.record_push_to_talk(self.hotkey.is_pressed)
                     self.hotkey.play_stop_chime()
                     if len(audio) == 0:
                         continue
+                    if hud:
+                        hud.set_state("transcribing", "Transcribing speech...")
                     user_text = self.stt.transcribe(audio)
 
                 if not user_text.strip():
@@ -636,6 +785,13 @@ class TanviOrchestrator:
                 
                 # Check if user is answering a pending permission request
                 if self._execute_pending_permission(user_text):
+                    continue
+
+                # Check instant local runtime commands (e.g. Dry-Run toggle)
+                cmd_reply = self._handle_runtime_command(user_text)
+                if cmd_reply:
+                    self.tts.speak(cmd_reply)
+                    self.tts.wait_until_finished()
                     continue
                 
                 # ==========================================
@@ -650,15 +806,24 @@ class TanviOrchestrator:
                 
                 active_image = None
                 if self.vision.is_visual_request(user_text):
+                    if hud:
+                        hud.set_state("vision", "Capturing screen")
                     logger.info("👁️ Screen vision triggered: capturing desktop screenshot...")
                     active_image = self.vision.capture_screen()
                 
                 cached_memory = self.memory.search_memory(user_text)
                 
                 while agent_loop and step_count < max_agent_steps:
+                    if panic_monitor and panic_monitor.abort_event.is_set():
+                        if hud:
+                            hud.set_state("aborted", "Double-Esc Panic Stop")
+                        break
+
                     agent_loop = False
                     step_count += 1
                     self._build_system_context(cached_memory)
+                    if hud:
+                        hud.set_state("thinking", user_text)
                     
                     audio_q = queue.Queue()
                     
@@ -682,7 +847,11 @@ class TanviOrchestrator:
                     active_image = None
                     
                     interrupted = False
+                    aborted_by_panic = False
                     for token in self.llm.chat_stream(llm_prompt, image_bytes=current_image):
+                        if panic_monitor and panic_monitor.abort_event.is_set():
+                            aborted_by_panic = True
+                            break
                         if self.hotkey.is_pressed():
                             logger.info("⚡ User held [CTRL+ALT] while TANVI was responding! Triggering barge-in...")
                             interrupted = True
@@ -726,6 +895,16 @@ class TanviOrchestrator:
                                 m = re.search(r"^(.*?[.!?])(?:\s+|\n+)(.*)$", sentence_buffer, re.DOTALL)
                     
                     # === End of LLM stream for this step ===
+                    if aborted_by_panic:
+                        self.tts.interrupt()
+                        self._drain_audio_queue(audio_q)
+                        audio_q.put(None)
+                        tts_thread.join(timeout=0.5)
+                        self.tts.reset_turn_tracking()
+                        if hud:
+                            hud.set_state("aborted", "Double-Esc Panic Stop")
+                        break
+
                     if not interrupted:
                         search_match = re.search(r'<SEARCH>(.*?)</SEARCH>', full_response, re.IGNORECASE | re.DOTALL)
                         memory_match = re.search(r'<MEMORY>(.*?)</MEMORY>', full_response, re.IGNORECASE | re.DOTALL)
@@ -759,6 +938,16 @@ class TanviOrchestrator:
                         if action_matches:
                             outcome = self._execute_action_sequence(action_matches, user_text, current_image, step_count)
                             st = outcome["status"]
+
+                            if st == "aborted":
+                                self.tts.interrupt()
+                                self._drain_audio_queue(audio_q)
+                                audio_q.put(None)
+                                tts_thread.join(timeout=0.5)
+                                self.tts.reset_turn_tracking()
+                                if hud:
+                                    hud.set_state("aborted", "Double-Esc Panic Stop")
+                                break
 
                             if st in ("blind_click", "observe", "self_heal"):
                                 self._drain_audio_queue(audio_q)
@@ -823,6 +1012,8 @@ class TanviOrchestrator:
                         
                         elif screen_match:
                             visual_focus = screen_match.group(1).strip()
+                            if hud:
+                                hud.set_state("vision", visual_focus)
                             logger.info(f"👁️ AI requested screen inspection: '{visual_focus}'")
                             self._drain_audio_queue(audio_q)
                             audio_q.put("Let me take a look at your screen.")
@@ -857,14 +1048,30 @@ class TanviOrchestrator:
                     
                     # Close audio_q feeder
                     audio_q.put(None)
+
+                    if hud and not self.pending_permission and (self.tts.is_active or not audio_q.empty()):
+                        hud.set_state("speaking", user_text)
                     
-                    # While speech is playing or queue is not empty, poll for user barge-in ([CTRL+ALT])
-                    while not interrupted and (self.tts.is_active or not audio_q.empty()):
+                    # While speech is playing or queue is not empty, poll for user barge-in ([CTRL+ALT]) or Double-Esc Panic
+                    while not interrupted and not aborted_by_panic and (self.tts.is_active or not audio_q.empty()):
+                        if panic_monitor and panic_monitor.abort_event.is_set():
+                            aborted_by_panic = True
+                            break
                         if self.hotkey.is_pressed():
                             logger.info("⚡ User held [CTRL+ALT] while TANVI was speaking! Triggering instant interruption...")
                             interrupted = True
                             break
                         time.sleep(0.02)
+
+                    if aborted_by_panic:
+                        self.tts.interrupt()
+                        self._drain_audio_queue(audio_q)
+                        audio_q.put(None)
+                        tts_thread.join(timeout=0.5)
+                        self.tts.reset_turn_tracking()
+                        if hud:
+                            hud.set_state("aborted", "Double-Esc Panic Stop")
+                        break
                         
                     if interrupted:
                         # 1. Instantly silence audio in <5ms
@@ -951,6 +1158,10 @@ class TanviOrchestrator:
         except KeyboardInterrupt:
             logger.info("\nShutting down T.A.N.V.I. Core...")
         finally:
+            if panic_monitor:
+                panic_monitor.stop()
+            if hud:
+                hud.stop()
             if self.wake_word:
                 self.wake_word.cleanup()
             if hasattr(self, 'tts'):
