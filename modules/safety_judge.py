@@ -27,6 +27,13 @@ from utils.logger import get_logger
 
 logger = get_logger("SafetyJudge")
 
+# Actions that exfiltrate data, spawn programs/files/URLs, or modify disk/messages
+TAINT_SENSITIVE_ACTIONS = {
+    "whatsapp_draft", "whatsapp_open", "draft_email", "type_enter",
+    "write_file", "create_word_report", "delete_file", "run_command",
+    "open_file", "open_url", "search", "close_app", "open_app",
+}
+# High-risk click/invoke target keywords
 HIGH_RISK_UI_KEYWORDS = {
     "pay", "pay now", "purchase", "buy now", "checkout", "place order",
     "confirm order", "send money", "transfer", "wire", "unsubscribe",
@@ -156,8 +163,12 @@ class SafetyJudge:
         if canonical == "desktop" and param_lower in ("sleep", "suspend", "sleep_pc"):
             risk = "high"
 
-        # 6. Untrusted-content taint check: any state-changing action after file/web/screen ingestion
-        if tainted and not spec.read_only and not confirmed:
+        # 6. Scoped taint check: under untrusted content, require confirmation ONLY for
+        # irreversible / external / launch / exfiltrating actions (not local click/scroll/type)
+        is_taint_sensitive = (canonical in TAINT_SENSITIVE_ACTIONS) or (
+            canonical == "desktop" and param_lower in ("sleep", "suspend", "sleep_pc")
+        )
+        if tainted and is_taint_sensitive and not confirmed:
             logger.warning(f"🛡️ SafetyJudge taint gate: holding '{canonical}: {param}' due to untrusted content in turn.")
             return {
                 "risk": "high",

@@ -9,7 +9,7 @@ import time
 from typing import Callable, Dict, List, Optional
 
 from modules.action_registry import GLOBAL_ACTION_REGISTRY
-from modules.hands import DesktopController
+from modules.hands import DesktopController, normalize_hotkey
 from modules.hotkey import HotkeyDetector, PanicMonitor
 from modules.hud import TanviHUD
 from modules.internet import WebSearcher
@@ -180,11 +180,19 @@ class TanviOrchestrator:
         logger.info(f"⏰ TIMER ALERT: {message}")
         self.tts.speak(message)
 
-    def _set_pending_permission(self, perm_dict: dict, user_goal: str = ""):
+    def _set_pending_permission(
+        self,
+        perm_dict: dict,
+        user_goal: str = "",
+        remaining_actions: Optional[List[str]] = None,
+        tainted: bool = False,
+    ):
         perm = dict(perm_dict)
         perm.setdefault("created_at", time.monotonic())
         self.pending_permission = perm
         self.pending_user_goal = user_goal
+        self.pending_remaining_actions = list(remaining_actions or [])
+        self.pending_tainted = bool(tainted)
 
     def _check_permission_response(self, text: str) -> Optional[str]:
         """
@@ -270,14 +278,20 @@ class TanviOrchestrator:
             logger.info(f"⏱️ Pending permission expired after {ttl:.0f}s; clearing.")
             self.pending_permission = None
             self.pending_user_goal = ""
+            self.pending_remaining_actions = []
+            self.pending_tainted = False
             return False
 
         resp_type = self._check_permission_response(user_text)
         if resp_type == "affirmative":
             perm = self.pending_permission
             user_goal = getattr(self, "pending_user_goal", "") or ""
+            remaining = list(getattr(self, "pending_remaining_actions", []) or [])
+            perm_tainted = bool(getattr(self, "pending_tainted", False))
             self.pending_permission = None
             self.pending_user_goal = ""
+            self.pending_remaining_actions = []
+            self.pending_tainted = False
             param = perm.get("param", "")
             act_type = (perm.get("action_type") or "").lower()
             clean_lower = user_text.lower()
@@ -336,6 +350,30 @@ class TanviOrchestrator:
                     on_sentence=say,
                     skip_permission_and_commands=True,
                 )
+            elif remaining and res.get("success"):
+                cont = self._execute_action_sequence(
+                    remaining,
+                    user_goal or user_text,
+                    None,
+                    1,
+                    tainted=perm_tainted or bool(res.get("untrusted_content")),
+                    turn_has_typed=(act_type in ("type", "type_text", "write_text")),
+                )
+                cst = cont.get("status")
+                if cst == "permission":
+                    say(cont.get("speech", "I need your permission before proceeding."))
+                elif cst in ("observe", "self_heal", "blind_click"):
+                    self._run_turn_engine(
+                        cont["llm_prompt"],
+                        user_text=user_goal or user_text,
+                        initial_image=cont.get("active_image"),
+                        initial_tainted=bool(cont.get("tainted", perm_tainted)),
+                        max_steps=3,
+                        on_sentence=say,
+                        skip_permission_and_commands=True,
+                    )
+                elif cont.get("verified_speech") or cont.get("speech"):
+                    say(cont.get("verified_speech") or cont.get("speech"))
 
             return True
 
@@ -343,6 +381,8 @@ class TanviOrchestrator:
             perm = self.pending_permission
             self.pending_permission = None
             self.pending_user_goal = ""
+            self.pending_remaining_actions = []
+            self.pending_tainted = False
             logger.info(f"🛡️ User DENIED permission for {perm.get('action_type')} on '{perm.get('target')}'")
             if perm.get("target") == "send_message":
                 say("Understood, message cancelled. I haven't sent it.")
@@ -354,6 +394,8 @@ class TanviOrchestrator:
         logger.info("🛡️ Unrelated query received; clearing stale pending permission.")
         self.pending_permission = None
         self.pending_user_goal = ""
+        self.pending_remaining_actions = []
+        self.pending_tainted = False
         return False
 
     # ------------------------------------------------------------------
@@ -479,18 +521,20 @@ class TanviOrchestrator:
         current_image,
         step_count: int,
         tainted: bool = False,
+        turn_has_typed: bool = False,
     ) -> dict:
-        has_typed_in_turn = False
+        has_typed_in_turn = bool(turn_has_typed)
         is_messaging_turn = bool(re.search(r"\b(?:send|message|text|tell|whatsapp)\b", user_text, re.IGNORECASE))
         last_verified_speech = None
         became_tainted = tainted
 
-        for action_payload in action_matches:
+        for idx, action_payload in enumerate(action_matches):
             action_payload = action_payload.strip()
+            remaining_after = action_matches[idx + 1:]
 
             panic_monitor = getattr(self, "panic_monitor", None)
             if panic_monitor and panic_monitor.abort_event.is_set():
-                return {"status": "aborted", "speech": "Stopped immediately."}
+                return {"status": "aborted", "speech": "Stopped immediately.", "has_typed": has_typed_in_turn}
 
             hud = getattr(self, "hud", None)
             if hud:
@@ -502,6 +546,7 @@ class TanviOrchestrator:
                 return {
                     "status": "blind_click",
                     "tainted": True,
+                    "has_typed": has_typed_in_turn,
                     "active_image": self.vision.capture_screen(),
                     "llm_prompt": (
                         f"System Note: You attempted to click screen coordinates without inspecting the user's screen. "
@@ -511,9 +556,13 @@ class TanviOrchestrator:
                     ),
                 }
 
-            # 2. Messaging Enter Safety Gate
-            is_enter_hotkey = action_payload.lower().strip() in (
-                "hotkey: enter", "hotkey: return", "key: enter", "press_key: enter"
+            # 2. Messaging Enter Safety Gate (works across multi-step loops and all hotkey spellings)
+            act_head, act_body = (
+                [x.strip() for x in action_payload.split(":", 1)] if ":" in action_payload else (action_payload, "")
+            )
+            act_head_lower = act_head.lower()
+            is_enter_hotkey = act_head_lower in ("hotkey", "press_key", "key") and normalize_hotkey(act_body) in (
+                "enter", "ctrl+enter", "shift+enter", "alt+enter"
             )
             if (has_typed_in_turn or is_messaging_turn) and is_enter_hotkey:
                 logger.info("🛡️ Messaging Safety Net: Intercepted immediate Enter after typing. Holding for confirmation.")
@@ -546,7 +595,7 @@ class TanviOrchestrator:
                                         label=f"DRY-RUN ({coords[0]}, {coords[1]})",
                                         color="#f59e0b",
                                     )
-                        return {"status": "done", "verified_speech": f"Dry-run preview: {verdict['reason']}"}
+                        return {"status": "done", "verified_speech": f"Dry-run preview: {verdict['reason']}", "has_typed": has_typed_in_turn}
 
                     if verdict.get("requires_permission"):
                         perm_result = {
@@ -557,10 +606,15 @@ class TanviOrchestrator:
                             "param": verdict["param"],
                             "message": f"Safety check: {verdict['reason']} Should I proceed?",
                         }
-                        self._set_pending_permission(perm_result, user_goal=user_text)
+                        self._set_pending_permission(
+                            perm_result,
+                            user_goal=user_text,
+                            remaining_actions=remaining_after,
+                            tainted=became_tainted,
+                        )
                         if hud:
                             hud.set_state("permission", verdict["param"] or verdict["action_type"])
-                        return {"status": "permission", "result": perm_result, "speech": perm_result["message"]}
+                        return {"status": "permission", "result": perm_result, "speech": perm_result["message"], "has_typed": has_typed_in_turn}
 
                 logger.info(f"🤖 AI triggered system action: '{action_payload}'")
                 result = self.hands.execute_action(action_payload, confirmed=False)
@@ -568,7 +622,7 @@ class TanviOrchestrator:
             if result.get("untrusted_content"):
                 became_tainted = True
 
-            if action_payload.lower().startswith(("type:", "type_text:", "write_text:")):
+            if act_head_lower in ("type", "type_text", "write_text", "input_text", "uia_type", "type_ui", "ui_type", "set_ui_text"):
                 has_typed_in_turn = True
                 if is_messaging_turn and not self.pending_permission:
                     self._set_pending_permission(
@@ -585,13 +639,19 @@ class TanviOrchestrator:
 
             # 3. Permission Gate returned by DesktopController
             if result.get("requires_permission"):
-                self._set_pending_permission(result, user_goal=user_text)
+                self._set_pending_permission(
+                    result,
+                    user_goal=user_text,
+                    remaining_actions=remaining_after,
+                    tainted=became_tainted,
+                )
                 if hud:
                     hud.set_state("permission", result.get("target") or result.get("action_type", ""))
                 return {
                     "status": "permission",
                     "result": result,
                     "speech": result.get("message", "I need your permission before proceeding."),
+                    "has_typed": has_typed_in_turn,
                 }
 
             # 4. Self-healing retry on recoverable error
@@ -602,23 +662,24 @@ class TanviOrchestrator:
                     return {
                         "status": "self_heal",
                         "tainted": became_tainted,
+                        "has_typed": has_typed_in_turn,
                         "llm_prompt": (
                             f"System Note: Action '{action_payload}' failed with error: '{fail_msg}'.\n"
                             f"Original user request: '{user_text}'.\n"
                             f"Diagnose what went wrong and either call an observation tool or honestly explain the issue."
                         ),
                     }
-                return {"status": "error", "speech": fail_msg}
+                return {"status": "error", "speech": fail_msg, "has_typed": has_typed_in_turn}
 
             # 5. Observation continuation
             obs_prompt = self._format_observation_prompt(action_payload, result, user_text)
             if obs_prompt:
-                return {"status": "observe", "llm_prompt": obs_prompt, "tainted": became_tainted}
+                return {"status": "observe", "llm_prompt": obs_prompt, "tainted": became_tainted, "has_typed": has_typed_in_turn}
 
             if any(action_payload.lower().startswith(p) for p in ("draft_email", "email_draft", "email", "mail", "create_word_report", "word_report", "create_doc")):
                 last_verified_speech = result.get("message")
 
-        return {"status": "done", "verified_speech": last_verified_speech, "tainted": became_tainted}
+        return {"status": "done", "verified_speech": last_verified_speech, "tainted": became_tainted, "has_typed": has_typed_in_turn}
 
     def _split_native_tool_calls(self, tool_calls: List[dict]):
         """Splits native LLM tool calls into cognitive meta calls and desktop <ACTION> strings."""
@@ -709,6 +770,7 @@ class TanviOrchestrator:
             active_image = self.vision.capture_screen()
 
         tainted = initial_tainted or (active_image is not None)
+        turn_has_typed = False
         cached_memory = self.memory.search_memory(effective_user_text)
         step_count = 0
         final_speech = ""
@@ -819,8 +881,10 @@ class TanviOrchestrator:
                     current_image,
                     step_count,
                     tainted=tainted,
+                    turn_has_typed=turn_has_typed,
                 )
                 tainted = outcome.get("tainted", tainted)
+                turn_has_typed = outcome.get("has_typed", turn_has_typed)
                 st = outcome["status"]
 
                 if st == "aborted":

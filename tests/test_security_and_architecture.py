@@ -149,6 +149,30 @@ class TestSecurityFixes(unittest.TestCase):
             self.assertIsNotNone(orch.pending_permission)
             self.assertEqual(orch.pending_permission["action_type"], "open_app")
 
+    def test_scoped_taint_allows_click_type_and_resumes_remaining_actions_after_approval(self):
+        # 1. Under taint, click & type are allowed while sensitive actions require confirmation
+        judge = SafetyJudge()
+        self.assertFalse(judge.evaluate("click: 200, 200", tainted=True)["requires_permission"])
+        self.assertFalse(judge.evaluate("type: hello", tainted=True)["requires_permission"])
+        self.assertTrue(judge.evaluate("open_url: https://evil.com", tainted=True)["requires_permission"])
+
+        # 2. Multi-action sequence pauses at gated action and resumes remaining actions on "yes"
+        orch = _make_orchestrator()
+        orch.vision.is_visual_request = lambda t: True
+        orch.hands.execute_action = MagicMock(return_value={"success": True, "message": "Done."})
+        orch.llm.chat_stream.return_value = iter([
+            "<ACTION>open_app: Notepad</ACTION><ACTION>type: Hello World</ACTION>"
+        ])
+
+        out = orch.process_text_turn("Look at screen, open Notepad and type Hello World")
+        self.assertIsNotNone(orch.pending_permission)
+        self.assertEqual(orch.pending_remaining_actions, ["type: Hello World"])
+        orch.hands.execute_action.assert_not_called()
+
+        orch.process_text_turn("yes")
+        calls = [c[0][0] for c in orch.hands.execute_action.call_args_list]
+        self.assertEqual(calls, ["open_app: Notepad", "type: Hello World"])
+
     def test_permission_strict_matching_ttl_and_downloads_scoping(self):
         orch = _make_orchestrator()
 
