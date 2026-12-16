@@ -1,7 +1,8 @@
-import os
-import json
 import datetime
-from typing import Generator
+import json
+import os
+from pathlib import Path
+from typing import Any, Dict, Generator, List, Optional
 from utils.logger import get_logger
 
 try:
@@ -18,20 +19,86 @@ except ImportError:
     HAS_GENAI = False
 
 logger = get_logger("LLM")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def build_builtin_orchestrator_tools() -> List[Dict[str, Any]]:
+    """Meta/cognitive tools handled directly by Orchestrator alongside ActionRegistry tools."""
+    return [
+        {
+            "name": "web_search",
+            "description": "Searches live web and news results to answer factual or current questions.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string", "description": "Search query string"}},
+                "required": ["query"],
+            },
+        },
+        {
+            "name": "capture_screen",
+            "description": "Captures a fresh screenshot of the user's desktop to inspect visual UI elements or text.",
+            "parameters": {
+                "type": "object",
+                "properties": {"focus": {"type": "string", "description": "What to look for on screen"}},
+                "required": ["focus"],
+            },
+        },
+        {
+            "name": "save_memory",
+            "description": "Saves a personal preference, fact, or instruction permanently into long-term vector memory.",
+            "parameters": {
+                "type": "object",
+                "properties": {"fact": {"type": "string", "description": "Concise fact to remember"}},
+                "required": ["fact"],
+            },
+        },
+        {
+            "name": "forget_memory",
+            "description": "Removes an outdated or unwanted personal fact from long-term memory.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string", "description": "Topic or fact to forget"}},
+                "required": ["query"],
+            },
+        },
+        {
+            "name": "set_speech_speed",
+            "description": "Adjusts T.A.N.V.I.'s voice speaking speed ('faster', 'slower', 'normal', or multiplier like '1.25').",
+            "parameters": {
+                "type": "object",
+                "properties": {"value": {"type": "string", "description": "Speed adjustment or multiplier"}},
+                "required": ["value"],
+            },
+        },
+    ]
+
 
 class LLMClient:
-    def __init__(self, model_name: str, system_prompt: str, options: dict = None, provider: str = "gemini", api_key: str = "", fallback_model: str = "qwen2.5:3b"):
+    def __init__(
+        self,
+        model_name: str,
+        system_prompt: str,
+        options: dict = None,
+        provider: str = "gemini",
+        api_key: str = "",
+        fallback_model: str = "qwen2.5:3b",
+        persist_chat_history: bool = True,
+        chat_history_retention_days: int = 30,
+    ):
         self.provider = provider.lower()
         self.model = model_name
         self.system_prompt = system_prompt
         self.options = options or {}
         self.api_key = api_key
         self.fallback_model = fallback_model
-        
+        self.persist_chat_history = persist_chat_history
+        self.chat_history_retention_days = max(0, int(chat_history_retention_days))
+
         self.history = []
+        self.last_tool_calls: List[Dict[str, Any]] = []
         self.reset_conversation()
-        
-        # Initialize Google GenAI client if provider is gemini
+        self._prune_persistent_log()
+
         self.gemini_client = None
         if self.provider == "gemini":
             if not self.api_key:
@@ -52,32 +119,72 @@ class LLMClient:
             logger.info(f"Ollama Local LLM initialized (Model: {self.model}).")
 
     def reset_conversation(self):
-        """Resets the conversation history back to just the system prompt."""
-        self.history = [{'role': 'system', 'content': self.system_prompt}]
+        self.history = [{"role": "system", "content": self.system_prompt}]
         logger.info("Conversation history reset.")
 
-    def _save_to_persistent_log(self, role: str, content: str):
-        """Appends a turn to data/chat_history.jsonl so chats are permanently preserved across restarts."""
+    def _persistent_log_path(self) -> Path:
+        return PROJECT_ROOT / "data" / "chat_history.jsonl"
+
+    def _prune_persistent_log(self):
+        """Enforces chat_history_retention_days on data/chat_history.jsonl."""
+        log_path = self._persistent_log_path()
+        if not log_path.exists():
+            return
+        if not self.persist_chat_history or self.chat_history_retention_days == 0:
+            return
         try:
-            log_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
-            os.makedirs(log_dir, exist_ok=True)
-            log_path = os.path.join(log_dir, "chat_history.jsonl")
+            cutoff = datetime.datetime.now() - datetime.timedelta(days=self.chat_history_retention_days)
+            kept_lines = []
+            changed = False
+            with open(log_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        obj = json.loads(line)
+                        ts = datetime.datetime.fromisoformat(obj.get("timestamp", ""))
+                        if ts >= cutoff:
+                            kept_lines.append(line)
+                        else:
+                            changed = True
+                    except Exception:
+                        kept_lines.append(line)
+            if changed:
+                with open(log_path, "w", encoding="utf-8") as f:
+                    f.writelines(kept_lines)
+        except Exception as e:
+            logger.debug(f"Chat history retention prune skipped: {e}")
+
+    def _save_to_persistent_log(self, role: str, content: str):
+        if not self.persist_chat_history:
+            return
+        try:
+            log_path = self._persistent_log_path()
+            log_path.parent.mkdir(parents=True, exist_ok=True)
             entry = {
                 "timestamp": datetime.datetime.now().isoformat(),
                 "role": role,
-                "content": content
+                "content": content,
             }
             with open(log_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
         except Exception as e:
             logger.debug(f"Failed to write persistent chat history: {e}")
 
-    def chat_stream(self, user_text: str, image_bytes: bytes = None) -> Generator[str, None, None]:
-        """Sends user text (and optional visual image bytes) to the active LLM provider and yields response tokens as they stream."""
+    def chat_stream(
+        self,
+        user_text: str,
+        image_bytes: bytes = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> Generator[str, None, None]:
+        """
+        Streams response tokens from the active LLM provider.
+        When `tools` (JSON schema list) are supplied, native function calls are captured
+        into `self.last_tool_calls`.
+        """
+        self.last_tool_calls = []
         self._save_to_persistent_log("user", user_text)
-        msg_entry = {'role': 'user', 'content': user_text}
+        msg_entry: Dict[str, Any] = {"role": "user", "content": user_text}
         if image_bytes:
-            msg_entry['image_bytes'] = image_bytes
+            msg_entry["image_bytes"] = image_bytes
             logger.info(f"User: {user_text} [Attached Screen Image: {len(image_bytes)/1024:.1f} KB]")
         else:
             logger.info(f"User: {user_text}")
@@ -85,106 +192,169 @@ class LLMClient:
         self.history.append(msg_entry)
 
         if self.provider == "gemini":
-            yield from self._chat_stream_gemini()
+            yield from self._chat_stream_gemini(tools=tools)
         else:
-            yield from self._chat_stream_ollama(model_override=self.model)
+            yield from self._chat_stream_ollama(model_override=self.model, tools=tools)
 
-    def _chat_stream_gemini(self) -> Generator[str, None, None]:
-        """Streams response tokens using Google Gemini API with multimodal vision support."""
+    @staticmethod
+    def _to_gemini_tools(tools: Optional[List[Dict[str, Any]]]):
+        if not tools or not HAS_GENAI:
+            return None
+        declarations = []
+        for t in tools:
+            declarations.append(
+                types.FunctionDeclaration(
+                    name=t["name"],
+                    description=t.get("description", ""),
+                    parameters=t.get("parameters"),
+                )
+            )
+        return [types.Tool(function_declarations=declarations)]
+
+    @staticmethod
+    def _to_ollama_tools(tools: Optional[List[Dict[str, Any]]]):
+        if not tools:
+            return None
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t.get("description", ""),
+                    "parameters": t.get("parameters", {"type": "object", "properties": {}}),
+                },
+            }
+            for t in tools
+        ]
+
+    def _chat_stream_gemini(self, tools: Optional[List[Dict[str, Any]]] = None) -> Generator[str, None, None]:
         try:
-            # Extract system instruction from history[0]
-            system_instruction = self.history[0]['content'] if self.history else self.system_prompt
-            
-            # Map conversation history to Gemini Content objects
+            system_instruction = self.history[0]["content"] if self.history else self.system_prompt
             contents = []
             for msg in self.history[1:]:
-                role = 'model' if msg['role'] == 'assistant' else 'user'
-                content_text = msg['content'] or ""
+                role = "model" if msg["role"] == "assistant" else "user"
+                content_text = msg.get("content") or ""
                 parts = []
-                
-                # Attach multimodal screenshot if provided on this turn
-                if msg.get('image_bytes'):
-                    parts.append(types.Part.from_bytes(data=msg['image_bytes'], mime_type='image/jpeg'))
-                    
+                if msg.get("image_bytes"):
+                    parts.append(types.Part.from_bytes(data=msg["image_bytes"], mime_type="image/jpeg"))
                 parts.append(types.Part.from_text(text=content_text))
                 contents.append(types.Content(role=role, parts=parts))
 
-            config = types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                temperature=self.options.get('temperature', 0.7),
-                max_output_tokens=self.options.get('num_predict', 1024)
-            )
+            config_kwargs: Dict[str, Any] = {
+                "system_instruction": system_instruction,
+                "temperature": self.options.get("temperature", 0.7),
+                "max_output_tokens": self.options.get("num_predict", 1024),
+            }
+            gemini_tools = self._to_gemini_tools(tools)
+            if gemini_tools:
+                config_kwargs["tools"] = gemini_tools
 
+            config = types.GenerateContentConfig(**config_kwargs)
             stream = self.gemini_client.models.generate_content_stream(
                 model=self.model,
                 contents=contents,
-                config=config
+                config=config,
             )
 
             full_response = ""
             try:
                 for chunk in stream:
+                    fcalls = getattr(chunk, "function_calls", None)
+                    if fcalls:
+                        for fc in fcalls:
+                            self.last_tool_calls.append({
+                                "name": getattr(fc, "name", ""),
+                                "args": dict(getattr(fc, "args", {}) or {}),
+                            })
                     content = chunk.text or ""
                     if content:
                         full_response += content
                         yield content
             finally:
-                # Append assistant's response to history if any tokens were produced
-                if full_response.strip():
-                    self.history.append({'role': 'assistant', 'content': full_response})
-                    logger.info(f"TANVI (Gemini): {full_response.strip()}")
-                    self._save_to_persistent_log("assistant", full_response.strip())
-                
-                # Free up heavy image bytes from RAM once processed
+                logged_reply = full_response.strip() or (
+                    f"[tool_calls: {json.dumps(self.last_tool_calls)}]" if self.last_tool_calls else ""
+                )
+                if logged_reply:
+                    self.history.append({"role": "assistant", "content": logged_reply})
+                    logger.info(f"TANVI (Gemini): {logged_reply}")
+                    self._save_to_persistent_log("assistant", logged_reply)
+
                 for m in self.history:
-                    if 'image_bytes' in m:
-                        m['image_bytes'] = None
-                        
+                    if "image_bytes" in m:
+                        m["image_bytes"] = None
                 self._prune_history()
 
         except Exception as e:
             logger.error(f"Gemini API Error: {e}")
             logger.warning("Attempting automatic fallback to local Ollama...")
-            # Fallback to local Ollama if network or rate limit fails
             try:
-                yield from self._chat_stream_ollama(model_override=self.fallback_model)
+                yield from self._chat_stream_ollama(model_override=self.fallback_model, tools=tools)
             except Exception as e2:
                 logger.error(f"Ollama fallback error: {e2}")
                 error_msg = "I encountered an issue connecting to my cloud core."
-                self.history.append({'role': 'assistant', 'content': error_msg})
+                self.history.append({"role": "assistant", "content": error_msg})
                 yield error_msg
 
-    def _chat_stream_ollama(self, model_override: str) -> Generator[str, None, None]:
-        """Streams response tokens using local Ollama model."""
+    def _chat_stream_ollama(
+        self,
+        model_override: str,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> Generator[str, None, None]:
         try:
-            stream = ollama.chat(
-                model=model_override,
-                messages=self.history,
-                stream=True,
-                options=self.options,
-                keep_alive=-1
-            )
+            clean_msgs = [
+                {"role": m["role"], "content": m.get("content", "")}
+                for m in self.history
+            ]
+            chat_kwargs: Dict[str, Any] = {
+                "model": model_override,
+                "messages": clean_msgs,
+                "stream": True,
+                "options": self.options,
+                "keep_alive": -1,
+            }
+            ollama_tools = self._to_ollama_tools(tools)
+            if ollama_tools:
+                chat_kwargs["tools"] = ollama_tools
+
+            stream = ollama.chat(**chat_kwargs)
 
             full_response = ""
             try:
                 for chunk in stream:
-                    content = chunk['message']['content']
-                    full_response += content
-                    yield content
+                    msg = chunk.get("message", {})
+                    tcalls = msg.get("tool_calls") or []
+                    for tc in tcalls:
+                        fn = tc.get("function", {})
+                        args = fn.get("arguments", {})
+                        if isinstance(args, str):
+                            try:
+                                args = json.loads(args)
+                            except Exception:
+                                args = {"param": args}
+                        self.last_tool_calls.append({
+                            "name": fn.get("name", ""),
+                            "args": dict(args or {}),
+                        })
+                    content = msg.get("content", "")
+                    if content:
+                        full_response += content
+                        yield content
             finally:
-                if full_response.strip():
-                    self.history.append({'role': 'assistant', 'content': full_response})
-                    logger.info(f"TANVI (Ollama): {full_response.strip()}")
-                    self._save_to_persistent_log("assistant", full_response.strip())
+                logged_reply = full_response.strip() or (
+                    f"[tool_calls: {json.dumps(self.last_tool_calls)}]" if self.last_tool_calls else ""
+                )
+                if logged_reply:
+                    self.history.append({"role": "assistant", "content": logged_reply})
+                    logger.info(f"TANVI (Ollama): {logged_reply}")
+                    self._save_to_persistent_log("assistant", logged_reply)
                 self._prune_history()
 
         except Exception as e:
             logger.error(f"Error connecting to Ollama: {e}")
             error_msg = "I'm having trouble connecting to my cognitive core."
-            self.history.append({'role': 'assistant', 'content': error_msg})
+            self.history.append({"role": "assistant", "content": error_msg})
             yield error_msg
 
     def _prune_history(self):
-        """Keep system prompt + last 10 turns (20 messages) to prevent memory bloating."""
         if len(self.history) > 21:
             self.history = [self.history[0]] + self.history[-20:]

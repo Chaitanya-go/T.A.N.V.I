@@ -250,8 +250,8 @@ class BenchmarkRunner:
 
         # D1: Embedding Generation & SQLite-vec Storage (5 pts)
         t0 = time.time()
-        mem.save_memory("Chaitanya's favorite laptop brand is HP")
-        mem.save_memory("Chaitanya is building a voice assistant named TANVI")
+        mem.save_memory("The user's favorite laptop brand is HP")
+        mem.save_memory("The user is building a voice assistant named TANVI")
         passed_d1 = os.path.exists(test_db) and os.path.getsize(test_db) > 1000
         self.record("D", "D1", "Vector Embedding & SQLite-vec Storage", passed_d1, 5, (time.time() - t0)*1000,
                     f"DB Size: {os.path.getsize(test_db)} bytes")

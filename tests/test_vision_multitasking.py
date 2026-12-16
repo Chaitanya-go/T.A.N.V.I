@@ -14,8 +14,11 @@ import time
 import ctypes
 from ctypes import wintypes
 import unittest
+import pytest
 
-sys.path.append(os.path.abspath(os.path.dirname(__file__)))
+pytestmark = pytest.mark.live
+
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from modules.local_vision import LocalVisionEngine
 from modules.hands import DesktopController, FocusShield
 

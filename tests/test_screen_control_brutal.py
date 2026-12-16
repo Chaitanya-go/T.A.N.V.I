@@ -17,8 +17,11 @@ import time
 import unittest
 import psutil
 import subprocess
+import pytest
 
-sys.path.append(os.path.abspath(os.path.dirname(__file__)))
+pytestmark = pytest.mark.live
+
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from modules.hands import (
     DesktopController,
     VK_RETURN,
@@ -155,9 +158,9 @@ class TestScreenControlBrutal(unittest.TestCase):
         orig_open = self.hands.open_application
         self.hands.open_application = lambda app: {"success": True, "message": f"Opened {app}"}
         try:
-            res = self.hands.execute_action("whatsapp_open: Chaitanya Joshi")
+            res = self.hands.execute_action("whatsapp_open: Jordan Smith")
             self.assertTrue(res["success"])
-            self.assertIn("Chaitanya Joshi", res["message"])
+            self.assertIn("Jordan Smith", res["message"])
         finally:
             self.hands.open_application = orig_open
 
@@ -166,18 +169,16 @@ class TestScreenControlBrutal(unittest.TestCase):
         orig_open = self.hands.open_application
         self.hands.open_application = lambda app: {"success": True, "message": f"Opened {app}"}
         try:
-            # Unconfirmed: drafts without Enter
-            res_draft = self.hands.execute_action("whatsapp_draft: Parth | Hello bro", confirmed=False)
+            res_draft = self.hands.execute_action("whatsapp_draft: Alex | Hello", confirmed=False)
             self.assertFalse(res_draft["success"])
             self.assertTrue(res_draft.get("requires_permission"))
             self.assertEqual(res_draft["target"], "send_message")
             self.assertEqual(res_draft["param"], "enter")
             self.assertIn("drafted", res_draft["message"])
 
-            # Confirmed: sends
-            res_conf = self.hands.execute_action("whatsapp_draft: Parth | Hello bro", confirmed=True)
+            res_conf = self.hands.execute_action("whatsapp_draft: Alex | Hello", confirmed=True)
             self.assertTrue(res_conf["success"])
-            self.assertIn("Message sent", res_conf["message"])
+            self.assertIn("Sent", res_conf["message"])
         finally:
             self.hands.open_application = orig_open
 

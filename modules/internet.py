@@ -1,11 +1,11 @@
-import logging
 import urllib.parse
 import xml.etree.ElementTree as ET
 import requests
 from bs4 import BeautifulSoup
 from ddgs import DDGS
+from utils.logger import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger("Internet")
 
 class WebSearcher:
     def __init__(self, tavily_api_key: str = "", max_results: int = 4):

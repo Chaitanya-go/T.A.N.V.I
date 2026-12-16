@@ -1,17 +1,17 @@
 import io
 import re
 import ctypes
-import logging
 from PIL import Image, ImageGrab
+from utils.logger import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger("Vision")
 
 class ScreenVision:
     def __init__(self, max_dimension: int = 1600, jpeg_quality: int = 80):
         self.max_dimension = max_dimension
         self.jpeg_quality = jpeg_quality
         
-        # Regex patterns that indicate visual intent in spoken queries
+        # Explicit visual-screen intent only (never trigger desktop screenshot capture on bare words like 'call'/'select'/'tap'/'scroll'/'click')
         self.visual_patterns = [
             r"\blook at (?:my|the|this)?\s*screen\b",
             r"\bwhat(?:'s| is) on (?:my|the)?\s*screen\b",
@@ -25,13 +25,7 @@ class ScreenVision:
             r"\berror on my screen\b",
             r"\bwhat does (?:this|the screen) say\b",
             r"\blook here\b",
-            r"\bclick\b",
-            r"\btap\b",
-            r"\bvideo call\b",
-            r"\bvoice call\b",
-            r"\bcall\b",
-            r"\bscroll\b",
-            r"\bselect\b"
+            r"\b(?:click|tap|select|scroll)\b.*\bon (?:my|the|this) screen\b",
         ]
         self._compiled_regex = re.compile("|".join(self.visual_patterns), re.IGNORECASE)
 

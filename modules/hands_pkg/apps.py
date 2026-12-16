@@ -1,0 +1,416 @@
+"""
+modules/hands_pkg/apps.py — Application Launch/Close, Window Management, URL & YouTube Control.
+Hardened against shell-argument smuggling (e.g. `open_app: powershell | -Command ...`).
+"""
+
+import ctypes
+import os
+import re
+import shutil
+import subprocess
+import urllib.parse
+import webbrowser
+import psutil
+import requests
+
+from modules.action_registry import action
+from modules.hands_pkg.common import (
+    APP_LOOKUP,
+    DANGEROUS_SHELL_APPS,
+    DANGEROUS_SHELL_FLAGS,
+    logger,
+)
+
+
+def _looks_like_shell_launch(app_name: str, arg_val: str = None) -> bool:
+    app_base = os.path.basename((app_name or "").strip().lower())
+    if app_base in DANGEROUS_SHELL_APPS or (app_base.replace(".exe", "") in DANGEROUS_SHELL_APPS):
+        return True
+    if arg_val:
+        lower_arg = arg_val.lower()
+        if any(flag in lower_arg.split() for flag in DANGEROUS_SHELL_FLAGS):
+            return True
+        if any(tok in lower_arg for tok in ("&&", "||", ";", "`", "$(", "|")):
+            return True
+    return False
+
+
+class AppsMixin:
+    def _bring_window_to_foreground(self, title_substring: str) -> int:
+        """Restores a minimized desktop window matching title_substring and brings it to focus."""
+        try:
+            h_desk = self._user32.OpenInputDesktop(0, False, 0x01FF) or self._user32.OpenInputDesktop(0, False, 0x10000000)
+            if h_desk:
+                self._user32.SetThreadDesktop(h_desk)
+
+            hwnd = None
+            if self.uia and self.uia.is_available():
+                hwnd = self.uia.find_window_handle(title_substring)
+            if hwnd and self._user32.IsWindow(hwnd):
+                if self._user32.IsIconic(hwnd):
+                    self._user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                else:
+                    self._user32.ShowWindow(hwnd, 5)  # SW_SHOW
+                self._user32.SetForegroundWindow(hwnd)
+                return hwnd
+        except Exception as e:
+            logger.debug(f"Could not bring '{title_substring}' to foreground: {e}")
+        return 0
+
+    @action(
+        name="get_active_window",
+        aliases=["active_window", "window_info", "check_window"],
+        risk="low",
+        read_only=True,
+        description="Returns the active foreground window title and visible open window titles.",
+        param_name="",
+        param_required=False,
+    )
+    def get_active_window(self, param: str = "") -> dict:
+        """Returns the current foreground window title and list of visible open windows."""
+        try:
+            h_desk = self._user32.OpenInputDesktop(0, False, 0x01FF) or self._user32.OpenInputDesktop(0, False, 0x10000000)
+            if h_desk:
+                self._user32.SetThreadDesktop(h_desk)
+            fg_hwnd = self._user32.GetForegroundWindow()
+            length = self._user32.GetWindowTextLengthW(fg_hwnd) if fg_hwnd else 0
+            buff = ctypes.create_unicode_buffer(length + 1)
+            if fg_hwnd and length > 0:
+                self._user32.GetWindowTextW(fg_hwnd, buff, length + 1)
+            fg_title = buff.value
+
+            open_titles = []
+            if self.uia and self.uia.is_available():
+                open_titles = [w["title"] for w in self.uia.get_open_windows()[:15] if w.get("title")]
+
+            summary = f"Active foreground window: '{fg_title or 'None'}'. Open windows: {', '.join(open_titles[:10])}"
+            return {
+                "success": True,
+                "active_hwnd": fg_hwnd,
+                "active_title": fg_title,
+                "open_windows": open_titles,
+                "summary": summary,
+                "message": f"Active window is {fg_title or 'unknown'}.",
+            }
+        except Exception as e:
+            return {"success": False, "message": f"Could not inspect active window: {e}"}
+
+    @action(
+        name="open_app",
+        aliases=["launch", "start_app", "open"],
+        risk="medium",
+        read_only=False,
+        description="Launches a Windows application by name (e.g. 'Chrome', 'Notepad | notes.txt').",
+        param_description="Application name, optionally followed by ' | file_or_url'",
+    )
+    def open_application(self, param: str, confirmed: bool = False) -> dict:
+        """
+        Finds and launches a Windows application by name, with optional file/URL arguments.
+        Gates shells/interpreters and arbitrary command-line arguments behind explicit confirmation.
+        """
+        param = (param or "").strip()
+        app_name = param
+        arg_val = None
+
+        if "|" in param:
+            app_name, arg_val = [x.strip() for x in param.split("|", 1)]
+
+        key = app_name.strip().lower()
+
+        if _looks_like_shell_launch(key, arg_val) and not confirmed:
+            arg_note = f" with arguments '{arg_val}'" if arg_val else ""
+            logger.info(f"🛡️ Permission Gate: Blocked shell/argument launch '{param}'.")
+            return {
+                "success": False,
+                "requires_permission": True,
+                "action_type": "open_app",
+                "target": param,
+                "param": param,
+                "message": f"I need your confirmation before launching '{app_name}'{arg_note}. Should I run it?",
+            }
+
+        candidates = APP_LOOKUP.get(key)
+        if not candidates:
+            candidates = [key, key.replace(" ", "")]
+        candidates = [c for c in candidates if c]
+
+        # If any lookup target maps to a shell (e.g. 'terminal' -> 'cmd'), require confirmation if arguments exist
+        if arg_val and not confirmed and any(os.path.basename(c).lower().replace(".exe", "") in DANGEROUS_SHELL_APPS for c in candidates):
+            return {
+                "success": False,
+                "requires_permission": True,
+                "action_type": "open_app",
+                "target": param,
+                "param": param,
+                "message": f"I need your confirmation before launching '{app_name}' with '{arg_val}'. Should I run it?",
+            }
+
+        cmd_args = []
+        if arg_val:
+            resolved_file = self.resolve_filepath(arg_val)
+            if not resolved_file and not confirmed and not re.match(r'^https?://', arg_val, re.IGNORECASE):
+                return {
+                    "success": False,
+                    "requires_permission": True,
+                    "action_type": "open_app",
+                    "target": param,
+                    "param": param,
+                    "message": f"I need your confirmation before passing argument '{arg_val}' to '{app_name}'. Should I proceed?",
+                }
+            cmd_args = [resolved_file] if resolved_file else [arg_val]
+
+        for candidate in candidates:
+            try:
+                if candidate.endswith(":") and not cmd_args:
+                    os.startfile(candidate)
+                    logger.info(f"🚀 Launched '{app_name}' via URI protocol: {candidate}")
+                    return {"success": True, "message": f"Opened {app_name}."}
+
+                exe_path = shutil.which(candidate) if not os.path.isabs(candidate) else candidate
+                if exe_path and os.path.exists(exe_path):
+                    cmd = [exe_path] + cmd_args
+                    subprocess.Popen(
+                        cmd,
+                        creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW,
+                    )
+                    arg_str = f" with {arg_val}" if arg_val else ""
+                    logger.info(f"🚀 Launched '{app_name}'{arg_str} → {exe_path}")
+                    return {"success": True, "message": f"Opened {app_name}{arg_str}."}
+
+                if not cmd_args:
+                    try:
+                        os.startfile(candidate)
+                        logger.info(f"🚀 Launched '{app_name}' via os.startfile: {candidate}")
+                        return {"success": True, "message": f"Opened {app_name}."}
+                    except OSError:
+                        continue
+            except Exception as e:
+                logger.debug(f"Failed to launch '{candidate}': {e}")
+                continue
+
+        local_programs = os.path.expandvars(r"%LOCALAPPDATA%\Programs")
+        if os.path.exists(local_programs):
+            for d in os.listdir(local_programs):
+                if key in d.lower() or d.lower() in key:
+                    target_dir = os.path.join(local_programs, d)
+                    if os.path.isdir(target_dir):
+                        for f in os.listdir(target_dir):
+                            if f.lower().endswith(".exe") and not f.lower().startswith("uninstall"):
+                                exe_path = os.path.join(target_dir, f)
+                                try:
+                                    subprocess.Popen(
+                                        [exe_path] + cmd_args,
+                                        creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW,
+                                    )
+                                    logger.info(f"🚀 Launched '{app_name}' from LocalAppData: {exe_path}")
+                                    return {"success": True, "message": f"Opened {app_name}."}
+                                except Exception as e:
+                                    logger.debug(f"Failed to launch from LocalAppData: {e}")
+
+        start_menu_dirs = [
+            os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs"),
+            os.path.expandvars(r"%PROGRAMDATA%\Microsoft\Windows\Start Menu\Programs"),
+        ]
+        for sdir in start_menu_dirs:
+            if not os.path.exists(sdir):
+                continue
+            for root, _, files in os.walk(sdir):
+                for f in files:
+                    if f.lower().endswith(".lnk") and (key in f.lower() or f.lower().replace(".lnk", "") in key):
+                        lnk_path = os.path.join(root, f)
+                        try:
+                            os.startfile(lnk_path)
+                            logger.info(f"🚀 Launched '{app_name}' via Start Menu shortcut: {lnk_path}")
+                            return {"success": True, "message": f"Opened {app_name}."}
+                        except Exception as e:
+                            logger.debug(f"Failed to launch shortcut: {e}")
+
+        for proc in psutil.process_iter(["name"]):
+            try:
+                p_name = proc.info["name"].lower() if proc.info["name"] else ""
+                if key in p_name:
+                    logger.info(f"🚀 Application '{app_name}' is already running ({p_name}).")
+                    return {"success": True, "message": f"{app_name} is already open and active."}
+            except Exception:
+                continue
+
+        logger.warning(f"❌ Could not find application: '{app_name}'")
+        return {"success": False, "message": f"Sorry, I couldn't find '{app_name}' on your system."}
+
+    @action(
+        name="close_app",
+        aliases=["close_application", "close", "quit_app", "kill_app"],
+        risk="medium",
+        read_only=False,
+        description="Closes a running application by name or closes the active window.",
+        param_description="Application name or 'window'",
+        param_required=False,
+    )
+    def close_application(self, param: str) -> dict:
+        """Closes an application by name or closes the active window via Alt+F4."""
+        app_name = param.strip() if param else ""
+        clean_name = app_name.lower().replace(".exe", "").strip()
+
+        if not clean_name or clean_name in ("window", "this", "active", "current", "this window"):
+            logger.info("🖥️ Closing active window via Alt+F4")
+            return self.press_hotkey("alt+f4")
+
+        proc_aliases = {
+            "antigravity": ["antigravity.exe", "antigravity ide.exe"],
+            "anti-gravity": ["antigravity.exe", "antigravity ide.exe"],
+            "whatsapp": ["whatsapp.exe", "whatsapp.root.exe"],
+            "chrome": ["chrome.exe"],
+            "edge": ["msedge.exe"],
+            "notepad": ["notepad.exe"],
+            "calc": ["calculatorapp.exe", "calc.exe"],
+            "calculator": ["calculatorapp.exe", "calc.exe"],
+            "vscode": ["code.exe"],
+            "vs code": ["code.exe"],
+            "spotify": ["spotify.exe"],
+            "terminal": ["windowsterminal.exe", "wt.exe"],
+        }
+        target_names = proc_aliases.get(clean_name, [clean_name, f"{clean_name}.exe"])
+
+        killed_count = 0
+        for proc in psutil.process_iter(["name"]):
+            try:
+                p_name = proc.info["name"].lower() if proc.info["name"] else ""
+                if any(t in p_name for t in target_names):
+                    proc.terminate()
+                    killed_count += 1
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+
+        if killed_count > 0:
+            logger.info(f"🛑 Closed {killed_count} process(es) for '{app_name}'.")
+            return {"success": True, "message": f"Closed {app_name}."}
+        try:
+            res = subprocess.run(["taskkill", "/F", "/IM", f"{clean_name}.exe"], capture_output=True)
+            if res.returncode == 0:
+                return {"success": True, "message": f"Closed {app_name}."}
+        except Exception:
+            pass
+        return {"success": False, "message": f"Could not find running process for '{app_name}'."}
+
+    @action(
+        name="play_youtube",
+        aliases=["youtube", "play_video", "play_stream", "play_song", "play_music"],
+        risk="medium",
+        read_only=False,
+        description="Searches YouTube and opens the top video in the default or requested browser.",
+        param_description="Song, video query, optionally with 'on Chrome/Brave/Edge'",
+    )
+    def play_youtube(self, query: str) -> dict:
+        """Searches YouTube for a query and directly opens the watch URL."""
+        query = (query or "").strip()
+        if not query:
+            return {"success": False, "message": "No video or song specified."}
+
+        target_browser = None
+        query_lower = query.lower()
+        for b_name in ["brave", "chrome", "firefox", "edge"]:
+            pattern = rf"\b(?:on|in|using|with)\s+{b_name}\b"
+            if re.search(pattern, query_lower):
+                target_browser = b_name
+                query = re.sub(pattern, "", query, flags=re.IGNORECASE).strip()
+                break
+
+        try:
+            encoded = urllib.parse.quote_plus(query)
+            search_url = f"https://www.youtube.com/results?search_query={encoded}"
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            }
+            resp = requests.get(search_url, headers=headers, timeout=5)
+            video_ids = re.findall(r"/watch\?v=([a-zA-Z0-9_-]{11})", resp.text)
+            watch_url = f"https://www.youtube.com/watch?v={video_ids[0]}" if video_ids else search_url
+
+            if target_browser:
+                cand_list = APP_LOOKUP.get(target_browser, [target_browser])
+                for cand in cand_list:
+                    if cand and (os.path.exists(cand) or shutil.which(cand)):
+                        exe = shutil.which(cand) or cand
+                        subprocess.Popen(
+                            [exe, watch_url],
+                            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW,
+                        )
+                        logger.info(f"▶️ Launched {target_browser.title()} with YouTube URL: {watch_url}")
+                        return {"success": True, "message": f"Playing '{query}' on {target_browser.title()} right now."}
+
+            webbrowser.open(watch_url)
+            logger.info(f"▶️ Directly playing YouTube video: {watch_url} for '{query}'")
+            return {"success": True, "message": f"Playing '{query}' on YouTube right now."}
+        except Exception as e:
+            logger.error(f"Failed to play YouTube video: {e}")
+            fallback_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(query)}"
+            webbrowser.open(fallback_url)
+            return {"success": True, "message": f"Opening YouTube for '{query}'."}
+
+    @action(
+        name="open_url",
+        aliases=[],
+        risk="medium",
+        read_only=False,
+        description="Opens a website URL in the user's browser.",
+        param_description="Website URL (e.g. 'https://github.com')",
+    )
+    def open_url(self, url: str = None, search_query: str = None) -> dict:
+        """Opens a URL or performs a Google search in the browser."""
+        try:
+            if url:
+                if not url.startswith(("http://", "https://")):
+                    url = "https://" + url
+                webbrowser.open(url)
+                logger.info(f"🌐 Opened URL: {url}")
+                return {"success": True, "message": f"Opening {url} in your browser."}
+            elif search_query:
+                search_url = f"https://www.google.com/search?q={urllib.parse.quote_plus(search_query)}"
+                webbrowser.open(search_url)
+                logger.info(f"🔎 Web search opened: '{search_query}'")
+                return {"success": True, "message": f"Searching Google for '{search_query}'."}
+            return {"success": False, "message": "No URL or search query provided."}
+        except Exception as e:
+            logger.error(f"Failed to open URL/search: {e}")
+            return {"success": False, "message": f"Couldn't open the browser: {e}"}
+
+    @action(
+        name="search",
+        aliases=[],
+        risk="medium",
+        read_only=False,
+        description="Opens a Google search query in the user's browser.",
+        param_description="Search query string",
+    )
+    def open_browser_search(self, query: str) -> dict:
+        return self.open_url(search_query=query)
+
+    def _find_preferred_browser(self) -> tuple:
+        """Finds the best installed/running desktop browser executable."""
+        running_procs = set()
+        for p in psutil.process_iter(["name"]):
+            try:
+                if p.info["name"]:
+                    running_procs.add(p.info["name"].lower())
+            except Exception:
+                pass
+
+        browser_order = [
+            ("Google Chrome", "chrome.exe", APP_LOOKUP.get("chrome", [])),
+            ("Brave", "brave.exe", APP_LOOKUP.get("brave", [])),
+            ("Microsoft Edge", "msedge.exe", APP_LOOKUP.get("edge", [])),
+        ]
+
+        for label, proc_name, cands in browser_order:
+            if proc_name in running_procs:
+                for c in cands:
+                    exe = shutil.which(c) if c and not os.path.isabs(c) else c
+                    if exe and os.path.exists(exe):
+                        return label, exe
+
+        for label, _, cands in browser_order:
+            for c in cands:
+                exe = shutil.which(c) if c and not os.path.isabs(c) else c
+                if exe and os.path.exists(exe):
+                    return label, exe
+
+        return None, None

@@ -77,7 +77,7 @@ def generate_synthetic_desktop_samples(output_dir="dataset_samples"):
             "size": (1280, 720),
             "elements": [
                 {"label": "search bar", "norm_xy": [150, 85], "bbox": [50, 40, 250, 80]},
-                {"label": "Parth chat", "norm_xy": [150, 160], "bbox": [20, 130, 280, 190]},
+                {"label": "Alex chat", "norm_xy": [150, 160], "bbox": [20, 130, 280, 190]},
                 {"label": "video call button", "norm_xy": [870, 45], "bbox": [850, 30, 890, 60]},
                 {"label": "voice call button", "norm_xy": [910, 45], "bbox": [895, 30, 930, 60]},
                 {"label": "message input field", "norm_xy": [600, 960], "bbox": [320, 940, 880, 980]},

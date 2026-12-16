@@ -11,7 +11,7 @@ notebook = {
                 "### Train on Free Google Colab GPU (T4 / L4 / A100) & Export to Ollama\n",
                 "\n",
                 "This notebook fine-tunes **Qwen2-VL-2B-Instruct** into a dedicated **GUI Vision-Action Grounding Model** (`tanvi-gui`).\n",
-                "- **Input**: Screenshot + Target Description (e.g., *\"Locate the search bar\"*, *\"Locate Parth's chat\"*)\n",
+                "- **Input**: Screenshot + Target Description (e.g., *\"Locate the search bar\"*, *\"Locate Alex's chat\"*)\n",
                 "- **Output**: Exact normalized center coordinates `[x, y]` on a 0-1000 scale for hands-free autonomous OS control.\n",
                 "- **Export**: Converted to GGUF format and packaged with an Ollama `Modelfile` to run locally on your laptop!"
             ]
@@ -63,7 +63,7 @@ notebook = {
                 "        'size': (1280, 720),\n",
                 "        'elements': [\n",
                 "            {'label': 'search bar', 'norm_xy': [150, 85], 'bbox': [50, 40, 250, 80]},\n",
-                "            {'label': 'Parth chat', 'norm_xy': [150, 160], 'bbox': [20, 130, 280, 190]},\n",
+                "            {'label': 'Alex chat', 'norm_xy': [150, 160], 'bbox': [20, 130, 280, 190]},\n",
                 "            {'label': 'video call button', 'norm_xy': [870, 45], 'bbox': [850, 30, 890, 60]},\n",
                 "            {'label': 'voice call button', 'norm_xy': [910, 45], 'bbox': [895, 30, 930, 60]},\n",
                 "            {'label': 'message input field', 'norm_xy': [600, 960], 'bbox': [320, 940, 880, 980]},\n",

@@ -172,7 +172,7 @@ class TestEvolutionE2E(unittest.TestCase):
              patch("subprocess.Popen") as mock_popen, \
              patch.object(self.hands, "_bring_window_to_foreground", return_value=123), \
              patch.object(self.hands, "get_active_window", return_value={"success": True, "active_title": "Compose - Gmail - Google Chrome", "open_windows": ["Gmail - Google Chrome"]}):
-            res = self.hands.execute_action("draft_email: chaitanya.joshi_comp24@pccoer.in | Project | Line A | Line B")
+            res = self.hands.execute_action("draft_email: alex@example.com | Project | Line A | Line B")
             self.assertTrue(res["success"])
             self.assertTrue(res["verified"])
             self.assertEqual(res["browser"], "Google Chrome")
@@ -192,7 +192,7 @@ class TestEvolutionE2E(unittest.TestCase):
     # ── 7. Closed-Loop Orchestrator: Self-Healing & Multi-Step Loop ───
     def test_09_orchestrator_speech_deferral_prevents_premature_lies(self):
         """Speech is deferred once tool tags appear, while regular chat streams cleanly."""
-        self.assertFalse(TanviOrchestrator._should_defer_speech("Hello Chaitanya, how are you?"))
+        self.assertFalse(TanviOrchestrator._should_defer_speech("Hello Alex, how are you?"))
         self.assertFalse(TanviOrchestrator._should_defer_speech("<MEMORY>likes tea</MEMORY> Got it!"))
         self.assertTrue(TanviOrchestrator._should_defer_speech("<ACTION>read_file: foo.pdf</ACTION>Reading it now."))
         self.assertTrue(TanviOrchestrator._should_defer_speech("Sure, <SCREEN>check</SCREEN>"))

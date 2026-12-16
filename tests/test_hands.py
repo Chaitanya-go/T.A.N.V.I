@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 
-sys.path.append(os.path.abspath(os.path.dirname(__file__)))
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from modules.hands import (
     DesktopController,
     send_to_recycle_bin,
@@ -195,34 +195,53 @@ class TestHandsModule(unittest.TestCase):
         self.assertEqual(res_sent["message"], "Message sent.")
 
     def test_15_whatsapp_draft_safety(self):
-        """Verify whatsapp_draft opens chat, drafts text without sending, and requires confirmation."""
+        """Verify whatsapp_draft verifies recipient via UIA, drafts without blind-clicking, and requires confirmation."""
+        from unittest.mock import MagicMock
         orig_open = self.hands.open_application
+        orig_uia = self.hands.uia
+        orig_fg = self.hands._bring_window_to_foreground
+        orig_win = self.hands.get_active_window
+
         self.hands.open_application = lambda app: {"success": True, "message": f"Opened {app}"}
+        self.hands._bring_window_to_foreground = lambda title: 1234
+        self.hands.get_active_window = lambda: {"success": True, "active_title": "WhatsApp"}
+        mock_uia = MagicMock()
+        mock_uia.is_available.return_value = True
+        mock_uia.find_window_handle.return_value = 1234
+        mock_uia.find_first_control.return_value = {
+            "name": "Type a message to Alex",
+            "center": (900, 820),
+            "element": None,
+        }
+        self.hands.uia = mock_uia
         try:
             # Unconfirmed: drafts message and holds Enter behind permission gate
-            res = self.hands.execute_action("whatsapp_draft: Parth | Hey bro, are you free?", confirmed=False)
+            res = self.hands.execute_action("whatsapp_draft: Alex | Hey, are you free?", confirmed=False)
             self.assertFalse(res["success"])
             self.assertTrue(res.get("requires_permission"))
             self.assertEqual(res["target"], "send_message")
             self.assertEqual(res["param"], "enter")
-            self.assertIn("Parth", res["message"])
+            self.assertIn("Alex", res["message"])
             self.assertIn("drafted", res["message"])
 
-            # Confirmed: presses Enter to send
-            res_conf = self.hands.execute_action("whatsapp_draft: Parth | Hey bro, are you free?", confirmed=True)
+            # Confirmed: verifies WhatsApp & recipient, presses Enter to send
+            res_conf = self.hands.execute_action("whatsapp_draft: Alex | Hey, are you free?", confirmed=True)
             self.assertTrue(res_conf["success"])
-            self.assertIn("Message sent", res_conf["message"])
+            self.assertIn("Sent", res_conf["message"])
         finally:
             self.hands.open_application = orig_open
+            self.hands.uia = orig_uia
+            self.hands._bring_window_to_foreground = orig_fg
+            self.hands.get_active_window = orig_win
 
     def test_16_whatsapp_open(self):
         """Verify whatsapp_open searches for contact and opens chat."""
         orig_open = self.hands.open_application
         self.hands.open_application = lambda app: {"success": True, "message": f"Opened {app}"}
         try:
-            res = self.hands.execute_action("whatsapp_open: Chaitanya Joshi")
+            res = self.hands.execute_action("whatsapp_open: Jordan Smith")
             self.assertTrue(res["success"])
-            self.assertIn("Chaitanya Joshi", res["message"])
+            self.assertIn("Jordan Smith", res["message"])
         finally:
             self.hands.open_application = orig_open
 

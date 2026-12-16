@@ -24,7 +24,7 @@ import unittest
 import threading
 import time
 
-sys.path.append(os.path.abspath(os.path.dirname(__file__)))
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from modules.hands import (
     DesktopController,
     send_to_recycle_bin,
@@ -40,7 +40,10 @@ class TestBrutalSuite(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.hands = DesktopController()
+        from unittest.mock import MagicMock
+        mock_lv = MagicMock()
+        mock_lv.is_available.return_value = False
+        cls.hands = DesktopController(local_vision=mock_lv, uia=MagicMock(is_available=lambda: False))
         cls.vision = ScreenVision()
 
     # =========================================================================
@@ -455,30 +458,27 @@ class TestBrutalSuite(unittest.TestCase):
         """Test extracting multiple sequential <ACTION> tags from LLM responses."""
         response_text = (
             "<ACTION>click: 250, 120</ACTION>"
-            "<ACTION>type: Parth</ACTION>"
+            "<ACTION>type: Alex</ACTION>"
             "<ACTION>hotkey: enter</ACTION>"
-            "I'm searching for Parth in WhatsApp."
+            "I'm searching for Alex in WhatsApp."
         )
         matches = re.findall(r'<ACTION>(.*?)</ACTION>', response_text, re.IGNORECASE | re.DOTALL)
         self.assertEqual(len(matches), 3)
         self.assertEqual(matches[0].strip(), "click: 250, 120")
-        self.assertEqual(matches[1].strip(), "type: Parth")
+        self.assertEqual(matches[1].strip(), "type: Alex")
         self.assertEqual(matches[2].strip(), "hotkey: enter")
 
     # =========================================================================
     # TIER 12: VISUAL INTENT CLASSIFIER
     # =========================================================================
     def test_30_visual_intent_detection(self):
-        """Verify GUI actions trigger visual screenshot capture, while generic queries do not."""
+        """Verify explicit screen queries trigger visual capture, while non-screen words do not."""
         visual_queries = [
             "look at my screen",
             "what is on the screen",
-            "click on video over there",
-            "do a video call to Parth",
-            "voice call Parth",
-            "scroll down and look for John",
-            "select the first result",
-            "can you see what I'm looking at"
+            "click the button on my screen",
+            "can you see what I'm looking at",
+            "explain what's on screen",
         ]
         for vq in visual_queries:
             self.assertTrue(self.vision.is_visual_request(vq), f"Visual intent missed for: '{vq}'")
@@ -488,7 +488,9 @@ class TestBrutalSuite(unittest.TestCase):
             "tell me a joke",
             "set a timer for 10 minutes",
             "turn the volume up",
-            "who is the Prime Minister of India"
+            "remind me to call mom at 6",
+            "select the first result",
+            "voice call Alex",
         ]
         for nvq in non_visual_queries:
             self.assertFalse(self.vision.is_visual_request(nvq), f"False positive visual intent for: '{nvq}'")

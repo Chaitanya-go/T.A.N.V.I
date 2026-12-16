@@ -14,8 +14,11 @@ Verifies:
 import os
 import sys
 import unittest
+import pytest
 
-sys.path.append(os.path.abspath(os.path.dirname(__file__)))
+pytestmark = pytest.mark.live
+
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from modules.uia_controller import WindowsUIAutomation, CONTROL_TYPE_NAMES
 from modules.hands import DesktopController
 

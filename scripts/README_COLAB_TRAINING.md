@@ -40,7 +40,7 @@ The notebook will:
 
 Once the `tanvi-gui-2b-q4_k_m.gguf` file is downloaded onto your laptop:
 
-1. Move `tanvi-gui-2b-q4_k_m.gguf` and the generated `Modelfile` to `C:\Users\Chaitanya Joshi\Documents\T.A.N.V.I\models\`.
+1. Move `tanvi-gui-2b-q4_k_m.gguf` and the generated `Modelfile` to `<PATH_TO_REPO>\T.A.N.V.I\models\`.
 2. Open PowerShell in the project directory:
    ```powershell
    ollama create tanvi-gui -f models/Modelfile
@@ -63,7 +63,7 @@ local_vision:
   host: "http://localhost:11434"
 ```
 
-When you speak to TANVI (e.g. *"Click on Parth's chat"*, *"Open the search bar"*, *"Tap the video call icon"*):
+When you speak to TANVI (e.g. *"Click on Alex's chat"*, *"Open the search bar"*, *"Tap the video call icon"*):
 1. TANVI captures your screen.
 2. The local vision model extracts the exact coordinates `[x, y]`.
 3. TANVI performs the action with **Focus Shield** (restoring your mouse and active window immediately so you continue working uninterrupted!).

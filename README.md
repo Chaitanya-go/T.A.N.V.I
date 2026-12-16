@@ -1,159 +1,76 @@
-# T.A.N.V.I. 🎙️⚡
-### **Technological Autonomous Neural Virtual Intelligence**
+# T.A.N.V.I. (Technological Autonomous Neural Virtual Intelligence)
 
-> *A low-latency, voice-first personal AI assistant engineered for desktop productivity, real-time grounded research, and natural conversational interaction.*
-
-```text
-  _______    _      _   _  __      __  _____ 
- |__   __|  / \    | \ | | \ \    / / |_   _|
-    | |    / _ \   |  \| |  \ \  / /    | |  
-    | |   / ___ \  | . ` |   \ \/ /     | |  
-    |_|  /_/   \_\ |_|\__|    \__/     |_|   
-
-    Technological Autonomous Neural Virtual Intelligence
-```
+T.A.N.V.I. is a Windows-first, voice-driven desktop AI assistant built in Python. It combines Hold-to-Talk / Wake-Word voice interaction, pipelined neural speech, screen vision, Windows UI Automation (UIA), local vision grounding, and strict code-enforced safety controls.
 
 ---
 
-## 🌟 Overview
+## Key Capabilities
 
-**T.A.N.V.I.** is a next-generation voice-first AI assistant running natively on your laptop. Unlike traditional voice assistants that suffer from annoying wake-word misfires, unnatural robotic voices, or outdated information, T.A.N.V.I. is architected around **human-first interaction principles**:
-
-* 🎯 **Wispr Flow-Style Push-to-Talk (`Ctrl + Alt`):** Zero false triggers, zero awkward interruptions, and no premature cutoffs while you pause to think.
-* 🧠 **Frontier Cloud Intelligence with Offline Fallback:** Powered by **Google Gemini 3.5 Flash Lite** for deep contextual reasoning, with automatic failover to local **Ollama (`qwen2.5:3b`)**.
-* 🗣️ **Ultra-Realistic Human Voice:** High-fidelity neural speech synthesis via Edge-TTS (`en-US-AvaNeural` / `en-IN-NeerjaExpressiveNeural`) with threaded, gapless streaming audio playback.
-* 🌐 **Zero-Misinformation Real-Time Search:** Multi-tier search architecture utilizing live Google News RSS feeds with exact publication timestamps and Tavily AI search mode.
-* 👁️ **Multimodal Screen Vision ("Look at my Screen"):** Native desktop capture (`modules/vision.py`) streaming high-resolution visual context directly to Gemini 3.5 Flash Lite to diagnose errors, inspect code, and explain diagrams.
-* 💾 **Long-Term Vector Memory (RAG):** Local semantic vector database powered by `sqlite-vec` and `fastembed` that remembers your preferences and personal facts across sessions.
-
----
-
-## 🏗️ Architecture & Pipeline
-
-```text
-[User Holds Ctrl+Alt] ──> [Microphone Capture] ──> [Win32 Release Trigger]
-                                                          │
-                                                          ▼
-                                              [Groq Whisper STT (~250ms)]
-                                                          │
-                                                          ▼
-                                              [Gemini 3.5 Flash Lite]
-                                               ├─ Context Injection
-                                               ├─ Vector Memory RAG
-                                               └─ Tool Calling (<SEARCH>, <MEMORY>)
-                                                          │
-                                ┌─────────────────────────┴─────────────────────────┐
-                                ▼                                                   ▼
-                    [Live Google News / Tavily]                             [Sentence Streaming]
-                                │                                                   │
-                                └─────────────────► [Re-prompt]                     ▼
-                                                                           [Neural TTS (Ava/Neerja)]
-                                                                                    │
-                                                                                    ▼
-                                                                           [Gapless Audio Playback]
-```
+* **Voice Pipeline (`modules/stt.py`, `modules/tts.py`, `modules/hotkey.py`):**
+  * Wispr-style Hold-to-Talk (`Ctrl+Alt`) with an always-open rolling pre-roll mic buffer (`220ms`) and chime suppression so initial words aren't clipped, plus optional `openWakeWord` hands-free mode.
+  * Pipelined Neural TTS (synthesizes upcoming chunks ahead of Windows MCI playback) with `<5ms` voice barge-in and graceful chunking instead of silent truncation.
+  * Groq Whisper (`whisper-large-v3`) transcription with local `faster-whisper` offline fallback.
+* **Unified Closed-Loop Engine & Native Function Calling (`core/orchestrator.py`, `modules/llm.py`):**
+  * Single unified turn engine shared across voice runs and headless tests.
+  * Native JSON-schema tool declarations generated directly from `ActionRegistry` (`modules/action_registry.py`) for Google Gemini and local Ollama (`qwen2.5`), with legacy tag fallback.
+* **Modular Desktop Automation (`modules/hands_pkg/`, `modules/uia_controller.py`, `modules/local_vision.py`):**
+  * Domain-split modules (`apps`, `input_ctrl`, `files`, `documents`, `messaging`, `system`) with `@action` metadata decorators.
+  * 3-Tier GUI execution: Win32 native keys/APIs -> Windows UI Automation (`@eN` control discovery & background invocation) -> Local Vision (`moondream` via Ollama) coordinate grounding.
+  * Smart PDF/Word reading (`PyMuPDF` + `RapidOCR` for scanned pages + `python-docx` generation) and non-destructive Windows Recycle Bin file deletion.
+* **Desktop Safety & HUD (`modules/hud.py`, `modules/safety_judge.py`, `modules/hotkey.py`):**
+  * **Floating Status Pill HUD & Click-Through Target Overlay (`TanviHUD`):** Non-focus-stealing `tkinter` status indicator (`ready`, `listening`, `thinking`, `acting`, `speaking`, `permission`, `dry_run`, `aborted`) and coordinate highlight reticle.
+  * **Fail-Closed `SafetyJudge` & Taint Guard:** Unknown actions fail closed; shells/scripts/executables (`.bat`, `.exe`, `.lnk`, `powershell -Command`), dangerous hotkeys (`win+r`, `ctrl+enter`), and high-risk UI click targets require explicit confirmation. Untrusted file/web/screen content taints the turn so subsequent mutating actions require confirmation.
+  * **Strict Expiring Permissions & Safe WhatsApp Verify:** Confirmations expire after `45s` by default, ignore unrelated utterances, require UIA recipient verification before WhatsApp sends, and protect project/system files against both deletes and overwrites.
+  * **Dry-Run Preview Mode & Double-`Esc` Panic Switch:** Say `"Enable dry run"` to preview actions/highlights without side effects, or double-tap `Esc` anytime to abort mid-stream and release stuck modifier keys.
+* **Semantic Long-Term Memory (`modules/memory.py`):**
+  * Local `sqlite-vec` + `FastEmbed` (`BAAI/bge-small-en-v1.5`) vector storage with automatic contradiction replacement and `forget_memory` support.
 
 ---
 
-## ✨ Key Features
+## Privacy & Data Flow (Honest Disclosure)
 
-### 1. Wispr Flow-Style Hold-to-Talk Activation
-* **Instant Soft Audio Chimes:** High-frequency chirp (660Hz ➔ 880Hz) on press signals recording has begun; pleasant drop (880Hz ➔ 440Hz) signals completion.
-* **Trailing Consonant Buffer:** Automatically appends 150ms of audio after key release to preserve word endings and consonants.
-* **Hands-Free Wake Word Mode:** Retains optional acoustic wake word detection (`openWakeWord`) with custom trained `Hey TANVI` models.
-
-### 2. High-IQ Reasoning & Real-Time Tool Execution
-* **Streaming XML Tool Tags:** Automatically triggers `<SEARCH>query</SEARCH>` for live weather, scores, or breaking news, and `<MEMORY>fact</MEMORY>` for permanent user details.
-* **Zero-Hallucination Grounding:** Injects verified timestamps, media publishers, and facts directly into the prompt context to prevent outdated or mixed information.
-
-### 3. Gapless Neural Speech Synthesis
-* Synthesizes audio sentences in parallel background threads while the language model is still thinking, reducing perceived voice latency to sub-second speeds.
+By default, T.A.N.V.I. uses a hybrid cloud + local architecture for speed on CPU-only laptops:
+* **Speech-to-Text (`modules/stt.py`):** Captured mic audio is sent to **Groq Whisper** unless offline/missing key, in which case local `faster-whisper` runs on-device.
+* **Reasoning & Screen Vision (`modules/llm.py`, `modules/vision.py`):** Prompts, retrieved memory snippets, extracted file text, and explicit screen captures are sent to **Google Gemini** when `llm.provider: "gemini"` (or kept 100% local when set to `llm.provider: "ollama"`). Screen capture is triggered only on explicit screen queries or `capture_screen`.
+* **Text-to-Speech (`modules/tts.py`):** Spoken replies are synthesized by **Microsoft Edge-TTS** (or optional Google Cloud TTS).
+* **Local Persistence (`data/`):** Vector memories (`data/memory.db`), rotating diagnostics (`data/logs/tanvi.log`), and conversation logs (`data/chat_history.jsonl`) are stored locally. Conversation logging and retention days are configurable in `settings.yaml` under `privacy.persist_chat_history` and `privacy.chat_history_retention_days`.
 
 ---
 
-## 📁 Repository Structure
+## Setup & Running
 
-```text
-T.A.N.V.I/
-├── config/
-│   ├── settings.example.yaml     # Configuration template (keys, models, voice)
-│   └── settings.yaml             # Local active settings (git-ignored)
-├── core/
-│   └── orchestrator.py           # Central event-driven state machine & worker loop
-├── modules/
-│   ├── hotkey.py                 # Win32 Push-to-Talk polling & chime synthesizer
-│   ├── internet.py               # Google News RSS & Tavily AI search engine
-│   ├── llm.py                    # Dual Gemini Cloud / Ollama client
-│   ├── memory.py                 # SQLite-vec semantic memory manager
-│   ├── stt.py                    # Groq Whisper audio recording & transcription
-│   ├── tts.py                    # Edge-TTS & native Windows audio pipeline
-│   ├── vision.py                 # Multimodal screen capture & visual intent engine
-│   └── wake_word.py              # openWakeWord acoustic detection
-├── utils/
-│   ├── audio.py                  # Audio normalization and device utilities
-│   └── logger.py                 # Colored terminal logger
-├── models/
-│   ├── hello_tanvi.onnx          # Wake word model (Hello Tanvi)
-│   └── hey_tanvi.onnx            # Wake word model (Hey Tanvi)
-├── main.py                       # Application entry point
-├── requirements.txt              # Production Python dependencies
-└── Project.md                    # Core project memory & development log
+### 1. Clone & Install (Windows)
+```powershell
+git clone https://github.com/Chaitanya-go/T.A.N.V.I.git
+cd T.A.N.V.I
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
 ```
 
----
-
-## 🚀 Quick Start Guide
-
-### 1. Prerequisites
-* **Operating System:** Windows 10/11 (64-bit)
-* **Python:** Python 3.10 to 3.14
-* **Hardware:** Minimum 8GB RAM (16GB recommended); runs 100% on CPU without requiring an external GPU.
-
-### 2. Clone the Repository
-```bash
-git clone https://github.com/<YOUR_USERNAME>/TANVI.git
-cd TANVI
+### 2. Configure Secrets Safely
+Copy the template to `config/settings.yaml` (git-ignored) and configure your keys, or export environment variables (`GEMINI_API_KEY`, `GROQ_API_KEY`, `TAVILY_API_KEY`):
+```powershell
+Copy-Item config/settings.example.yaml config/settings.yaml
 ```
 
-### 3. Install Dependencies
-```bash
-python -m pip install -r requirements.txt
-```
-
-### 4. Configuration
-Copy the configuration template and create your local `settings.yaml`:
-```bash
-copy config\settings.example.yaml config\settings.yaml
-```
-
-Open `config/settings.yaml` and add your free API keys:
-* **Groq API Key:** Get a free key at [console.groq.com](https://console.groq.com/keys)
-* **Gemini API Key:** Get a free key at [aistudio.google.com](https://aistudio.google.com/)
-* *(Optional)* **Tavily Search Key:** Get 1,000 free searches/month at [tavily.com](https://tavily.com/)
-
-*(All three APIs offer permanent free tiers with zero credit cards, zero prepayments, and zero billing requirements).*
-
-### 5. Launch TANVI
-```bash
+### 3. Run T.A.N.V.I.
+```powershell
 python main.py
 ```
 
----
-
-## 🎮 How to Interact
-
-1. **Speak to TANVI:** Press and hold `Ctrl + Alt`. You will hear a soft beep.
-2. **Talk Naturally:** Speak your prompt or question. You can pause or breathe freely while holding the keys.
-3. **Send:** Release `Ctrl + Alt`. You will hear a confirmation beep, and TANVI will transcribe, research, and respond aloud.
-
----
-
-## 🛡️ Privacy & Local Security
-
-* **Zero Local Credential Leaks:** All API keys and session memory databases are excluded from Git version control via `.gitignore`.
-* **Zero Unnecessary Cloud Cost:** Runs on free-tier APIs and local processing to maintain a strict ₹0 ($0) operational budget.
+### 4. Run Tests
+Offline unit & security regression tests (also run in GitHub Actions on `windows-latest`):
+```powershell
+python -m pytest -m "not live" -v
+```
+Live desktop / Ollama / cloud integration tests (requires active Windows UI / services):
+```powershell
+python -m pytest -m live -v
+```
 
 ---
 
-## 📜 License
-MIT License. Open-source and free for personal and educational use.
+## License
+
+Released under the [MIT License](LICENSE).

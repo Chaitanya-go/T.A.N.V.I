@@ -6,9 +6,12 @@ import requests
 import wave
 import numpy as np
 import yaml
+import pytest
+
+pytestmark = pytest.mark.live
 
 # Set up paths
-sys.path.append(os.path.abspath(os.path.dirname(__file__)))
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from utils.logger import get_logger
 
 logger = get_logger("TEST_SUITE")
@@ -65,10 +68,10 @@ def run_phase_1():
         logger.error("[FAIL] UT-07: Empty memory returned data.")
         
     # UT-01 & UT-11: Memory save & temporal override
-    mem.save_memory("Chaitanya likes tea")
+    mem.save_memory("Alex likes tea")
     time.sleep(1) # Ensure different timestamp
-    mem.save_memory("Chaitanya likes coffee")
-    res = mem.search_memory("What does Chaitanya like to drink?")
+    mem.save_memory("Alex likes coffee")
+    res = mem.search_memory("What does Alex like to drink?")
     if "tea" in res and "coffee" in res:
         # Check if timestamps are attached
         if "[" in res and "]" in res:

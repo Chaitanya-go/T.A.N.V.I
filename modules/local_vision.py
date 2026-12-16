@@ -4,7 +4,7 @@ Leverages local Vision-Language Models running in Ollama (e.g., moondream, qwen2
 to achieve fast, zero-cloud-cost visual grounding, UI element localization, and screen analysis.
 
 Enables hands-free autonomous GUI navigation by converting natural language targets
-(e.g., "search bar", "Parth1 contact", "video call icon", "send button") into exact 
+(e.g., "search bar", "contact name", "video call icon", "send button") into exact 
 normalized screen coordinates (0-1000) for Tier 3 action execution.
 """
 

@@ -1,10 +1,11 @@
 import asyncio
 import ctypes
 import os
-import threading
 import queue
-import time
+import re
 import tempfile
+import threading
+import time
 from utils.logger import get_logger
 
 try:
@@ -22,18 +23,53 @@ except ImportError:
 
 logger = get_logger("TTS")
 
+
+def split_speech_chunks(text: str, max_len: int = 320):
+    """Splits long speech into natural sentence/clause chunks instead of truncating text."""
+    clean = (text or "").strip()
+    if not clean:
+        return []
+    if len(clean) <= max_len:
+        return [clean]
+
+    chunks = []
+    remaining = clean
+    while len(remaining) > max_len:
+        window = remaining[:max_len]
+        split_at = -1
+        for sep in (". ", "! ", "? ", "; ", ", ", " "):
+            idx = window.rfind(sep)
+            if idx >= max_len // 3:
+                split_at = idx + len(sep)
+                break
+        if split_at <= 0:
+            split_at = max_len
+        part = remaining[:split_at].strip()
+        if part:
+            chunks.append(part)
+        remaining = remaining[split_at:].strip()
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
 class TextToSpeech:
+    """
+    Pipelined Neural TTS Engine:
+    - Synthesis worker pre-generates sentence N+1 while Playback worker plays sentence N.
+    - Splits long responses cleanly into chunks rather than silently truncating at 350 chars.
+    - Thread-safe state locking + turn-epoch IDs to eliminate speak()/interrupt() races.
+    """
+
     def __init__(self, provider="edge_tts", voice="en-US-AvaNeural", speed=1.05, credentials_file="config/gcp_credentials.json", **kwargs):
         self.provider = provider.lower()
         self.voice = voice
         self.speed = speed
         self.credentials_file = credentials_file
-        
-        # Rate formatting for Edge-TTS
+
         rate_diff = int((speed - 1.0) * 100)
         self.rate_str = f"+{rate_diff}%" if rate_diff >= 0 else f"{rate_diff}%"
-        
-        # Initialize GCP client if requested
+
         self.gcp_client = None
         if self.provider == "gcp":
             if not HAS_GCP_TTS:
@@ -50,56 +86,85 @@ class TextToSpeech:
             else:
                 logger.warning(f"GCP credentials file '{self.credentials_file}' not found. Falling back to Edge-TTS ({self.voice}).")
                 self.provider = "edge_tts"
-                # If falling back and voice was a GCP Journey/Studio voice, set to Ava
-                if "Journey" in self.voice or "Studio" in self.voice or "Neural2" in self.voice:
+                if any(k in self.voice for k in ("Journey", "Studio", "Neural2")):
                     self.voice = "en-US-AvaNeural"
 
         if self.provider == "edge_tts":
             logger.info(f"Neural TTS initialized (Voice: {self.voice}).")
 
         self.audio_queue = queue.Queue()
+        self.ready_queue = queue.Queue(maxsize=4)
+        self._state_lock = threading.Lock()
         self.stop_requested = threading.Event()
+        self._turn_epoch = 0
+
         self.is_busy = False
         self.is_playing = False
         self.current_alias = None
         self.current_sentence = None
         self.spoken_sentences = []
-        
+
+        self.synth_thread = threading.Thread(target=self._synth_worker, daemon=True)
         self.play_thread = threading.Thread(target=self._play_worker, daemon=True)
+        self.synth_thread.start()
         self.play_thread.start()
 
     @property
     def is_active(self) -> bool:
-        """Returns True if the TTS system is synthesizing, playing, or has pending items."""
-        return self.is_busy or self.is_playing or not self.audio_queue.empty()
+        with self._state_lock:
+            return (
+                self.is_busy
+                or self.is_playing
+                or not self.audio_queue.empty()
+                or not self.ready_queue.empty()
+            )
 
     def reset_turn_tracking(self):
-        """Resets tracking of spoken sentences for a new conversation turn."""
-        self.stop_requested.clear()
-        self.spoken_sentences = []
-        self.current_sentence = None
-        self.is_playing = False
-        self.is_busy = False
+        with self._state_lock:
+            self._turn_epoch += 1
+            self.stop_requested.clear()
+            self.spoken_sentences = []
+            self.current_sentence = None
+            self.is_playing = False
+            self.is_busy = False
+        self._ensure_workers()
+
+    def _ensure_workers(self):
+        if not self.synth_thread.is_alive():
+            self.synth_thread = threading.Thread(target=self._synth_worker, daemon=True)
+            self.synth_thread.start()
         if not self.play_thread.is_alive():
-            logger.warning("TTS play thread was not alive! Reviving worker thread...")
             self.play_thread = threading.Thread(target=self._play_worker, daemon=True)
             self.play_thread.start()
 
-    def interrupt(self) -> dict:
-        """
-        Immediately silences playback in <5ms.
-        Returns a dict of what was spoken, what was in progress, and what remained unplayed.
-        """
-        self.stop_requested.set()
-        mci = ctypes.windll.winmm.mciSendStringW
-        mci('stop all', None, 0, None)
-        mci('close all', None, 0, None)
-            
+    def _drain_queues(self):
         unspoken = []
+        while not self.ready_queue.empty():
+            try:
+                item = self.ready_queue.get_nowait()
+                if isinstance(item, dict):
+                    if item.get("text"):
+                        unspoken.append(item["text"])
+                    if item.get("file") and os.path.exists(item["file"]):
+                        try:
+                            os.remove(item["file"])
+                        except Exception:
+                            pass
+                try:
+                    self.ready_queue.task_done()
+                except ValueError:
+                    pass
+            except Exception:
+                break
+
         while not self.audio_queue.empty():
             try:
                 item = self.audio_queue.get_nowait()
-                if item is not None and item != "":
+                if isinstance(item, tuple) and len(item) == 2:
+                    _, txt = item
+                    if txt:
+                        unspoken.append(txt)
+                elif isinstance(item, str) and item:
                     unspoken.append(item)
                 try:
                     self.audio_queue.task_done()
@@ -107,156 +172,206 @@ class TextToSpeech:
                     pass
             except Exception:
                 break
-                
-        self.is_playing = False
-        self.is_busy = False
-        self.current_alias = None
+        return unspoken
+
+    def interrupt(self) -> dict:
+        """Immediately silences playback in <5ms and returns spoken/unspoken summary."""
+        with self._state_lock:
+            self._turn_epoch += 1
+            self.stop_requested.set()
+            spoken_copy = list(self.spoken_sentences)
+            cur_sent = self.current_sentence
+
+        try:
+            mci = ctypes.windll.winmm.mciSendStringW
+            mci("stop all", None, 0, None)
+            mci("close all", None, 0, None)
+        except Exception:
+            pass
+
+        unspoken = self._drain_queues()
+        with self._state_lock:
+            self.is_playing = False
+            self.is_busy = False
+            self.current_alias = None
+
         res = {
-            'spoken': list(self.spoken_sentences),
-            'interrupted_during': self.current_sentence,
-            'unspoken_remaining': unspoken
+            "spoken": spoken_copy,
+            "interrupted_during": cur_sent,
+            "unspoken_remaining": unspoken,
         }
         logger.info(f"🛑 Speech interrupted! Spoken: {len(res['spoken'])} sents, Unspoken: {len(res['unspoken_remaining'])} sents.")
         return res
 
-    def _play_worker(self):
-        """Background thread to synthesize text and play audio via Windows native MCI with interruptibility."""
+    def _synth_worker(self):
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        
-        mci = ctypes.windll.winmm.mciSendStringW
-        status_buf = ctypes.create_unicode_buffer(64)
         temp_dir = tempfile.gettempdir()
         counter = 0
-        
+
         while True:
             try:
-                text = self.audio_queue.get()
-                if text is None:
+                item = self.audio_queue.get()
+                if item is None:
+                    self.ready_queue.put(None)
                     try:
                         self.audio_queue.task_done()
                     except ValueError:
                         pass
                     break
-                    
-                if self.stop_requested.is_set():
-                    try:
-                        self.audio_queue.task_done()
-                    except ValueError:
-                        pass
-                    continue
-                    
-                self.is_busy = True
-                output_file = None
+
+                if isinstance(item, tuple) and len(item) == 2:
+                    item_epoch, text = item
+                else:
+                    with self._state_lock:
+                        item_epoch = self._turn_epoch
+                    text = item
+
                 try:
+                    with self._state_lock:
+                        stale = item_epoch != self._turn_epoch or self.stop_requested.is_set()
+                    if stale:
+                        continue
+
+                    with self._state_lock:
+                        self.is_busy = True
+
                     counter += 1
                     output_file = os.path.join(temp_dir, f"tanvi_tts_{os.getpid()}_{counter}.mp3")
                     alias = f"tanvi_media_{os.getpid()}_{counter}"
-                    self.current_sentence = text
-                    
-                    # Synthesize using active provider
+
                     if self.provider == "gcp" and self.gcp_client:
                         self._synthesize_gcp(text, output_file)
                     else:
                         self._synthesize_edge(text, output_file, loop)
-                    
-                    if self.stop_requested.is_set():
+
+                    with self._state_lock:
+                        stale = item_epoch != self._turn_epoch or self.stop_requested.is_set()
+                    if stale:
+                        if os.path.exists(output_file):
+                            try:
+                                os.remove(output_file)
+                            except Exception:
+                                pass
                         continue
 
-                    # Play using native Windows MCI asynchronously
-                    self.current_alias = alias
-                    self.is_playing = True
-                    
+                    self.ready_queue.put({
+                        "epoch": item_epoch,
+                        "text": text,
+                        "file": output_file,
+                        "alias": alias,
+                    })
+                except Exception as e:
+                    logger.error(f"TTS synthesis error: {e}")
+                finally:
+                    with self._state_lock:
+                        if self.audio_queue.empty() and self.ready_queue.empty():
+                            self.is_busy = False
+                    try:
+                        self.audio_queue.task_done()
+                    except ValueError:
+                        pass
+            except Exception as loop_err:
+                logger.error(f"TTS synth worker error: {loop_err}")
+                time.sleep(0.05)
+
+        loop.close()
+
+    def _play_worker(self):
+        mci = ctypes.windll.winmm.mciSendStringW
+        status_buf = ctypes.create_unicode_buffer(64)
+
+        while True:
+            try:
+                payload = self.ready_queue.get()
+                if payload is None:
+                    try:
+                        self.ready_queue.task_done()
+                    except ValueError:
+                        pass
+                    break
+
+                output_file = payload.get("file")
+                alias = payload.get("alias")
+                text = payload.get("text", "")
+                item_epoch = payload.get("epoch", 0)
+
+                try:
+                    with self._state_lock:
+                        if item_epoch != self._turn_epoch or self.stop_requested.is_set():
+                            continue
+                        self.current_sentence = text
+                        self.current_alias = alias
+                        self.is_playing = True
+                        self.is_busy = True
+
                     open_res = mci(f'open "{output_file}" alias {alias}', None, 0, None)
                     if open_res == 0:
-                        mci(f'play {alias}', None, 0, None)
+                        mci(f"play {alias}", None, 0, None)
                         play_start = time.time()
-                        max_play_time = min(25.0, max(8.0, len(text) * 0.15))
-                        
-                        # Poll playback progress until finished or interrupted
+                        max_play_time = max(12.0, len(text) * 0.25)
+
                         while True:
-                            if self.stop_requested.is_set():
-                                mci(f'stop {alias}', None, 0, None)
-                                mci(f'close {alias}', None, 0, None)
+                            with self._state_lock:
+                                stop_now = self.stop_requested.is_set() or (item_epoch != self._turn_epoch)
+                            if stop_now:
+                                mci(f"stop {alias}", None, 0, None)
+                                mci(f"close {alias}", None, 0, None)
                                 break
-                            mci(f'status {alias} mode', status_buf, 64, None)
-                            if status_buf.value != 'playing':
-                                # Naturally completed
-                                mci(f'close {alias}', None, 0, None)
-                                self.spoken_sentences.append(text)
+                            mci(f"status {alias} mode", status_buf, 64, None)
+                            if status_buf.value != "playing":
+                                mci(f"close {alias}", None, 0, None)
+                                with self._state_lock:
+                                    self.spoken_sentences.append(text)
                                 break
                             if time.time() - play_start > max_play_time:
                                 logger.warning(f"Audio playback timeout exceeded ({max_play_time:.1f}s) for: '{text[:30]}...'")
-                                mci(f'stop {alias}', None, 0, None)
-                                mci(f'close {alias}', None, 0, None)
+                                mci(f"stop {alias}", None, 0, None)
+                                mci(f"close {alias}", None, 0, None)
                                 break
-                            time.sleep(0.02) # 20ms poll
+                            time.sleep(0.02)
                     else:
                         logger.warning(f"Failed to open audio in MCI (error code: {open_res}) for file: {output_file}")
-                    
-                    self.is_playing = False
-                    self.current_alias = None
-                        
                 except Exception as e:
                     logger.error(f"Error during audio playback: {e}")
                     try:
-                        mci('stop all', None, 0, None)
-                        mci('close all', None, 0, None)
+                        mci("stop all", None, 0, None)
+                        mci("close all", None, 0, None)
                     except Exception:
                         pass
-                    self.is_playing = False
-                    self.current_alias = None
-                    
                 finally:
-                    self.is_busy = False
+                    with self._state_lock:
+                        self.is_playing = False
+                        self.current_alias = None
+                        if self.audio_queue.empty() and self.ready_queue.empty():
+                            self.is_busy = False
                     if output_file and os.path.exists(output_file):
                         try:
                             os.remove(output_file)
                         except Exception:
                             pass
                     try:
-                        self.audio_queue.task_done()
+                        self.ready_queue.task_done()
                     except ValueError:
                         pass
             except Exception as loop_err:
-                logger.error(f"Unexpected error in TTS worker loop: {loop_err}")
-                self.is_busy = False
-                self.is_playing = False
+                logger.error(f"TTS play worker error: {loop_err}")
                 time.sleep(0.05)
-        
-        loop.close()
 
     def _synthesize_edge(self, text, output_file, loop):
-        """Synthesize using Edge-TTS."""
         communicate = edge_tts.Communicate(text, self.voice, rate=self.rate_str)
         loop.run_until_complete(communicate.save(output_file))
 
     def _synthesize_gcp(self, text, output_file):
-        """Synthesize using Google Cloud Text-to-Speech."""
         synthesis_input = texttospeech.SynthesisInput(text=text)
-        
         lang_code = "-".join(self.voice.split("-")[:2]) if "-" in self.voice else "en-US"
-        voice_params = texttospeech.VoiceSelectionParams(
-            language_code=lang_code,
-            name=self.voice
-        )
-        
-        audio_config = texttospeech.AudioConfig(
-            audio_encoding=texttospeech.AudioEncoding.MP3,
-            speaking_rate=self.speed
-        )
-        
-        response = self.gcp_client.synthesize_speech(
-            input=synthesis_input,
-            voice=voice_params,
-            audio_config=audio_config
-        )
-        
+        voice_params = texttospeech.VoiceSelectionParams(language_code=lang_code, name=self.voice)
+        audio_config = texttospeech.AudioConfig(audio_encoding=texttospeech.AudioEncoding.MP3, speaking_rate=self.speed)
+        response = self.gcp_client.synthesize_speech(input=synthesis_input, voice=voice_params, audio_config=audio_config)
         with open(output_file, "wb") as out:
             out.write(response.audio_content)
 
     def set_speed(self, speed: float):
-        """Dynamically updates the speaking speed multiplier (e.g. 0.8 = slower, 1.05 = normal, 1.3 = fast)."""
         self.speed = max(0.6, min(2.0, float(speed)))
         rate_diff = int((self.speed - 1.0) * 100)
         self.rate_str = f"+{rate_diff}%" if rate_diff >= 0 else f"{rate_diff}%"
@@ -264,34 +379,33 @@ class TextToSpeech:
         return self.speed
 
     def speak(self, text):
-        """Enqueue text for generation and playback."""
+        """Chunks long text naturally and enqueues it for pipelined synthesis + playback."""
         if not text or not text.strip():
             return
-            
-        clean_text = text.strip()
-        # Defensive guard: Truncate pathological runaway sentences to 350 chars
-        if len(clean_text) > 350:
-            clean_text = clean_text[:350] + "..."
-            
-        # Ensure stop_requested is cleared so incoming speech is not discarded
-        self.stop_requested.clear()
-        
-        # Self-healing watchdog: revive worker thread if it ever died
-        if not self.play_thread.is_alive():
-            logger.warning("TTS play thread was not alive! Reviving worker thread...")
-            self.play_thread = threading.Thread(target=self._play_worker, daemon=True)
-            self.play_thread.start()
-            
-        logger.info(f"Speaking: '{clean_text}'")
-        self.audio_queue.put(clean_text)
+
+        chunks = split_speech_chunks(text, max_len=320)
+        if not chunks:
+            return
+
+        with self._state_lock:
+            # Start a fresh speech epoch if previously stopped, without racing ongoing interrupts
+            if self.stop_requested.is_set() and not self.is_playing:
+                self.stop_requested.clear()
+            epoch = self._turn_epoch
+
+        self._ensure_workers()
+        for chunk in chunks:
+            logger.info(f"Speaking: '{chunk}'")
+            self.audio_queue.put((epoch, chunk))
 
     def wait_until_finished(self):
-        """Block until all queued text has been spoken."""
         self.audio_queue.join()
+        self.ready_queue.join()
         while self.is_active:
             time.sleep(0.01)
 
     def stop(self):
-        """Stop the TTS engine."""
+        self.interrupt()
         self.audio_queue.put(None)
-        self.play_thread.join()
+        self.synth_thread.join(timeout=1.5)
+        self.play_thread.join(timeout=1.5)

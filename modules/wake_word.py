@@ -1,9 +1,9 @@
-import logging
 import sounddevice as sd
 import numpy as np
 from openwakeword.model import Model
+from utils.logger import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger("WakeWord")
 
 class WakeWordDetector:
     def __init__(self, model_paths, threshold=0.5, chunk_size=1280, sample_rate=16000):

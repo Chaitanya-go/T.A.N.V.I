@@ -1,74 +1,45 @@
 # T.A.N.V.I. Project Knowledge Base
 
 **T.A.N.V.I.** (Technological Autonomous Neural Virtual Intelligence)
-*This file serves as the core memory for the project. Any AI assistant joining this project must read this file first to understand the context, constraints, and current state of the codebase.*
+*Core engineering reference describing architecture, constraints, security invariants, and current implementation state.*
 
 ---
 
 ## 1. Project Identity & Personality
-- **Role:** Personal AI Assistant running locally on a laptop.
-- **Personality:** Friendly, casual, smart, and honest. Acts like a genuine friend who will politely correct the user if they are wrong, rather than being a subservient "yes-bot".
-- **Interaction Style:** Voice-first (wake word activated). Responses should be brief (1-3 sentences) optimized for spoken audio, unless explicitly asked for detailed explanations.
+- **Role:** Personal voice + desktop AI assistant for Windows.
+- **Personality:** Friendly, direct, honest, concise spoken replies (no markdown clutter).
 
-## 2. Hardware Constraints & Rules
-- **Target Machine:** HP ProBook 440 G8 — Intel Core i7 (11th Gen), 16GB RAM, no dedicated GPU.
-- **Rule #1 (The RAM Ceiling):** Max 16GB RAM available. Memory management is critical. The LLM and TTS must leave enough headroom for the OS and other modules.
-- **Rule #2 (CPU Only):** No GPU acceleration available. All inference (LLM, STT, TTS, Wake Word) runs on the CPU. AVX2/AVX-512 optimizations should be prioritized.
-- **Rule #3 (Pragmatic Processing):** While local execution is preferred for privacy, the system is allowed to use free, low-latency Cloud APIs (like Groq for STT) to bypass the lack of a GPU and ensure a completely smooth user experience.
+## 2. Hardware Constraints & Design Principles
+- **Target Baseline:** Windows 11 laptop, CPU-only or modest RAM (`<= 16GB`).
+- **Config Validation & Root Anchoring:** `utils/config.py` validates `config/settings.yaml` via Pydantic (`TanviConfig`), supports `GEMINI_API_KEY` / `GROQ_API_KEY` / `TAVILY_API_KEY` env overrides, and anchors all project/protected paths to `PROJECT_ROOT` (`Path(__file__).resolve()`), never `os.getcwd()`.
 
 ## 3. Tech Stack
-| Component | Library/Tool | Notes |
+| Component | Module | Notes |
 | :--- | :--- | :--- |
-| **Activation** | `modules/hotkey.py` | Wispr Flow-style Hold-to-Talk (`Ctrl + Alt`). Eliminates false wakeups & cutoffs. |
-| **Wake Word** | `openWakeWord` | Optional hands-free "Hey TANVI" model (fallback/hybrid mode). |
-| **Speech-to-Text** | `Groq API` | `whisper-large-v3-turbo`. Cloud API used for instant dictation. |
-| **LLM / Brain** | `Google Gemini API` | `gemini-3.5-flash-lite`. Frontier-level intelligence, streaming tokens, with local Ollama fallback. |
-| **Text-to-Speech**| `modules/tts.py` | Ultra-realistic voices via Edge-TTS (`en-US-AvaNeural`, `en-IN-NeerjaExpressiveNeural`). 100% free, zero credit card, zero cloud billing. |
-| **Web Search** | `modules/internet.py` | Multi-strategy search: Google News RSS (real-time timestamped news from Google, free, no keys needed), Tavily AI Search (optional AI-synthesized answer mode), and DuckDuckGo fallback. |
-| **Vision / Eyes** | `modules/vision.py` | Real-time desktop screen capture via Win32 `OpenInputDesktop` & `Pillow` streamed directly to Gemini 3.5 Flash Lite multimodal vision. |
-| **Audio I/O** | `sounddevice` / `wave` | Microphone and speaker control in Python. |
-| **Memory** | `sqlite-vec` / `fastembed` | Phase 2 vector database for RAG (Retrieval-Augmented Generation). |
+| **Activation & Panic** | `modules/hotkey.py` | Hold-to-Talk (`Ctrl+Alt`) + Double-`Esc` `PanicMonitor` emergency stop |
+| **Wake Word** | `modules/wake_word.py` | Optional `openWakeWord` `.onnx` models |
+| **Speech-to-Text** | `modules/stt.py` | Always-open rolling ring buffer + Groq Whisper + local `faster-whisper` fallback |
+| **LLM / Brain** | `modules/llm.py` | Google Gemini + Ollama (`qwen2.5:3b`) fallback with native JSON-schema function calling |
+| **Text-to-Speech** | `modules/tts.py` | Pipelined synthesis/playback via Edge-TTS (optional GCP TTS), sentence chunking, `<5ms` interrupt |
+| **HUD Overlay** | `modules/hud.py` | Non-activating `tkinter` status pill + click-through target highlight overlay |
+| **Action Registry & Safety** | `modules/action_registry.py`, `modules/safety_judge.py` | Single `@action` registry, fail-closed `SafetyJudge`, taint tracking, dry-run mode |
+| **Desktop Hands** | `modules/hands_pkg/` (`apps`, `input_ctrl`, `files`, `documents`, `messaging`, `system`) | Domain-split Win32 + Windows UIA (`modules/uia_controller.py`) + Local Vision (`modules/local_vision.py`) |
+| **Documents & OCR** | `modules/hands_pkg/files.py`, `documents.py` | `PyMuPDF` + `RapidOCR` scanned PDF fallback + `python-docx` reports |
+| **Memory** | `modules/memory.py` | `sqlite-vec` + `FastEmbed` (`BAAI/bge-small-en-v1.5`) with contradiction replacement & forget |
+| **Logging** | `utils/logger.py` | Console + rotating file logs (`data/logs/tanvi.log`), unified root handler |
 
-*Future Phases Stack:* `PyMuPDF`, `Docling`, `sqlite-vec` + `fastembed`, `uiautomation`, `pywinauto`, `MediaPipe`, `YOLO11-nano`, `KDE Connect`.
+## 4. Architecture & Security Invariants
+1. **Single Turn Engine:** `TanviOrchestrator._run_turn_engine()` in `core/orchestrator.py` drives both voice (`run()`) and headless (`process_text_turn()`) flows identically.
+2. **Fail-Closed Gate:** Unregistered tools, shells/arguments (`open_app: powershell | ...`), dangerous file extensions (`.exe`, `.bat`, `.lnk`), fuzzy file opens, dangerous hotkeys (`win+r`, `ctrl+enter`), and high-risk UI clicks require confirmation.
+3. **Taint Propagation:** Any turn ingesting external files, web results, or screenshots marks the turn tainted so state-changing actions (including follow-up actions after `read_file`) require explicit user approval.
+4. **Expiring Strict Permissions:** Pending permissions expire after `permission_ttl_seconds` (45s), require short pure confirmations, restrict folder rewrites strictly to write actions, and verify WhatsApp window/recipient via UIA before sending.
 
-## 4. Architecture
-TANVI operates on an **Event-Driven State Machine** within `core/orchestrator.py`:
-1. **READY:** Waits for user trigger. In default `push_to_talk` mode, monitors `Ctrl + Alt` (zero-CPU poll via Win32 API).
-2. **RECORDING (Hold-to-Talk):** User holds `Ctrl + Alt`. TANVI plays an instant soft chirp (660->880Hz) to signal ears are open. Buffers mic audio continuously for as long as keys are held. Users can pause, think, or breathe without getting cut off.
-3. **TRANSCRIBING:** On key release, plays a soft stop chirp (880->440Hz), stops mic, appends a 150ms trailing buffer to avoid clipped consonants, and POSTs audio to Groq Whisper for ~250ms transcription.
-4. **AGENTIC LOOP:** Passes prompt to Ollama (`qwen2.5:3b`) with relevant long-term memory context. Streams tokens. Executes tools (`<SEARCH>`, `<MEMORY>`) if needed.
-5. **SPEAKING:** Non-tool text is synthesized via `Kokoro TTS` (INT8) in a background thread queue, providing gapless playback. Returns to READY.
-
-## 5. Current State & Progress
-**Active Phase:** Voice UX & Reliability Refinements
-**Current Status:** Replaced error-prone acoustic wake words with a Wispr Flow-style Hold-to-Talk activation system (`Ctrl + Alt`). False triggers are reduced to 0% and mid-sentence cutoffs are eliminated. All core systems (Groq STT, `qwen2.5:3b`, Kokoro INT8, SQLite-vec Memory, Web Search) pass all unit and integration tests.
-
-**Completed:**
-- [x] Push-to-Talk / Hold-to-Talk engine (`modules/hotkey.py`) with zero-latency audio chimes and Win32 key polling.
-- [x] Push-to-Talk stream recording with trailing consonant post-roll (`modules/stt.py`).
-- [x] Orchestrator integration supporting `push_to_talk`, `wake_word`, and `hybrid` modes.
-- [x] Brain upgrade to Google Gemini Cloud API (`gemini-3.5-flash-lite`) with local Ollama fallback.
-- [x] Web Search overhaul: Real-time Google News RSS + Tavily AI search mode + strict anti-hallucination grounding prompt.
-- [x] Text-to-Speech upgrade to high-fidelity Edge-TTS (`en-US-AvaNeural`) with ₹0 budget (no GCP billing or credit cards needed).
-- [x] Long-Term Memory (Phase 2): `sqlite-vec` + `fastembed` with temporal timestamps.
-- [x] Published project to GitHub: [https://github.com/Chaitanya-go/T.A.N.V.I.git](https://github.com/Chaitanya-go/T.A.N.V.I.git) with protected API keys and clean documentation.
-- [x] Screen Vision (Phase 3): Multimodal screen capture (`modules/vision.py`) enabling TANVI to see, explain, and debug whatever is on your desktop in real-time.
-
-**Pending (Phase 3 - Desktop, Control & Voice):**
-- [ ] System Control (`modules/system_control.py`): Replace fragile pixel-clicking with `uiautomation` and `pywin32` for robust Windows OS interactions.
-- [ ] Document Reader (`modules/documents.py`): Implement `PyMuPDF` and `Docling` for parsing PDFs and Word documents into Markdown.
-- [ ] Custom Voice Clone: RVC pipeline for `Tanvi_200e_2000s.pth`.
-- [ ] Mobile Integration: Script KDE Connect CLI for notifications and clipboard sync.
-
-## 6. Directory Structure
-```text
-T.A.N.V.I/
-├── config/settings.yaml
-├── core/orchestrator.py
-├── modules/ (wake_word.py, stt.py, llm.py, tts.py)
-├── utils/ (audio.py, logger.py)
-├── models/ (hey_tanvi.onnx, etc.)
-├── Project.md (This file)
-├── requirements.txt
-└── main.py
-```
+## 5. Completed Milestones
+- [x] Hold-to-Talk + rolling pre-roll mic ring buffer & chime suppression
+- [x] Pipelined Edge-TTS synthesis/playback & thread-safe state locking
+- [x] Unified turn engine + native JSON-schema function calling (Gemini & Ollama)
+- [x] Modular `hands_pkg` split + `@action` single source-of-truth registry
+- [x] Windows UI Automation (`uia_controller.py`) + `PyMuPDF` / `RapidOCR` document extraction
+- [x] Wispr-style floating HUD pill (`hud.py`), Double-`Esc` `PanicMonitor`, `SafetyJudge`, Dry-Run preview
+- [x] Security hardening (taint tracking, permission TTL/strict matching, launcher/extension/hotkey gating, WhatsApp UIA verify, protected `write_file` & `PROJECT_ROOT` anchoring)
+- [x] Unified `tests/` suite (`pytest -m "not live"`) + Windows GitHub Actions CI

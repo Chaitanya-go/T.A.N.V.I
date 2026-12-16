@@ -23,7 +23,11 @@ import psutil
 
 try:
     import comtypes.client
-    import comtypes.gen.UIAutomationClient as uia_client
+    try:
+        import comtypes.gen.UIAutomationClient as uia_client
+    except ImportError:
+        comtypes.client.GetModule("UIAutomationCore.dll")
+        import comtypes.gen.UIAutomationClient as uia_client
     HAS_COM_UIA = True
 except Exception:
     HAS_COM_UIA = False
