@@ -171,30 +171,43 @@ class LLMClient:
 
     def chat_stream(
         self,
-        user_text: str,
+        user_text: Optional[str],
         image_bytes: bytes = None,
         tools: Optional[List[Dict[str, Any]]] = None,
     ) -> Generator[str, None, None]:
         """
         Streams response tokens from the active LLM provider.
-        When `tools` (JSON schema list) are supplied, native function calls are captured
-        into `self.last_tool_calls`.
+        When `user_text` is None (after structured tool responses were recorded), continues directly.
         """
         self.last_tool_calls = []
-        self._save_to_persistent_log("user", user_text)
-        msg_entry: Dict[str, Any] = {"role": "user", "content": user_text}
-        if image_bytes:
-            msg_entry["image_bytes"] = image_bytes
-            logger.info(f"User: {user_text} [Attached Screen Image: {len(image_bytes)/1024:.1f} KB]")
-        else:
-            logger.info(f"User: {user_text}")
-
-        self.history.append(msg_entry)
+        self.last_gemini_parts = []
+        if user_text is not None:
+            self._save_to_persistent_log("user", user_text)
+            msg_entry: Dict[str, Any] = {"role": "user", "content": user_text}
+            if image_bytes:
+                msg_entry["image_bytes"] = image_bytes
+                logger.info(f"User: {user_text} [Attached Screen Image: {len(image_bytes)/1024:.1f} KB]")
+            else:
+                logger.info(f"User: {user_text}")
+            self.history.append(msg_entry)
 
         if self.provider == "gemini":
             yield from self._chat_stream_gemini(tools=tools)
         else:
             yield from self._chat_stream_ollama(model_override=self.model, tools=tools)
+
+    def record_tool_results(self, tool_results: List[Dict[str, Any]]):
+        """Appends structured function/tool response messages to history (never fake System Note text)."""
+        if not tool_results:
+            return
+        self.history.append({
+            "role": "tool",
+            "content": "",
+            "tool_responses": [
+                {"name": str(tr["name"]), "output": str(tr.get("output", ""))}
+                for tr in tool_results
+            ],
+        })
 
     @staticmethod
     def _to_gemini_tools(tools: Optional[List[Dict[str, Any]]]):
@@ -227,18 +240,64 @@ class LLMClient:
             for t in tools
         ]
 
+    def _build_gemini_contents(self):
+        contents = []
+        for msg in self.history[1:]:
+            if msg["role"] == "tool" and msg.get("tool_responses"):
+                fn_parts = [
+                    types.Part.from_function_response(
+                        name=tr["name"],
+                        response={"result": tr.get("output", "")},
+                    )
+                    for tr in msg["tool_responses"]
+                ]
+                contents.append(types.Content(role="user", parts=fn_parts))
+                continue
+
+            role = "model" if msg["role"] == "assistant" else "user"
+            if msg.get("gemini_parts"):
+                contents.append(types.Content(role=role, parts=list(msg["gemini_parts"])))
+                continue
+
+            parts = []
+            if msg.get("image_bytes"):
+                parts.append(types.Part.from_bytes(data=msg["image_bytes"], mime_type="image/jpeg"))
+            content_text = msg.get("content") or ""
+            if content_text:
+                parts.append(types.Part.from_text(text=content_text))
+            if msg.get("tool_calls"):
+                for tc in msg["tool_calls"]:
+                    parts.append(types.Part.from_function_call(name=tc["name"], args=tc.get("args") or {}))
+            if parts:
+                contents.append(types.Content(role=role, parts=parts))
+        return contents
+
+    def _build_ollama_messages(self):
+        msgs = []
+        for m in self.history:
+            if m["role"] == "tool" and m.get("tool_responses"):
+                for tr in m["tool_responses"]:
+                    msgs.append({
+                        "role": "tool",
+                        "content": json.dumps({"name": tr["name"], "result": tr.get("output", "")}, ensure_ascii=False),
+                    })
+                continue
+            entry: Dict[str, Any] = {"role": m["role"], "content": m.get("content", "")}
+            if m.get("tool_calls"):
+                entry["tool_calls"] = [
+                    {
+                        "type": "function",
+                        "function": {"name": tc["name"], "arguments": tc.get("args") or {}},
+                    }
+                    for tc in m["tool_calls"]
+                ]
+            msgs.append(entry)
+        return msgs
+
     def _chat_stream_gemini(self, tools: Optional[List[Dict[str, Any]]] = None) -> Generator[str, None, None]:
         try:
             system_instruction = self.history[0]["content"] if self.history else self.system_prompt
-            contents = []
-            for msg in self.history[1:]:
-                role = "model" if msg["role"] == "assistant" else "user"
-                content_text = msg.get("content") or ""
-                parts = []
-                if msg.get("image_bytes"):
-                    parts.append(types.Part.from_bytes(data=msg["image_bytes"], mime_type="image/jpeg"))
-                parts.append(types.Part.from_text(text=content_text))
-                contents.append(types.Content(role=role, parts=parts))
+            contents = self._build_gemini_contents()
 
             config_kwargs: Dict[str, Any] = {
                 "system_instruction": system_instruction,
@@ -257,10 +316,24 @@ class LLMClient:
             )
 
             full_response = ""
+            captured_parts = []
             try:
                 for chunk in stream:
-                    fcalls = getattr(chunk, "function_calls", None)
-                    if fcalls:
+                    cands = getattr(chunk, "candidates", None) or []
+                    for cand in cands:
+                        c_content = getattr(cand, "content", None)
+                        c_parts = getattr(c_content, "parts", None) or []
+                        for p in c_parts:
+                            captured_parts.append(p)
+                            fc = getattr(p, "function_call", None)
+                            if fc:
+                                self.last_tool_calls.append({
+                                    "name": getattr(fc, "name", ""),
+                                    "args": dict(getattr(fc, "args", {}) or {}),
+                                })
+                    # Fallback if chunk exposes top-level function_calls without candidate parts
+                    if not cands:
+                        fcalls = getattr(chunk, "function_calls", None) or []
                         for fc in fcalls:
                             self.last_tool_calls.append({
                                 "name": getattr(fc, "name", ""),
@@ -271,13 +344,17 @@ class LLMClient:
                         full_response += content
                         yield content
             finally:
-                logged_reply = full_response.strip() or (
-                    f"[tool_calls: {json.dumps(self.last_tool_calls)}]" if self.last_tool_calls else ""
-                )
-                if logged_reply:
-                    self.history.append({"role": "assistant", "content": logged_reply})
-                    logger.info(f"TANVI (Gemini): {logged_reply}")
-                    self._save_to_persistent_log("assistant", logged_reply)
+                self.last_gemini_parts = captured_parts
+                if full_response.strip() or self.last_tool_calls or captured_parts:
+                    self.history.append({
+                        "role": "assistant",
+                        "content": full_response,
+                        "tool_calls": list(self.last_tool_calls) if self.last_tool_calls else None,
+                        "gemini_parts": captured_parts if captured_parts else None,
+                    })
+                    log_summary = full_response.strip() or f"<function_calls: {[tc['name'] for tc in self.last_tool_calls]}>"
+                    logger.info(f"TANVI (Gemini): {log_summary}")
+                    self._save_to_persistent_log("assistant", log_summary)
 
                 for m in self.history:
                     if "image_bytes" in m:
@@ -301,10 +378,7 @@ class LLMClient:
         tools: Optional[List[Dict[str, Any]]] = None,
     ) -> Generator[str, None, None]:
         try:
-            clean_msgs = [
-                {"role": m["role"], "content": m.get("content", "")}
-                for m in self.history
-            ]
+            clean_msgs = self._build_ollama_messages()
             chat_kwargs: Dict[str, Any] = {
                 "model": model_override,
                 "messages": clean_msgs,
@@ -340,13 +414,15 @@ class LLMClient:
                         full_response += content
                         yield content
             finally:
-                logged_reply = full_response.strip() or (
-                    f"[tool_calls: {json.dumps(self.last_tool_calls)}]" if self.last_tool_calls else ""
-                )
-                if logged_reply:
-                    self.history.append({"role": "assistant", "content": logged_reply})
-                    logger.info(f"TANVI (Ollama): {logged_reply}")
-                    self._save_to_persistent_log("assistant", logged_reply)
+                if full_response.strip() or self.last_tool_calls:
+                    self.history.append({
+                        "role": "assistant",
+                        "content": full_response,
+                        "tool_calls": list(self.last_tool_calls) if self.last_tool_calls else None,
+                    })
+                    log_summary = full_response.strip() or f"<function_calls: {[tc['name'] for tc in self.last_tool_calls]}>"
+                    logger.info(f"TANVI (Ollama): {log_summary}")
+                    self._save_to_persistent_log("assistant", log_summary)
                 self._prune_history()
 
         except Exception as e:

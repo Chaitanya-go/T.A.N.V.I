@@ -346,6 +346,58 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         self.assertIn("list_files: .", out["actions"])
         self.assertIn("workspace", out["speech"])
 
+    def test_structured_tool_history_preserves_parts_and_cleans_up(self):
+        from modules.action_registry import ActionSpec
+        from modules.llm import LLMClient
+
+        # 1. ActionSpec.requires_confirmation is enforced automatically by SafetyJudge for non-self-gated actions
+        custom_spec = ActionSpec(
+            name="custom_dangerous_sync",
+            handler_name="custom_dangerous_sync",
+            risk="medium",
+            read_only=False,
+            requires_confirmation=True,
+        )
+        GLOBAL_ACTION_REGISTRY.register(custom_spec)
+        try:
+            verdict = SafetyJudge().evaluate("custom_dangerous_sync: all")
+            self.assertTrue(verdict["requires_permission"])
+        finally:
+            GLOBAL_ACTION_REGISTRY._specs.pop("custom_dangerous_sync", None)
+            GLOBAL_ACTION_REGISTRY._alias_map.pop("custom_dangerous_sync", None)
+
+        # 2. LLMClient stores structured tool_calls & tool_responses (zero "[tool_calls: ...]" text) and cleanup removes them
+        from google.genai import types as genai_types
+        client = LLMClient(model_name="qwen2.5:3b", system_prompt="sys", provider="ollama", persist_chat_history=False)
+        sig_part = genai_types.Part(
+            function_call=genai_types.FunctionCall(name="list_files", args={"param": "Downloads"}),
+            thought_signature=b"SIG123",
+        )
+
+        client.history.append({"role": "user", "content": "list downloads"})
+        client.history.append({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"name": "list_files", "args": {"param": "Downloads"}}],
+            "gemini_parts": [sig_part],
+        })
+        client.record_tool_results([{"name": "list_files", "output": "file1.pdf"}])
+        client.history.append({"role": "assistant", "content": "You have file1.pdf."})
+
+        built_gemini = client._build_gemini_contents()
+        self.assertEqual(built_gemini[1].parts[0].thought_signature, b"SIG123")
+        self.assertEqual(built_gemini[2].parts[0].function_response.name, "list_files")
+
+        built_ollama = client._build_ollama_messages()
+        self.assertEqual(built_ollama[2]["tool_calls"][0]["function"]["name"], "list_files")
+        self.assertEqual(built_ollama[3]["role"], "tool")
+
+        orch = _make_orchestrator()
+        orch.llm = client
+        orch._cleanup_history()
+        self.assertEqual(len(client.history), 3)  # system + user + final assistant answer
+        self.assertEqual(client.history[-1]["content"], "You have file1.pdf.")
+
     def test_tts_chunking_no_silent_truncation(self):
         long_text = ("This is sentence number one. " * 20).strip()
         chunks = split_speech_chunks(long_text, max_len=320)

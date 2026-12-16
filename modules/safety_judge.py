@@ -27,6 +27,12 @@ from utils.logger import get_logger
 
 logger = get_logger("SafetyJudge")
 
+# Actions whose own handlers run pre-checks (e.g. Safety Shield, overwrite prompt, UIA draft)
+# before returning requires_permission=True; other @action(requires_confirmation=True) actions
+# are blocked directly here in SafetyJudge.
+SELF_GATED_CONFIRMATION_ACTIONS = {
+    "read_file", "write_file", "delete_file", "run_command", "whatsapp_draft", "type_enter"
+}
 # Actions that exfiltrate data, spawn programs/files/URLs, or modify disk/messages
 TAINT_SENSITIVE_ACTIONS = {
     "whatsapp_draft", "whatsapp_open", "draft_email", "type_enter",
@@ -158,10 +164,21 @@ class SafetyJudge:
                             "param": param,
                         }
 
-        # 5. Compute explicit risk from ActionSpec (with sleep escalation)
+        # 5. Compute explicit risk from ActionSpec and enforce spec.requires_confirmation
         risk = spec.risk
         if canonical == "desktop" and param_lower in ("sleep", "suspend", "sleep_pc"):
             risk = "high"
+
+        if spec.requires_confirmation and canonical not in SELF_GATED_CONFIRMATION_ACTIONS and not confirmed:
+            logger.warning(f"🛡️ SafetyJudge gated '{canonical}' per ActionSpec.requires_confirmation.")
+            return {
+                "risk": "high",
+                "requires_permission": True,
+                "dry_run_block": self.dry_run,
+                "reason": f"Action '{canonical}' requires explicit user confirmation.",
+                "action_type": act,
+                "param": param,
+            }
 
         # 6. Scoped taint check: under untrusted content, require confirmation ONLY for
         # irreversible / external / launch / exfiltrating actions (not local click/scroll/type)
