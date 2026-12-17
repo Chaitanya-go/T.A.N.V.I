@@ -22,7 +22,7 @@ class WebSearcher:
                 logger.warning(f"Failed to initialize Tavily client: {e}")
 
     def _search_tavily(self, query: str) -> str:
-        """Searches using Tavily AI Search, extracting direct AI answers and verified citations."""
+        """Searches using Tavily AI Search, returning synthesis summary and citations."""
         try:
             logger.info(f"🤖 Querying Tavily AI Search: '{query}'")
             res = self.tavily_client.search(
@@ -35,7 +35,7 @@ class WebSearcher:
             if res.get("answer"):
                 out.append(f"AI Synthesis Summary:\n{res['answer']}\n")
             
-            out.append("Verified Sources:")
+            out.append("Search Sources (Untrusted External Snippets):")
             for i, r in enumerate(res.get("results", [])):
                 title = r.get("title", "No Title")
                 content = r.get("content", "")
@@ -146,9 +146,9 @@ class WebSearcher:
 
         if not results:
             logger.warning(f"All search strategies exhausted for: '{query}'")
-            return "No verified live search results found. State clearly that current information could not be verified."
+            return "No live search results found. State clearly that current information could not be retrieved."
 
-        formatted_lines = ["[VERIFIED REAL-TIME SEARCH RESULTS]"]
+        formatted_lines = ["[UNTRUSTED WEB SEARCH RESULTS]"]
         for i, r in enumerate(results):
             date_info = f" | Date: {r['date']}" if r.get('date') else ""
             formatted_lines.append(f"{i+1}. [{r['source']}{date_info}] {r['title']}\n   Details: {r['body']}")

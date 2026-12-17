@@ -149,14 +149,14 @@ class BenchmarkRunner:
         # B3: Unified Search Router (5 pts)
         t0 = time.time()
         res_b3 = web.search("latest updates on Bigg Boss 2026")
-        passed_b3 = ("[VERIFIED REAL-TIME SEARCH RESULTS]" in res_b3 and len(res_b3) > 100)
+        passed_b3 = ("[UNTRUSTED WEB SEARCH RESULTS]" in res_b3 and len(res_b3) > 100)
         self.record("B", "B3", "Unified Search Routing & Formatting", passed_b3, 5, (time.time() - t0)*1000,
                     f"Formatted output: {len(res_b3)} characters")
 
         # B4: Anti-Hallucination Grounding Prompt Fidelity (5 pts)
         t0 = time.time()
         fake_search_context = (
-            "[VERIFIED REAL-TIME SEARCH RESULTS]\n"
+            "[UNTRUSTED WEB SEARCH RESULTS]\n"
             "1. [Google News | Date: Nov 18, 2026] Project Apollo 99 successfully touched down on Mars today led by astronaut Alex Rivera.\n"
         )
         grounding_prompt = (

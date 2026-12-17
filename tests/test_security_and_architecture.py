@@ -597,6 +597,16 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         self.assertEqual("".join(tokens_init), "Fallback Ollama reply")
         client._chat_stream_ollama.assert_called_once()
 
+    def test_web_search_does_not_claim_verified(self):
+        from tanvi.knowledge.internet import WebSearcher
+
+        ws = WebSearcher(tavily_api_key="")
+        ws._search_duckduckgo = lambda q: [{"source": "DuckDuckGo", "date": "", "title": "Headline", "body": "Snippet"}]
+        ws._search_google_news = lambda q: []
+        out = ws.search("latest news")
+        self.assertIn("UNTRUSTED", out.upper())
+        self.assertNotIn("VERIFIED", out.upper())
+
 
 if __name__ == "__main__":
     unittest.main()
