@@ -607,6 +607,20 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         self.assertIn("UNTRUSTED", out.upper())
         self.assertNotIn("VERIFIED", out.upper())
 
+    def test_panic_resets_all_pending_permission_fields(self):
+        orch = _make_orchestrator()
+        orch._set_pending_permission(
+            {"action_type": "delete_file", "target": "a.txt", "param": "a.txt"},
+            user_goal="delete a",
+            remaining_actions=["click: 10, 10"],
+            tainted=True,
+        )
+        orch._on_panic()
+        self.assertIsNone(orch.pending_permission)
+        self.assertEqual(orch.pending_user_goal, "")
+        self.assertEqual(orch.pending_remaining_actions, [])
+        self.assertFalse(orch.pending_tainted)
+
 
 if __name__ == "__main__":
     unittest.main()

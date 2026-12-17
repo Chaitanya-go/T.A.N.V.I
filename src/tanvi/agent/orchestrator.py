@@ -127,8 +127,7 @@ class TanviOrchestrator:
         self.safety_judge = SafetyJudge(dry_run=self.config.dry_run)
         self.panic_monitor = PanicMonitor(on_panic=self._on_panic)
 
-        self.pending_permission = None
-        self.pending_user_goal = ""
+        self._clear_pending_permission()
         self.hands = DesktopController(
             notify_callback=self._on_timer_alert,
             local_vision=self.local_vision,
@@ -147,11 +146,16 @@ class TanviOrchestrator:
     def _get_tool_schemas() -> List[dict]:
         return GLOBAL_ACTION_REGISTRY.to_tool_declarations() + build_builtin_orchestrator_tools()
 
+    def _clear_pending_permission(self):
+        self.pending_permission = None
+        self.pending_user_goal = ""
+        self.pending_remaining_actions = []
+        self.pending_tainted = False
+
     def _on_panic(self):
         """Hardware Double-Esc panic handler: abort speech & active actions."""
         logger.warning("🛑 HARDWARE PANIC (Double-Esc): Aborting active T.A.N.V.I. execution!")
-        self.pending_permission = None
-        self.pending_user_goal = ""
+        self._clear_pending_permission()
         tts = getattr(self, "tts", None)
         if tts:
             try:
@@ -223,10 +227,7 @@ class TanviOrchestrator:
         created_at = self.pending_permission.get("created_at")
         if created_at is not None and (time.monotonic() - created_at) > ttl:
             logger.info(f"⏱️ Pending permission expired after {ttl:.0f}s; clearing.")
-            self.pending_permission = None
-            self.pending_user_goal = ""
-            self.pending_remaining_actions = []
-            self.pending_tainted = False
+            self._clear_pending_permission()
             return False
 
         resp_type = self._check_permission_response(
@@ -238,10 +239,7 @@ class TanviOrchestrator:
             user_goal = getattr(self, "pending_user_goal", "") or ""
             remaining = list(getattr(self, "pending_remaining_actions", []) or [])
             perm_tainted = bool(getattr(self, "pending_tainted", False))
-            self.pending_permission = None
-            self.pending_user_goal = ""
-            self.pending_remaining_actions = []
-            self.pending_tainted = False
+            self._clear_pending_permission()
             param = perm.get("param", "")
             act_type = (perm.get("action_type") or "").lower()
             clean_lower = user_text.lower()
@@ -329,10 +327,7 @@ class TanviOrchestrator:
 
         elif resp_type == "negative":
             perm = self.pending_permission
-            self.pending_permission = None
-            self.pending_user_goal = ""
-            self.pending_remaining_actions = []
-            self.pending_tainted = False
+            self._clear_pending_permission()
             logger.info(f"🛡️ User DENIED permission for {perm.get('action_type')} on '{perm.get('target')}'")
             if perm.get("target") == "send_message":
                 say("Understood, message cancelled. I haven't sent it.")
@@ -342,10 +337,7 @@ class TanviOrchestrator:
 
         # Any unrelated utterance cancels the stale pending permission so it never stays armed
         logger.info("🛡️ Unrelated query received; clearing stale pending permission.")
-        self.pending_permission = None
-        self.pending_user_goal = ""
-        self.pending_remaining_actions = []
-        self.pending_tainted = False
+        self._clear_pending_permission()
         return False
 
     # ------------------------------------------------------------------
@@ -936,6 +928,28 @@ class TanviOrchestrator:
         logger.info("[STATE: TRANSCRIBING] Transcribing speech...")
         return self.stt.transcribe(audio)
 
+    def _capture_barge_in_prompt(self) -> Optional[str]:
+        """Interrupts active TTS, captures push-to-talk speech, and returns a follow-up prompt (None to stop loop)."""
+        int_data = self.tts.interrupt()
+        self.hotkey.play_start_chime()
+        if hasattr(self.stt, "mark_chime_played"):
+            self.stt.mark_chime_played()
+        audio = self.stt.record_push_to_talk(self.hotkey.is_pressed)
+        self.hotkey.play_stop_chime()
+        user_interruption = self.stt.transcribe(audio) if len(audio) > 0 else ""
+        self.tts.reset_turn_tracking()
+        if not user_interruption.strip() or self._execute_pending_permission(user_interruption):
+            return None
+        spoken_summary = " ".join(int_data.get("spoken", []))
+        unspoken_summary = " ".join(int_data.get("unspoken_remaining", []))
+        return (
+            f"[USER MID-SPEECH INTERRUPTION]\n"
+            f"Spoken: \"\"\"{spoken_summary}\"\"\"\n"
+            f"Unspoken: \"\"\"{unspoken_summary}\"\"\"\n"
+            f"User interruption: \"{user_interruption}\"\n"
+            f"Address their interruption directly without restarting."
+        )
+
     def run(self):
         """Main voice loop delegating turn execution to _run_turn_engine."""
         hud = getattr(self, "hud", None)
@@ -992,27 +1006,10 @@ class TanviOrchestrator:
                         break
 
                     if outcome["status"] == "interrupted":
-                        int_data = self.tts.interrupt()
-                        self.hotkey.play_start_chime()
-                        if hasattr(self.stt, "mark_chime_played"):
-                            self.stt.mark_chime_played()
-                        audio = self.stt.record_push_to_talk(self.hotkey.is_pressed)
-                        self.hotkey.play_stop_chime()
-                        user_interruption = self.stt.transcribe(audio) if len(audio) > 0 else ""
-                        self.tts.reset_turn_tracking()
-                        if not user_interruption.strip():
+                        next_prompt = self._capture_barge_in_prompt()
+                        if next_prompt is None:
                             break
-                        if self._execute_pending_permission(user_interruption):
-                            break
-                        spoken_summary = " ".join(int_data.get("spoken", []))
-                        unspoken_summary = " ".join(int_data.get("unspoken_remaining", []))
-                        current_prompt = (
-                            f"[USER MID-SPEECH INTERRUPTION]\n"
-                            f"Spoken: \"\"\"{spoken_summary}\"\"\"\n"
-                            f"Unspoken: \"\"\"{unspoken_summary}\"\"\"\n"
-                            f"User interruption: \"{user_interruption}\"\n"
-                            f"Address their interruption directly without restarting."
-                        )
+                        current_prompt = next_prompt
                         skip_perm = True
                         continue
 
@@ -1036,26 +1033,9 @@ class TanviOrchestrator:
                         break
 
                     if barge_in:
-                        int_data = self.tts.interrupt()
-                        self.hotkey.play_start_chime()
-                        if hasattr(self.stt, "mark_chime_played"):
-                            self.stt.mark_chime_played()
-                        audio = self.stt.record_push_to_talk(self.hotkey.is_pressed)
-                        self.hotkey.play_stop_chime()
-                        user_interruption = self.stt.transcribe(audio) if len(audio) > 0 else ""
-                        self.tts.reset_turn_tracking()
-                        if user_interruption.strip():
-                            if self._execute_pending_permission(user_interruption):
-                                break
-                            spoken_summary = " ".join(int_data.get("spoken", []))
-                            unspoken_summary = " ".join(int_data.get("unspoken_remaining", []))
-                            current_prompt = (
-                                f"[USER MID-SPEECH INTERRUPTION]\n"
-                                f"Spoken: \"\"\"{spoken_summary}\"\"\"\n"
-                                f"Unspoken: \"\"\"{unspoken_summary}\"\"\"\n"
-                                f"User interruption: \"{user_interruption}\"\n"
-                                f"Address their interruption directly without restarting."
-                            )
+                        next_prompt = self._capture_barge_in_prompt()
+                        if next_prompt is not None:
+                            current_prompt = next_prompt
                             skip_perm = True
                             continue
                     break
