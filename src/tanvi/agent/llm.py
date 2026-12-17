@@ -305,6 +305,10 @@ class LLMClient:
         return msgs
 
     def _chat_stream_gemini(self, tools: Optional[List[Dict[str, Any]]] = None) -> Generator[str, None, None]:
+        # Defined before `try` so the error handler can always tell "nothing streamed yet"
+        # (safe to fall back to Ollama) from "Gemini dropped mid-answer" (must not splice).
+        full_response = ""
+        captured_parts = []
         try:
             system_instruction = self.history[0]["content"] if self.history else self.system_prompt
             contents = self._build_gemini_contents()
@@ -325,8 +329,6 @@ class LLMClient:
                 config=config,
             )
 
-            full_response = ""
-            captured_parts = []
             try:
                 for chunk in stream:
                     cands = getattr(chunk, "candidates", None) or []

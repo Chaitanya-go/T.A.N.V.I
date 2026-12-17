@@ -11,7 +11,7 @@ pynput>=1.8.0
 keyboard>=0.13.5
 
 # Cloud AI & Local LLM (Brain)
-google-genai>=1.0.0
+google-genai>=3.4.0  # needs types.FunctionResponsePart (images inside tool responses)
 ollama>=0.4.0
 pydantic>=2.0.0
 

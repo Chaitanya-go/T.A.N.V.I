@@ -597,6 +597,20 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         self.assertEqual("".join(tokens_init), "Fallback Ollama reply")
         client._chat_stream_ollama.assert_called_once()
 
+    def test_gemini_setup_error_before_streaming_falls_back_to_ollama(self):
+        from tanvi.agent.llm import LLMClient
+
+        client = LLMClient(model_name="gemini-3.5-flash-lite", system_prompt="sys", provider="gemini", api_key="", persist_chat_history=False)
+        client.provider = "gemini"
+        client.gemini_client = MagicMock()
+        # e.g. an SDK without FunctionResponsePart fails while building contents, before any request is made
+        client._build_gemini_contents = MagicMock(side_effect=AttributeError("module has no attribute 'FunctionResponsePart'"))
+        client._chat_stream_ollama = MagicMock(return_value=iter(["Fallback Ollama reply"]))
+
+        self.assertEqual("".join(client.chat_stream("hello")), "Fallback Ollama reply")
+        client._chat_stream_ollama.assert_called_once()
+        client.gemini_client.models.generate_content_stream.assert_not_called()
+
     def test_web_search_does_not_claim_verified(self):
         from tanvi.knowledge.internet import WebSearcher
 
