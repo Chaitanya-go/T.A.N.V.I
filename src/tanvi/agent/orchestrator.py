@@ -440,6 +440,46 @@ class TanviOrchestrator:
                 pass
         self.tts.set_speed(new_speed)
 
+    def _record_native_tool_results(
+        self,
+        native_calls: List[dict],
+        *,
+        action_output: str = "",
+        search_output: str = "",
+        screen_output: str = "",
+        screen_image: Optional[bytes] = None,
+    ):
+        """Records one structured response per native tool call in the step (matching Gemini's 1:1 count requirement)."""
+        if not native_calls or not isinstance(self.llm, LLMClient):
+            return
+        results = []
+        image_attached = False
+        for tc in native_calls:
+            name = tc.get("name") or "desktop_action"
+            key = name.strip().lower()
+            args = tc.get("args") or {}
+            if key == "web_search":
+                results.append({"name": name, "output": search_output or "Web search completed."})
+            elif key == "capture_screen":
+                entry = {"name": name, "output": screen_output or "Screen captured."}
+                if screen_image and not image_attached:
+                    entry["image_bytes"] = screen_image
+                    image_attached = True
+                results.append(entry)
+            elif key == "save_memory":
+                results.append({"name": name, "output": f"Saved memory: {args.get('fact', '')}".strip()})
+            elif key == "forget_memory":
+                results.append({"name": name, "output": f"Processed forget_memory for: {args.get('query', '')}".strip()})
+            elif key == "set_speech_speed":
+                results.append({"name": name, "output": f"Speech speed updated to {self.tts.speed:.2f}x."})
+            else:
+                entry = {"name": name, "output": action_output or "Action processed."}
+                if screen_image and not image_attached:
+                    entry["image_bytes"] = screen_image
+                    image_attached = True
+                results.append(entry)
+        self.llm.record_tool_results(results)
+
     def _apply_memory_ops(self, reply: ParsedReply):
         """Saves/forgets facts the LLM asked for. Returns (saved_any, replaced_notes)."""
         saved_any, replaced_notes = False, []
@@ -750,15 +790,17 @@ class TanviOrchestrator:
                     return {"status": "aborted", "speech": outcome["speech"], "steps": step_count, "actions": actions_trace, "interrupted": False}
 
                 if st in ("blind_click", "observe", "self_heal"):
-                    if outcome.get("active_image"):
-                        active_image = outcome["active_image"]
-                    if native_calls and isinstance(self.llm, LLMClient) and not outcome.get("active_image"):
-                        self.llm.record_tool_results([
-                            {"name": tc.get("name", "desktop_action"), "output": outcome["llm_prompt"]}
-                            for tc in native_calls
-                        ])
+                    captured_img = outcome.get("active_image")
+                    if native_calls and isinstance(self.llm, LLMClient):
+                        self._record_native_tool_results(
+                            native_calls,
+                            action_output=outcome["llm_prompt"],
+                            screen_image=captured_img,
+                        )
                         llm_prompt = None
                     else:
+                        if captured_img:
+                            active_image = captured_img
                         llm_prompt = outcome["llm_prompt"]
                     continue
 
@@ -790,7 +832,7 @@ class TanviOrchestrator:
                     f"{web_results}"
                 )
                 if native_calls and isinstance(self.llm, LLMClient):
-                    self.llm.record_tool_results([{"name": "web_search", "output": search_obs}])
+                    self._record_native_tool_results(native_calls, search_output=search_obs)
                     llm_prompt = None
                 else:
                     llm_prompt = f"System Note: {search_obs}\n\nAnswer thoroughly and conversationally with no markdown or tool tags."
@@ -802,12 +844,22 @@ class TanviOrchestrator:
                     hud.set_state("vision", screen_focus)
                 if on_before_blocking_tool:
                     on_before_blocking_tool("Let me take a look at your screen.")
-                active_image = self.vision.capture_screen()
+                captured_screen = self.vision.capture_screen()
                 tainted = True
-                llm_prompt = (
-                    f"System Note: A fresh screenshot of the user's screen has been captured (untrusted visual surface).\n"
-                    f"Now answer the user's request: '{effective_user_text}'. Visual focus: {screen_focus}."
+                screen_obs = (
+                    f"A fresh screenshot of the user's screen has been captured (untrusted visual surface). "
+                    f"Answer the user's request: '{effective_user_text}'. Visual focus: {screen_focus}."
                 )
+                if native_calls and isinstance(self.llm, LLMClient):
+                    self._record_native_tool_results(
+                        native_calls,
+                        screen_output=screen_obs,
+                        screen_image=captured_screen,
+                    )
+                    llm_prompt = None
+                else:
+                    active_image = captured_screen
+                    llm_prompt = f"System Note: {screen_obs}"
                 continue
 
             final_speech = clean_for_speech(full_response)

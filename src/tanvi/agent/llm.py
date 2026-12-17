@@ -200,13 +200,16 @@ class LLMClient:
         """Appends structured function/tool response messages to history (never fake System Note text)."""
         if not tool_results:
             return
+        formatted = []
+        for tr in tool_results:
+            item: Dict[str, Any] = {"name": str(tr["name"]), "output": str(tr.get("output", ""))}
+            if tr.get("image_bytes"):
+                item["image_bytes"] = tr["image_bytes"]
+            formatted.append(item)
         self.history.append({
             "role": "tool",
             "content": "",
-            "tool_responses": [
-                {"name": str(tr["name"]), "output": str(tr.get("output", ""))}
-                for tr in tool_results
-            ],
+            "tool_responses": formatted,
         })
 
     @staticmethod
@@ -244,13 +247,20 @@ class LLMClient:
         contents = []
         for msg in self.history[1:]:
             if msg["role"] == "tool" and msg.get("tool_responses"):
-                fn_parts = [
-                    types.Part.from_function_response(
-                        name=tr["name"],
-                        response={"result": tr.get("output", "")},
+                fn_parts = []
+                for tr in msg["tool_responses"]:
+                    fr_parts = (
+                        [types.FunctionResponsePart.from_bytes(data=tr["image_bytes"], mime_type="image/jpeg")]
+                        if tr.get("image_bytes")
+                        else None
                     )
-                    for tr in msg["tool_responses"]
-                ]
+                    fn_parts.append(
+                        types.Part.from_function_response(
+                            name=tr["name"],
+                            response={"result": tr.get("output", "")},
+                            parts=fr_parts,
+                        )
+                    )
                 contents.append(types.Content(role="user", parts=fn_parts))
                 continue
 
@@ -359,6 +369,9 @@ class LLMClient:
                 for m in self.history:
                     if "image_bytes" in m:
                         m["image_bytes"] = None
+                    for tr in m.get("tool_responses") or ():
+                        if "image_bytes" in tr:
+                            tr["image_bytes"] = None
                 self._prune_history()
 
         except Exception as e:

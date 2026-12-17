@@ -463,6 +463,103 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
             finally:
                 mem.close()
 
+    def test_native_multitool_response_counts_and_screenshot_turns(self):
+        from tanvi.agent.llm import LLMClient
+
+        # 1. Parallel capture_screen + save_memory must record 2 tool responses (with screenshot bytes on capture_screen)
+        orch = _make_orchestrator()
+        orch.vision.is_visual_request = lambda _: False
+        orch.vision.capture_screen = lambda: b"FAKE_JPEG_SCREEN"
+        orch.memory = MagicMock()
+        orch.memory.search_memory.return_value = ""
+        orch.memory.save_memory.return_value = {"saved": True, "replaced": []}
+
+        real_llm = LLMClient(model_name="qwen2.5:3b", system_prompt="sys", provider="ollama", persist_chat_history=False)
+        prompts_seen = []
+
+        def fake_chat_stream(user_text, image_bytes=None, tools=None):
+            prompts_seen.append((user_text, image_bytes))
+            real_llm.last_tool_calls = []
+            real_llm.last_gemini_parts = []
+            if user_text is not None:
+                real_llm.history.append({"role": "user", "content": user_text})
+                calls = [
+                    {"name": "capture_screen", "args": {"focus": "browser"}},
+                    {"name": "save_memory", "args": {"fact": "User checks dashboards"}},
+                ]
+                real_llm.last_tool_calls = calls
+                real_llm.history.append({"role": "assistant", "content": "", "tool_calls": calls})
+                return iter([])
+            yield "Your dashboard is open."
+
+        real_llm.chat_stream = fake_chat_stream
+        orch.llm = real_llm
+        orch.native_tools_enabled = True
+
+        res = orch.process_text_turn("remember I check dashboards and inspect screen")
+        self.assertEqual(res["speech"], "Your dashboard is open.")
+        # Step 2 must pass user_text=None (directly continuing the tool response turn)
+        self.assertEqual(prompts_seen[1][0], None)
+        # Before cleanup runs at end of turn, built Gemini contents after record_tool_results must have 2 function_response parts
+        real_llm.history = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"name": "capture_screen", "args": {"focus": "browser"}},
+                {"name": "save_memory", "args": {"fact": "User checks dashboards"}},
+            ]},
+        ]
+        real_llm.record_tool_results([
+            {"name": "capture_screen", "output": "captured", "image_bytes": b"FAKE_JPEG_SCREEN"},
+            {"name": "save_memory", "output": "Saved memory"},
+        ])
+        built = real_llm._build_gemini_contents()
+        self.assertEqual(len(built[2].parts), 2)
+        self.assertEqual(built[2].parts[0].function_response.name, "capture_screen")
+        self.assertEqual(built[2].parts[0].function_response.parts[0].inline_data.mime_type, "image/jpeg")
+        self.assertEqual(built[2].parts[1].function_response.name, "save_memory")
+
+        # 2. web_search + save_memory records 2 tool responses; blind_click records multimodal response
+        orch.web_searcher = MagicMock()
+        orch.web_searcher.search.return_value = "Result A"
+        recorded_batches = []
+        orig_record = real_llm.record_tool_results
+        def spy_record(batch):
+            recorded_batches.append(batch)
+            orig_record(batch)
+        real_llm.record_tool_results = spy_record
+        real_llm.history = [{"role": "system", "content": "sys"}]
+
+        def search_chat_stream(user_text, image_bytes=None, tools=None):
+            real_llm.last_tool_calls = []
+            if user_text is not None:
+                calls = [
+                    {"name": "web_search", "args": {"query": "weather Pune"}},
+                    {"name": "save_memory", "args": {"fact": "User lives in Pune"}},
+                ]
+                real_llm.last_tool_calls = calls
+                return iter([])
+            yield "It is sunny in Pune."
+
+        real_llm.chat_stream = search_chat_stream
+        res_search = orch.process_text_turn("check Pune weather and remember I live in Pune")
+        self.assertEqual(res_search["speech"], "It is sunny in Pune.")
+        self.assertEqual([b["name"] for b in recorded_batches[-1]], ["web_search", "save_memory"])
+
+        def blind_click_stream(user_text, image_bytes=None, tools=None):
+            real_llm.last_tool_calls = []
+            if user_text is not None:
+                calls = [{"name": "click", "args": {"param": "500, 500"}}]
+                real_llm.last_tool_calls = calls
+                return iter([])
+            yield "I see the button now."
+
+        real_llm.chat_stream = blind_click_stream
+        res_bc = orch.process_text_turn("hit the button")
+        self.assertEqual(res_bc["speech"], "I see the button now.")
+        self.assertEqual(recorded_batches[-1][0]["name"], "click")
+        self.assertEqual(recorded_batches[-1][0].get("image_bytes"), b"FAKE_JPEG_SCREEN")
+
 
 if __name__ == "__main__":
     unittest.main()
