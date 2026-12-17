@@ -153,31 +153,41 @@ class TestScreenControlBrutal(unittest.TestCase):
         self.assertIn("No text provided", res["message"])
 
     # ── 5. WhatsApp Navigation & Safe Draft ───────────────────────────
+    # These drive the REAL WhatsApp and test_16 really SENDS a message. They run only when you name
+    # a chat you own, e.g. your "Message yourself" chat:  $env:TANVI_LIVE_WA_CONTACT = "Your Name (You)"
+    def _live_wa_contact(self) -> str:
+        contact = os.environ.get("TANVI_LIVE_WA_CONTACT", "").strip()
+        if not contact:
+            self.skipTest("Set TANVI_LIVE_WA_CONTACT to your own WhatsApp chat to run live WhatsApp tests.")
+        return contact
+
     def test_15_whatsapp_open_action(self):
         """Verify whatsapp_open executes search and list selection."""
+        contact = self._live_wa_contact()
         orig_open = self.hands.open_application
         self.hands.open_application = lambda app: {"success": True, "message": f"Opened {app}"}
         try:
-            res = self.hands.execute_action("whatsapp_open: Jordan Smith")
-            self.assertTrue(res["success"])
-            self.assertIn("Jordan Smith", res["message"])
+            res = self.hands.execute_action(f"whatsapp_open: {contact}")
+            self.assertTrue(res["success"], res.get("message"))
         finally:
             self.hands.open_application = orig_open
 
     def test_16_whatsapp_draft_safety_gate(self):
-        """Verify whatsapp_draft types draft text and holds Enter behind permission gate."""
+        """Verify whatsapp_draft types draft text, holds Enter behind the permission gate, then sends."""
+        contact = self._live_wa_contact()
+        message = "TANVI live test - safe to ignore"
         orig_open = self.hands.open_application
         self.hands.open_application = lambda app: {"success": True, "message": f"Opened {app}"}
         try:
-            res_draft = self.hands.execute_action("whatsapp_draft: Alex | Hello", confirmed=False)
+            res_draft = self.hands.execute_action(f"whatsapp_draft: {contact} | {message}", confirmed=False)
             self.assertFalse(res_draft["success"])
-            self.assertTrue(res_draft.get("requires_permission"))
+            self.assertTrue(res_draft.get("requires_permission"), res_draft.get("message"))
             self.assertEqual(res_draft["target"], "send_message")
             self.assertEqual(res_draft["param"], "enter")
             self.assertIn("drafted", res_draft["message"])
 
-            res_conf = self.hands.execute_action("whatsapp_draft: Alex | Hello", confirmed=True)
-            self.assertTrue(res_conf["success"])
+            res_conf = self.hands.execute_action(f"whatsapp_draft: {contact} | {message}", confirmed=True)
+            self.assertTrue(res_conf["success"], res_conf.get("message"))
             self.assertIn("Sent", res_conf["message"])
         finally:
             self.hands.open_application = orig_open

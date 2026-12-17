@@ -97,11 +97,17 @@ python main.py
 ### 4. Run Tests
 Offline unit & security regression tests (also run in GitHub Actions on `windows-latest`):
 ```powershell
-python -m pytest -m "not live" -v
+python -m pytest -v
 ```
-Live desktop / Ollama / cloud integration tests (requires active Windows UI / services):
+Plain `pytest` runs only these offline tests (`pytest.ini` adds `-m "not live"`).
+
+Live desktop / Ollama / cloud integration tests move your real mouse and keyboard, so close anything private first:
 ```powershell
 python -m pytest -m live -v
+```
+The live WhatsApp tests are skipped unless you name a chat you own. One of them really sends a message, so use your "Message yourself" chat:
+```powershell
+$env:TANVI_LIVE_WA_CONTACT = "Your Name (You)"; python -m pytest -m live -v
 ```
 
 ---

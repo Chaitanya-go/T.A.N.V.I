@@ -189,15 +189,19 @@ class InputMixin:
         if not res.get("success"):
             return res
 
-        norm_x, norm_y = res["norm_x"], res["norm_y"]
+        # LocalVisionEngine.locate_element returns {"normalized": [x, y], ...} on a 0-1000 scale
+        coords = res.get("normalized")
+        if not coords or len(coords) != 2:
+            return {"success": False, "message": f"Local vision found '{target_description}' but returned no coordinates."}
+        norm_x, norm_y = int(coords[0]), int(coords[1])
         logger.info(f"🎯 Local Vision grounded '{target_description}' at normalized [{norm_x}, {norm_y}]")
 
         with FocusShield(self._user32, restore_cursor=self.multitasking_shield, restore_focus=False):
             click_res = self.click_screen(f"{norm_x}, {norm_y}", preserve_cursor=False)
 
         if click_res.get("success"):
-            click_res["grounded_target"] = target_description
-            click_res["norm_coords"] = (norm_x, norm_y)
+            click_res["target"] = target_description
+            click_res["grounded_coords"] = [norm_x, norm_y]
         return click_res
 
     @action(

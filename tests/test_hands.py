@@ -258,5 +258,29 @@ class TestHandsModule(unittest.TestCase):
         finally:
             self.hands.open_application = orig_open
 
+    def test_17_grounded_click_reads_locate_element_result(self):
+        """grounded_click must use LocalVisionEngine.locate_element's real result shape ('normalized')."""
+        self.hands.local_vision = MagicMock(model_name="moondream")
+        self.hands.local_vision.is_available.return_value = True
+        # Exact shape LocalVisionEngine.locate_element returns on success (no screen_size given)
+        self.hands.local_vision.locate_element.return_value = {
+            "success": True, "found": True, "target": "search bar",
+            "normalized": [320, 500], "pixel": None, "model": "moondream",
+        }
+        with patch("tanvi.perception.vision.ScreenVision.capture_screen", return_value=b"fake_jpeg"):
+            res = self.hands.execute_action("grounded_click: search bar")
+        self.assertTrue(res["success"], res.get("message"))
+        self.assertEqual(res["grounded_coords"], [320, 500])
+        self.assertEqual(res["target"], "search bar")
+
+    def test_18_grounded_click_malformed_result_fails_cleanly(self):
+        """A success result without coordinates must fail with a message, not raise."""
+        self.hands.local_vision = MagicMock(model_name="moondream")
+        self.hands.local_vision.is_available.return_value = True
+        self.hands.local_vision.locate_element.return_value = {"success": True, "found": True}
+        with patch("tanvi.perception.vision.ScreenVision.capture_screen", return_value=b"fake_jpeg"):
+            res = self.hands.execute_action("grounded_click: search bar")
+        self.assertFalse(res["success"])
+
 if __name__ == "__main__":
     unittest.main()
