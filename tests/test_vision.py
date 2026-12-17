@@ -5,9 +5,9 @@ import yaml
 
 pytestmark = pytest.mark.live
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from modules.llm import LLMClient
-from modules.vision import ScreenVision
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
+from tanvi.agent.llm import LLMClient
+from tanvi.perception.vision import ScreenVision
 
 
 def run_live_vision_check():

@@ -6,23 +6,23 @@ T.A.N.V.I. is a Windows-first, voice-driven desktop AI assistant built in Python
 
 ## Key Capabilities
 
-* **Voice Pipeline (`modules/stt.py`, `modules/tts.py`, `modules/hotkey.py`):**
+* **Voice Pipeline (`src/tanvi/voice/stt.py`, `src/tanvi/voice/tts.py`, `src/tanvi/voice/hotkey.py`):**
   * Wispr-style Hold-to-Talk (`Ctrl+Alt`) with an always-open rolling pre-roll mic buffer (`220ms`) and chime suppression so initial words aren't clipped, plus optional `openWakeWord` hands-free mode.
   * Pipelined Neural TTS (synthesizes upcoming chunks ahead of Windows MCI playback) with `<5ms` voice barge-in and graceful chunking instead of silent truncation.
   * Groq Whisper (`whisper-large-v3`) transcription with local `faster-whisper` offline fallback.
-* **Unified Closed-Loop Engine & Native Function Calling (`core/orchestrator.py`, `modules/llm.py`):**
+* **Unified Closed-Loop Engine & Native Function Calling (`src/tanvi/agent/orchestrator.py`, `src/tanvi/agent/llm.py`):**
   * Single unified turn engine shared across voice runs and headless tests.
-  * Native JSON-schema tool declarations generated directly from `ActionRegistry` (`modules/action_registry.py`) for Google Gemini and local Ollama (`qwen2.5`), with legacy tag fallback.
-* **Modular Desktop Automation (`modules/hands_pkg/`, `modules/uia_controller.py`, `modules/local_vision.py`):**
+  * Native JSON-schema tool declarations generated directly from `ActionRegistry` (`src/tanvi/actions/registry.py`) for Google Gemini and local Ollama (`qwen2.5`), with legacy tag fallback.
+* **Modular Desktop Automation (`src/tanvi/actions/`, `src/tanvi/perception/uia.py`, `src/tanvi/perception/local_vision.py`):**
   * Domain-split modules (`apps`, `input_ctrl`, `files`, `documents`, `messaging`, `system`) with `@action` metadata decorators.
   * 3-Tier GUI execution: Win32 native keys/APIs -> Windows UI Automation (`@eN` control discovery & background invocation) -> Local Vision (`moondream` via Ollama) coordinate grounding.
   * Smart PDF/Word reading (`PyMuPDF` + `RapidOCR` for scanned pages + `python-docx` generation) and non-destructive Windows Recycle Bin file deletion.
-* **Desktop Safety & HUD (`modules/hud.py`, `modules/safety_judge.py`, `modules/hotkey.py`):**
+* **Desktop Safety & HUD (`src/tanvi/ui/hud.py`, `src/tanvi/safety/judge.py`, `src/tanvi/voice/hotkey.py`):**
   * **Floating Status Pill HUD & Click-Through Target Overlay (`TanviHUD`):** Non-focus-stealing `tkinter` status indicator (`ready`, `listening`, `thinking`, `acting`, `speaking`, `permission`, `dry_run`, `aborted`) and coordinate highlight reticle.
   * **Fail-Closed `SafetyJudge` & Taint Guard:** Unknown actions fail closed; shells/scripts/executables (`.bat`, `.exe`, `.lnk`, `powershell -Command`), dangerous hotkeys (`win+r`, `ctrl+enter`), and high-risk UI click targets require explicit confirmation. Untrusted file/web/screen content taints the turn so subsequent mutating actions require confirmation.
   * **Strict Expiring Permissions & Safe WhatsApp Verify:** Confirmations expire after `45s` by default, ignore unrelated utterances, require UIA recipient verification before WhatsApp sends, and protect project/system files against both deletes and overwrites.
   * **Dry-Run Preview Mode & Double-`Esc` Panic Switch:** Say `"Enable dry run"` to preview actions/highlights without side effects, or double-tap `Esc` anytime to abort mid-stream and release stuck modifier keys.
-* **Semantic Long-Term Memory (`modules/memory.py`):**
+* **Semantic Long-Term Memory (`src/tanvi/knowledge/memory.py`):**
   * Local `sqlite-vec` + `FastEmbed` (`BAAI/bge-small-en-v1.5`) vector storage with automatic contradiction replacement and `forget_memory` support.
 
 ---
@@ -30,10 +30,45 @@ T.A.N.V.I. is a Windows-first, voice-driven desktop AI assistant built in Python
 ## Privacy & Data Flow (Honest Disclosure)
 
 By default, T.A.N.V.I. uses a hybrid cloud + local architecture for speed on CPU-only laptops:
-* **Speech-to-Text (`modules/stt.py`):** Captured mic audio is sent to **Groq Whisper** unless offline/missing key, in which case local `faster-whisper` runs on-device.
-* **Reasoning & Screen Vision (`modules/llm.py`, `modules/vision.py`):** Prompts, retrieved memory snippets, extracted file text, and explicit screen captures are sent to **Google Gemini** when `llm.provider: "gemini"` (or kept 100% local when set to `llm.provider: "ollama"`). Screen capture is triggered only on explicit screen queries or `capture_screen`.
-* **Text-to-Speech (`modules/tts.py`):** Spoken replies are synthesized by **Microsoft Edge-TTS** (or optional Google Cloud TTS).
+* **Speech-to-Text (`src/tanvi/voice/stt.py`):** Captured mic audio is sent to **Groq Whisper** unless offline/missing key, in which case local `faster-whisper` runs on-device.
+* **Reasoning & Screen Vision (`src/tanvi/agent/llm.py`, `src/tanvi/perception/vision.py`):** Prompts, retrieved memory snippets, extracted file text, and explicit screen captures are sent to **Google Gemini** when `llm.provider: "gemini"` (or kept 100% local when set to `llm.provider: "ollama"`). Screen capture is triggered only on explicit screen queries or `capture_screen`.
+* **Text-to-Speech (`src/tanvi/voice/tts.py`):** Spoken replies are synthesized by **Microsoft Edge-TTS** (or optional Google Cloud TTS).
 * **Local Persistence (`data/`):** Vector memories (`data/memory.db`), rotating diagnostics (`data/logs/tanvi.log`), and conversation logs (`data/chat_history.jsonl`) are stored locally. Conversation logging and retention days are configurable in `settings.yaml` under `privacy.persist_chat_history` and `privacy.chat_history_retention_days`.
+
+---
+
+## Project Layout
+
+All source lives in one package, `src/tanvi/` (imported as `tanvi`). Dependencies only point downward: `agent → safety → actions`, with `voice`, `perception`, `knowledge`, `ui` and `utils` as leaf services.
+
+```text
+main.py                     Entry point (puts src/ on sys.path, starts the orchestrator)
+config/                     settings.example.yaml (settings.yaml is git-ignored)
+src/tanvi/
+  paths.py                  PROJECT_ROOT / DATA_DIR / CONFIG_DIR — the only path anchor
+  agent/
+    orchestrator.py         Wires components; closed-loop turn engine; voice loop
+    llm.py                  Gemini + Ollama client, native tool calling
+    permissions.py          Classifies spoken yes/no replies to pending permissions
+    prompts.py              Observation prompts fed back to the LLM
+    speech_stream.py        Linear-time streaming sentence splitter for TTS
+    tool_calls.py           Parses native tool calls + legacy XML tags into ParsedReply
+  safety/
+    policy.py               Safety rules as data (protected paths, dangerous apps/keys/extensions)
+    judge.py                Fail-closed SafetyJudge, taint gate, dry-run
+  actions/
+    registry.py             @action decorator + ActionRegistry (single source of truth)
+    controller.py           DesktopController composed from the domain mixins below
+    apps.py files.py input_ctrl.py messaging.py system.py documents.py common.py
+  voice/                    stt.py tts.py hotkey.py wake_word.py audio.py
+  perception/               vision.py local_vision.py uia.py
+  knowledge/                memory.py internet.py
+  ui/                       hud.py
+  utils/                    config.py logger.py
+tests/                      pytest suites (`-m "not live"` runs offline in CI)
+```
+
+The package sits under `src/` on purpose. The desktop tools treat a spoken `Tanvi/…` prefix as "the T.A.N.V.I. project folder", so on-disk source paths must never start with `tanvi/`.
 
 ---
 

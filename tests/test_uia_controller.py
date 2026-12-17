@@ -18,9 +18,9 @@ import pytest
 
 pytestmark = pytest.mark.live
 
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from modules.uia_controller import WindowsUIAutomation, CONTROL_TYPE_NAMES
-from modules.hands import DesktopController
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
+from tanvi.perception.uia import WindowsUIAutomation, CONTROL_TYPE_NAMES
+from tanvi.actions import DesktopController
 
 
 class TestWindowsUIAutomation(unittest.TestCase):

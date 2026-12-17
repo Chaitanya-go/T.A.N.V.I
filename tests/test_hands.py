@@ -10,8 +10,8 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from modules.hands import (
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
+from tanvi.actions import (
     DesktopController,
     send_to_recycle_bin,
     PROTECTED_ROOT_PATHS,
@@ -22,7 +22,7 @@ from modules.hands import (
 class TestHandsModule(unittest.TestCase):
 
     def setUp(self):
-        self._clip_patcher = patch("modules.hands_pkg.input_ctrl.set_clipboard", return_value=True)
+        self._clip_patcher = patch("tanvi.actions.input_ctrl.set_clipboard", return_value=True)
         self._clip_patcher.start()
         self.addCleanup(self._clip_patcher.stop)
 

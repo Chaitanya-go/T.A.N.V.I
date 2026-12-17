@@ -22,14 +22,14 @@ import numpy as np
 import yaml
 
 # Ensure project root is on path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
-from modules.tts import TextToSpeech
-from modules.stt import SpeechToText
-from modules.memory import MemoryManager
-from modules.vision import ScreenVision
-from modules.llm import LLMClient
-from core.orchestrator import TanviOrchestrator
+from tanvi.voice.tts import TextToSpeech
+from tanvi.voice.stt import SpeechToText
+from tanvi.knowledge.memory import MemoryManager
+from tanvi.perception.vision import ScreenVision
+from tanvi.agent.llm import LLMClient
+from tanvi.agent.orchestrator import TanviOrchestrator
 
 SCOREBOARD = []
 

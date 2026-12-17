@@ -1,0 +1,85 @@
+"""
+src/tanvi/agent/tool_calls.py — Splits native LLM tool calls into meta tools and desktop action strings.
+"""
+
+import re
+from dataclasses import dataclass, field
+from typing import List, Optional
+
+from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
+
+
+def split_native_tool_calls(tool_calls: List[dict], registry=GLOBAL_ACTION_REGISTRY):
+    """Returns (action_strings, search_query, screen_focus, memories_to_save, memories_to_forget, speed_val)."""
+    action_strings = []
+    search_query = None
+    screen_focus = None
+    memories_to_save = []
+    memories_to_forget = []
+    speed_val = None
+
+    for tc in tool_calls:
+        name = (tc.get("name") or "").strip().lower()
+        args = tc.get("args") or {}
+        if name == "web_search":
+            search_query = args.get("query", "")
+        elif name == "capture_screen":
+            screen_focus = args.get("focus", "screen")
+        elif name == "save_memory":
+            if args.get("fact"):
+                memories_to_save.append(str(args["fact"]).strip())
+        elif name == "forget_memory":
+            if args.get("query"):
+                memories_to_forget.append(str(args["query"]).strip())
+        elif name == "set_speech_speed":
+            speed_val = str(args.get("value", "")).strip()
+        else:
+            spec = registry.get(name)
+            if spec:
+                if spec.param_name:
+                    val = str(args.get(spec.param_name, args.get("param", "")) or "").strip()
+                    action_strings.append(f"{spec.name}: {val}" if val else spec.name)
+                else:
+                    action_strings.append(spec.name)
+            else:
+                # Preserve unknown tool name so fail-closed SafetyJudge blocks it cleanly!
+                param = str(args.get("param", next(iter(args.values()), "")) or "").strip()
+                action_strings.append(f"{name}: {param}" if param else name)
+
+    return action_strings, search_query, screen_focus, memories_to_save, memories_to_forget, speed_val
+
+
+_TAG_RE = {
+    name: re.compile(rf"<{name}>(.*?)</{name}>", re.IGNORECASE | re.DOTALL)
+    for name in ("ACTION", "SEARCH", "SCREEN", "MEMORY", "SPEED")
+}
+
+
+@dataclass
+class ParsedReply:
+    """Everything one LLM step asked for, from native tool calls and legacy XML tags combined."""
+
+    actions: List[str] = field(default_factory=list)
+    search_query: Optional[str] = None
+    screen_focus: Optional[str] = None
+    speed: Optional[str] = None
+    memories_to_save: List[str] = field(default_factory=list)
+    memories_to_forget: List[str] = field(default_factory=list)
+
+
+def _first(tag: str, text: str) -> Optional[str]:
+    m = _TAG_RE[tag].search(text)
+    return m.group(1).strip() if m else None
+
+
+def parse_reply(full_response: str, native_calls: List[dict], registry=GLOBAL_ACTION_REGISTRY) -> ParsedReply:
+    """Native tool calls take precedence; XML tags in the text are the fallback protocol."""
+    n_actions, n_search, n_screen, n_save, n_forget, n_speed = split_native_tool_calls(native_calls, registry)
+    return ParsedReply(
+        actions=n_actions + [a.strip() for a in _TAG_RE["ACTION"].findall(full_response)],
+        search_query=n_search or _first("SEARCH", full_response),
+        screen_focus=n_screen or _first("SCREEN", full_response),
+        speed=n_speed or _first("SPEED", full_response),
+        memories_to_save=n_save + [m.strip() for m in _TAG_RE["MEMORY"].findall(full_response) if m.strip()],
+        memories_to_forget=n_forget,
+    )

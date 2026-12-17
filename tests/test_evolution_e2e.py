@@ -20,10 +20,10 @@ import numpy as np
 import requests
 import docx
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from modules.hands import DesktopController
-from modules.stt import SpeechToText
-from core.orchestrator import TanviOrchestrator
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
+from tanvi.actions import DesktopController
+from tanvi.voice.stt import SpeechToText
+from tanvi.agent.orchestrator import TanviOrchestrator
 
 
 def _make_headless_orchestrator(hands=None, llm_responses=None):

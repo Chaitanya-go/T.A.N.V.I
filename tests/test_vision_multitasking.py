@@ -18,9 +18,9 @@ import pytest
 
 pytestmark = pytest.mark.live
 
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from modules.local_vision import LocalVisionEngine
-from modules.hands import DesktopController, FocusShield
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
+from tanvi.perception.local_vision import LocalVisionEngine
+from tanvi.actions import DesktopController, FocusShield
 
 
 class TestVisionMultitasking(unittest.TestCase):
@@ -84,7 +84,7 @@ class TestVisionMultitasking(unittest.TestCase):
 
     def test_06_grounded_click_synthetic(self):
         """Verify grounded_click parses target and dispatches click."""
-        from modules.vision import ScreenVision
+        from tanvi.perception.vision import ScreenVision
         orig_capture = ScreenVision.capture_screen
         ScreenVision.capture_screen = lambda self: b"fake_jpeg_bytes"
 

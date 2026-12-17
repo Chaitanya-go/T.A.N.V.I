@@ -11,8 +11,8 @@ import pytest
 pytestmark = pytest.mark.live
 
 # Set up paths
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from utils.logger import get_logger
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
+from tanvi.utils.logger import get_logger
 
 logger = get_logger("TEST_SUITE")
 
@@ -52,10 +52,10 @@ def run_phase_0():
 
 def run_phase_1():
     logger.info("\n=== PHASE 1: UNIT & COMPONENT TESTS ===")
-    from modules.memory import MemoryManager
-    from modules.internet import WebSearcher
-    from modules.llm import LLMClient
-    from modules.stt import SpeechToText
+    from tanvi.knowledge.memory import MemoryManager
+    from tanvi.knowledge.internet import WebSearcher
+    from tanvi.agent.llm import LLMClient
+    from tanvi.voice.stt import SpeechToText
     
     # UT-07: Empty memory DB
     test_db = "data/test_memory.db"
@@ -125,14 +125,14 @@ def run_phase_1():
         logger.error(f"[FAIL] UT-10: Silent audio transcribed as: '{transcription}'")
 
     # UT-12: HotkeyDetector (Push-to-Talk)
-    from modules.hotkey import HotkeyDetector
+    from tanvi.voice.hotkey import HotkeyDetector
     hotkey = HotkeyDetector(key_combination="ctrl+alt", feedback_chimes=False)
     state = hotkey.is_pressed()
     logger.info(f"[PASS] UT-12: HotkeyDetector initialized. Current state: {state}")
 
 def run_phase_2():
     logger.info("\n=== PHASE 2: INTEGRATION & FAILURE TESTS ===")
-    from modules.stt import SpeechToText
+    from tanvi.voice.stt import SpeechToText
     with open("config/settings.yaml", "r") as f:
         config = yaml.safe_load(f)
         

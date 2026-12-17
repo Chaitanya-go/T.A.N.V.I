@@ -12,14 +12,14 @@ import sys
 import unittest
 from unittest.mock import MagicMock, patch
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 import yaml
-from core.orchestrator import TanviOrchestrator
-from modules.hands import DesktopController
-from modules.hotkey import PanicMonitor
-from modules.hud import TanviHUD
-from modules.safety_judge import SafetyJudge
+from tanvi.agent.orchestrator import TanviOrchestrator
+from tanvi.actions import DesktopController
+from tanvi.voice.hotkey import PanicMonitor
+from tanvi.ui.hud import TanviHUD
+from tanvi.safety.judge import SafetyJudge
 
 
 def _make_orchestrator_with_freefall(dry_run: bool = False):

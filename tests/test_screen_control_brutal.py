@@ -21,8 +21,8 @@ import pytest
 
 pytestmark = pytest.mark.live
 
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from modules.hands import (
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
+from tanvi.actions import (
     DesktopController,
     VK_RETURN,
     VK_DOWN,

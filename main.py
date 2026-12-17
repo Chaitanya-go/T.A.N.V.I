@@ -1,10 +1,10 @@
 import sys
 import os
 
-# Ensure Python can find all our modules from the root directory
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+# Put src/ first so the local `tanvi` package always wins over any installed package
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
 
-from core.orchestrator import TanviOrchestrator
+from tanvi.agent.orchestrator import TanviOrchestrator
 
 if __name__ == "__main__":
     print(r"""

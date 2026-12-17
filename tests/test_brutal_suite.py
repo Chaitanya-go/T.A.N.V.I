@@ -25,23 +25,23 @@ import threading
 import time
 from unittest.mock import MagicMock, patch
 
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from modules.hands import (
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
+from tanvi.actions import (
     DesktopController,
     send_to_recycle_bin,
     PROTECTED_ROOT_PATHS,
     PROTECTED_PROJECT_FILES,
     APP_LOOKUP
 )
-from modules.vision import ScreenVision
-from core.orchestrator import TanviOrchestrator
+from tanvi.perception.vision import ScreenVision
+from tanvi.agent.orchestrator import TanviOrchestrator
 
 
 class TestBrutalSuite(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls._clip_patcher = patch("modules.hands_pkg.input_ctrl.set_clipboard", return_value=True)
+        cls._clip_patcher = patch("tanvi.actions.input_ctrl.set_clipboard", return_value=True)
         cls._clip_patcher.start()
         cls.hands = DesktopController(
             local_vision=MagicMock(is_available=lambda: False),

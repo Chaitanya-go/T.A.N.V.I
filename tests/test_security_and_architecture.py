@@ -17,18 +17,18 @@ import time
 import unittest
 from unittest.mock import MagicMock, patch
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
-from core.orchestrator import TanviOrchestrator
-from modules.action_registry import GLOBAL_ACTION_REGISTRY
-from modules.hands import DesktopController, PROJECT_ROOT
-from modules.hud import TanviHUD
-from modules.memory import MemoryManager
-from modules.safety_judge import SafetyJudge
-from modules.stt import SpeechToText
-from modules.tts import split_speech_chunks
-from modules.vision import ScreenVision
-from utils.config import TanviConfig, load_config
+from tanvi.agent.orchestrator import TanviOrchestrator
+from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
+from tanvi.actions import DesktopController, PROJECT_ROOT
+from tanvi.ui.hud import TanviHUD
+from tanvi.knowledge.memory import MemoryManager
+from tanvi.safety.judge import SafetyJudge
+from tanvi.voice.stt import SpeechToText
+from tanvi.voice.tts import split_speech_chunks
+from tanvi.perception.vision import ScreenVision
+from tanvi.utils.config import TanviConfig, load_config
 
 
 def _make_orchestrator(dry_run: bool = False):
@@ -279,7 +279,7 @@ class TestSecurityFixes(unittest.TestCase):
         hands = DesktopController(uia=MagicMock(is_available=lambda: False))
 
         # Cannot overwrite core project files even with confirmed=True
-        for protected_rel in ("main.py", "core/orchestrator.py", "config/settings.yaml"):
+        for protected_rel in ("main.py", "src/tanvi/agent/orchestrator.py", "config/settings.yaml"):
             res = hands.write_file(f"{protected_rel} | evil", confirmed=True)
             self.assertFalse(res["success"], msg=f"Should block writing {protected_rel}")
             self.assertIn("Safety Shield", res["message"])
@@ -349,8 +349,8 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         self.assertIn("workspace", out["speech"])
 
     def test_structured_tool_history_preserves_parts_and_cleans_up(self):
-        from modules.action_registry import ActionSpec
-        from modules.llm import LLMClient
+        from tanvi.actions.registry import ActionSpec
+        from tanvi.agent.llm import LLMClient
 
         # 1. ActionSpec.requires_confirmation is enforced automatically by SafetyJudge for non-self-gated actions
         custom_spec = ActionSpec(

@@ -9,15 +9,15 @@ import psutil
 # Ensure workspace root is in sys.path
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if WORKSPACE_ROOT not in sys.path:
-    sys.path.insert(0, WORKSPACE_ROOT)
+    sys.path.insert(0, os.path.join(WORKSPACE_ROOT, "src"))
 
-from core.orchestrator import TanviOrchestrator
-from modules.stt import SpeechToText
-from modules.tts import TextToSpeech
-from modules.llm import LLMClient
-from modules.internet import WebSearcher
-from modules.memory import MemoryManager
-from modules.hotkey import HotkeyDetector
+from tanvi.agent.orchestrator import TanviOrchestrator
+from tanvi.voice.stt import SpeechToText
+from tanvi.voice.tts import TextToSpeech
+from tanvi.agent.llm import LLMClient
+from tanvi.knowledge.internet import WebSearcher
+from tanvi.knowledge.memory import MemoryManager
+from tanvi.voice.hotkey import HotkeyDetector
 
 class BenchmarkRunner:
     def __init__(self):
