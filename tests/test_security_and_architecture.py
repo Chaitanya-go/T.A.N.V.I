@@ -611,6 +611,38 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         client._chat_stream_ollama.assert_called_once()
         client.gemini_client.models.generate_content_stream.assert_not_called()
 
+    def test_native_screenshot_then_click_executes_click_once(self):
+        from tanvi.agent.llm import LLMClient
+
+        orch = _make_orchestrator()
+        orch.vision.is_visual_request = lambda _: False
+        screenshots = []
+        orch.vision.capture_screen = lambda: screenshots.append(1) or b"FAKE_JPEG_SCREEN"
+        orch.hands = MagicMock()
+        orch.hands.execute_action.return_value = {"success": True, "message": "Clicked."}
+
+        llm = LLMClient(model_name="qwen2.5:3b", system_prompt="sys", provider="ollama", persist_chat_history=False)
+        script = [
+            [{"name": "capture_screen", "args": {"focus": "search bar"}}],
+            [{"name": "click", "args": {"param": "500, 300"}}],
+        ]
+
+        def scripted_stream(user_text, image_bytes=None, tools=None):
+            llm.last_tool_calls = script.pop(0) if script else []
+            if llm.last_tool_calls:
+                return
+            yield "Done."
+
+        llm.chat_stream = scripted_stream
+        orch.llm = llm
+
+        res = orch.process_text_turn("open the search bar")
+        # The screenshot reached the model inside the capture_screen tool response, so the click
+        # must run on the next step instead of being treated as blind and re-captured until max_steps.
+        orch.hands.execute_action.assert_called_once_with("click: 500, 300", confirmed=False)
+        self.assertEqual(len(screenshots), 1)
+        self.assertEqual(res["steps"], 2)
+
     def test_web_search_does_not_claim_verified(self):
         from tanvi.knowledge.internet import WebSearcher
 

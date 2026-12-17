@@ -495,6 +495,8 @@ class TanviOrchestrator:
         tainted: bool = False,
         turn_has_typed: bool = False,
     ) -> dict:
+        # current_image: the screenshot the model saw this step (bytes), or True when it arrived
+        # inside a native tool response. Only its truthiness matters (blind-click guard).
         has_typed_in_turn = bool(turn_has_typed)
         is_messaging_turn = bool(re.search(r"\b(?:send|message|text|tell|whatsapp)\b", user_text, re.IGNORECASE))
         last_verified_speech = None
@@ -704,6 +706,9 @@ class TanviOrchestrator:
             active_image = self.vision.capture_screen()
 
         tainted = initial_tainted or (active_image is not None)
+        # True when the previous step's screenshot reached the model inside a native tool response
+        # (not as active_image), so the blind-click guard knows the model has actually seen the screen.
+        screenshot_via_tool = False
         turn_has_typed = False
         cached_memory = self.memory.search_memory(effective_user_text)
         step_count = 0
@@ -728,6 +733,8 @@ class TanviOrchestrator:
             active_image = None
             if current_image is not None:
                 tainted = True
+            screen_seen = current_image is not None or screenshot_via_tool
+            screenshot_via_tool = False
 
             speech = SpeechStream(
                 on_sentence,
@@ -768,7 +775,7 @@ class TanviOrchestrator:
                 outcome = self._execute_action_sequence(
                     action_matches,
                     effective_user_text,
-                    current_image,
+                    current_image if current_image is not None else screen_seen,
                     step_count,
                     tainted=tainted,
                     turn_has_typed=turn_has_typed,
@@ -789,6 +796,7 @@ class TanviOrchestrator:
                             action_output=outcome["llm_prompt"],
                             screen_image=captured_img,
                         )
+                        screenshot_via_tool = captured_img is not None
                         llm_prompt = None
                     else:
                         if captured_img:
@@ -848,6 +856,7 @@ class TanviOrchestrator:
                         screen_output=screen_obs,
                         screen_image=captured_screen,
                     )
+                    screenshot_via_tool = captured_screen is not None
                     llm_prompt = None
                 else:
                     active_image = captured_screen
