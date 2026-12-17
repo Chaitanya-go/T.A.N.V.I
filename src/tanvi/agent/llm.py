@@ -376,6 +376,14 @@ class LLMClient:
 
         except Exception as e:
             logger.error(f"Gemini API Error: {e}")
+            # Never splice a fresh Ollama response onto half-streamed Gemini output
+            if full_response.strip() or self.last_tool_calls:
+                logger.warning("Gemini stream dropped mid-response; skipping Ollama fallback to avoid garbled reply.")
+                drop_notice = "The connection dropped."
+                sep = " " if full_response.rstrip().endswith((".", "!", "?")) else ". "
+                msg = f"{sep}{drop_notice}"
+                yield msg
+                return
             logger.warning("Attempting automatic fallback to local Ollama...")
             try:
                 yield from self._chat_stream_ollama(model_override=self.fallback_model, tools=tools)

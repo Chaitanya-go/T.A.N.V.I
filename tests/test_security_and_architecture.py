@@ -560,6 +560,43 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         self.assertEqual(recorded_batches[-1][0]["name"], "click")
         self.assertEqual(recorded_batches[-1][0].get("image_bytes"), b"FAKE_JPEG_SCREEN")
 
+    def test_gemini_midstream_drop_does_not_splice_ollama(self):
+        from tanvi.agent.llm import LLMClient
+
+        client = LLMClient(model_name="gemini-3.5-flash-lite", system_prompt="sys", provider="gemini", api_key="", persist_chat_history=False)
+        client.provider = "gemini"
+        client.gemini_client = MagicMock()
+
+        def failing_stream_midway(*args, **kwargs):
+            chunk1 = MagicMock()
+            chunk1.candidates = []
+            chunk1.function_calls = []
+            chunk1.text = "Half of Gemini's answer"
+            yield chunk1
+            raise ConnectionError("stream reset")
+
+        # 1. Mid-stream drop must NOT invoke Ollama and must cleanly append connection-drop notice
+        client.gemini_client.models.generate_content_stream.side_effect = failing_stream_midway
+        client._chat_stream_ollama = MagicMock(return_value=iter(["Fresh Ollama reply"]))
+        tokens_mid = list(client.chat_stream("hello"))
+        joined_mid = "".join(tokens_mid)
+        self.assertIn("Half of Gemini's answer", joined_mid)
+        self.assertIn("connection dropped", joined_mid.lower())
+        self.assertNotIn("Fresh Ollama reply", joined_mid)
+        client._chat_stream_ollama.assert_not_called()
+
+        # 2. Failure BEFORE any token is streamed MUST still fall back to Ollama
+        def failing_immediately(*args, **kwargs):
+            raise ConnectionError("initial timeout")
+            yield  # pragma: no cover
+
+        client.gemini_client.models.generate_content_stream.side_effect = failing_immediately
+        client._chat_stream_ollama.reset_mock()
+        client._chat_stream_ollama.return_value = iter(["Fallback Ollama reply"])
+        tokens_init = list(client.chat_stream("hello again"))
+        self.assertEqual("".join(tokens_init), "Fallback Ollama reply")
+        client._chat_stream_ollama.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
