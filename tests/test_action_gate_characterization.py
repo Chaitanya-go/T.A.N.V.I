@@ -177,11 +177,22 @@ def test_approval_flow_ttl_expiry_and_unrelated_utterance_clear():
     orch.llm.history = [{"role": "system", "content": "sys"}]
     orch.llm.last_tool_calls = []
 
-    # Expired TTL clears pending permission and treats input as a normal turn
-    orch._set_pending_permission({"action_type": "delete_file", "target": "a.txt", "param": "a.txt"})
-    orch.pending_permission["created_at"] = time.monotonic() - 120.0
+    # Still valid at 29s (< 30s configured TTL, detects shorter hardcoded timeout)
+    with patch("tanvi.agent.orchestrator.time.monotonic", return_value=1000.0):
+        orch._set_pending_permission({"action_type": "delete_file", "target": "a.txt", "param": "a.txt"})
+    with patch("tanvi.agent.orchestrator.time.monotonic", return_value=1029.0):
+        orch.hands.execute_action.return_value = {"success": True, "message": "Deleted."}
+        res_valid = orch.process_text_turn("yes, delete it")
+    assert res_valid["status"] == "permission_handled"
+    orch.hands.execute_action.assert_called_once_with("delete_file: a.txt", confirmed=True)
+
+    # Expired TTL at 31s (> 30s configured TTL, detects hardcoded 45s timeout)
+    orch.hands.execute_action.reset_mock()
+    with patch("tanvi.agent.orchestrator.time.monotonic", return_value=2000.0):
+        orch._set_pending_permission({"action_type": "delete_file", "target": "a.txt", "param": "a.txt"})
     orch.llm.chat_stream.side_effect = [iter(["It is 5 PM."])]
-    res_exp = orch.process_text_turn("yes")
+    with patch("tanvi.agent.orchestrator.time.monotonic", return_value=2031.0):
+        res_exp = orch.process_text_turn("yes")
     assert res_exp["status"] == "complete"
     assert orch.pending_permission is None
     orch.hands.execute_action.assert_not_called()
@@ -246,8 +257,10 @@ def test_approval_flow_read_file_followup_stays_tainted():
         assert t1["status"] == "awaiting_approval"
         assert orch.pending_permission["action_type"] == "read_file"
 
-        # Approve read_file -> follow-up open_url MUST be stopped by taint gate
-        t2 = orch.process_text_turn("yes, read it")
+        # Approve read_file -> follow-up open_url MUST be stopped by taint gate (guard browser too)
+        with patch("tanvi.actions.apps.webbrowser.open") as browser:
+            t2 = orch.process_text_turn("yes, read it")
+            browser.assert_not_called()
         assert t2["status"] == "permission_handled"
         assert orch.pending_permission is not None
         assert orch.pending_permission["action_type"] == "open_url"
@@ -327,7 +340,10 @@ def test_executed_equals_approved_invariant():
         orch.llm.last_tool_calls = []
         orch.llm.chat_stream.side_effect = [iter([f"<ACTION>write_file: {target} | hello phase 0</ACTION>"])]
 
-        orch.process_text_turn("create out.txt")
+        result = orch.process_text_turn("create out.txt")
+        assert result["status"] == "awaiting_approval"
+        assert not os.path.exists(target)
+        assert not any(confirmed for _, confirmed in seen_calls)
         pending = dict(orch.pending_permission)
         expected_action = f"{pending['action_type']}: {pending['param']}"
 
@@ -365,6 +381,15 @@ def test_create_doc_alias_approval_and_reroute_passes_with_current_fixes():
 
         t1 = orch.process_text_turn("look at screen and create AliasDoc")
         assert t1["status"] == "awaiting_approval"
-        t2 = orch.process_text_turn("yes, create it")
+        assert orch.pending_permission["action_type"] == "create_word_report"
+        orch.hands.execute_action.assert_not_called()
+
+        t2 = orch.process_text_turn("yes, create it in downloads")
         assert t2["status"] == "permission_handled"
         orch.hands.execute_action.assert_called_once()
+        call = orch.hands.execute_action.call_args
+        assert call.kwargs["confirmed"] is True
+        action, param = call.args[0].split(":", 1)
+        assert action == "create_word_report"
+        dest = os.path.join(os.path.expanduser("~/Downloads"), "AliasDoc.docx")
+        assert [p.strip() for p in param.split("|", 2)] == [dest, "AliasDoc", "Summary body"]
