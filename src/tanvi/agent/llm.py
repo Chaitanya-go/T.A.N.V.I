@@ -205,6 +205,8 @@ class LLMClient:
         formatted = []
         for tr in tool_results:
             item: Dict[str, Any] = {"name": str(tr["name"]), "output": str(tr.get("output", ""))}
+            if tr.get("id") is not None:
+                item["id"] = str(tr["id"])
             if tr.get("image_bytes"):
                 item["image_bytes"] = tr["image_bytes"]
             formatted.append(item)
@@ -344,6 +346,7 @@ class LLMClient:
                                 self.last_tool_calls.append({
                                     "name": getattr(fc, "name", ""),
                                     "args": dict(getattr(fc, "args", {}) or {}),
+                                    "id": getattr(fc, "id", None),
                                 })
                     # Fallback if chunk exposes top-level function_calls without candidate parts
                     if not cands:
@@ -352,6 +355,7 @@ class LLMClient:
                             self.last_tool_calls.append({
                                 "name": getattr(fc, "name", ""),
                                 "args": dict(getattr(fc, "args", {}) or {}),
+                                "id": getattr(fc, "id", None),
                             })
                     content = chunk.text or ""
                     if content:
@@ -433,6 +437,7 @@ class LLMClient:
                         self.last_tool_calls.append({
                             "name": fn.get("name", ""),
                             "args": dict(args or {}),
+                            "id": tc.get("id") if tc.get("id") is not None else fn.get("id"),
                         })
                     content = msg.get("content", "")
                     if content:

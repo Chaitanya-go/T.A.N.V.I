@@ -76,6 +76,18 @@ class SafetyJudge:
         param_lower = param.lower()
         spec = call.spec
 
+        # 0. FAIL-CLOSED: Malformed or internally inconsistent ActionCall is NEVER allowed (even if confirmed)
+        if not call.is_consistent(GLOBAL_ACTION_REGISTRY):
+            logger.warning(f"🛡️ SafetyJudge rejected inconsistent/malformed ActionCall '{act}' (fail-closed).")
+            return {
+                "risk": "high",
+                "requires_permission": True,
+                "dry_run_block": self.dry_run,
+                "reason": f"Malformed or inconsistent action call '{act}' is blocked by fail-closed policy.",
+                "action_type": act,
+                "param": param,
+            }
+
         # 1. FAIL-CLOSED: Unknown/unregistered actions are NEVER allowed without confirmation
         if spec is None:
             logger.warning(f"🛡️ SafetyJudge blocked unknown action '{act}' (fail-closed).")

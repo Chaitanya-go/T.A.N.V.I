@@ -5,9 +5,16 @@ src/tanvi/actions/call.py — Single typed representation and parser for desktop
 from dataclasses import dataclass
 import hashlib
 import json
+import re
 from typing import Optional
 
 from tanvi.actions.registry import ActionSpec, GLOBAL_ACTION_REGISTRY
+
+ACTION_NAME_RE = re.compile(r"^[a-z0-9_]+$")
+
+
+def is_valid_action_name(name: str) -> bool:
+    return bool(isinstance(name, str) and ACTION_NAME_RE.fullmatch(name))
 
 
 @dataclass(frozen=True)
@@ -18,6 +25,23 @@ class ActionCall:
     spec: Optional[ActionSpec]   # None means unregistered (fail closed)
     source: str                  # "native" | "tag" | "approval"
     tool_call_id: Optional[str] = None
+
+    def __post_init__(self):
+        if not isinstance(self.param, str):
+            raise ValueError(f"ActionCall.param must be str, got {type(self.param).__name__}")
+        if self.spec is not None and self.spec.name != self.name:
+            raise ValueError(
+                f"Inconsistent ActionCall: name='{self.name}' does not match spec.name='{self.spec.name}'"
+            )
+
+    def is_consistent(self, registry=GLOBAL_ACTION_REGISTRY) -> bool:
+        """True iff name is well-formed and spec matches the live registry entry."""
+        if not is_valid_action_name(self.name):
+            return False
+        registered = registry.get(self.name)
+        if self.spec is None:
+            return registered is None
+        return self.spec.name == self.name and registered is self.spec
 
     def fingerprint(self) -> str:
         payload = json.dumps([self.name, self.param], ensure_ascii=False, separators=(",", ":"))
@@ -35,7 +59,7 @@ def parse_action(text: str, source: str = "tag", registry=GLOBAL_ACTION_REGISTRY
     else:
         raw_head, param = raw, ""
     raw_name = raw_head.lower()
-    spec = registry.get(raw_name)
+    spec = registry.get(raw_name) if is_valid_action_name(raw_name) else None
     return ActionCall(
         name=spec.name if spec else raw_name,
         param=param,
@@ -46,9 +70,22 @@ def parse_action(text: str, source: str = "tag", registry=GLOBAL_ACTION_REGISTRY
 
 
 def from_native_call(tc: dict, registry=GLOBAL_ACTION_REGISTRY) -> ActionCall:
-    """Converts a native LLM function-call dict into a canonical ActionCall."""
-    raw_name = str(tc.get("name") or "").strip().lower()
-    args = tc.get("args") or {}
+    """Converts a native LLM function-call dict into a canonical ActionCall. Raises ValueError if malformed."""
+    if not isinstance(tc, dict):
+        raise ValueError(f"Malformed native tool call: expected dict, got {type(tc).__name__}")
+    raw_name_val = tc.get("name")
+    if not isinstance(raw_name_val, str):
+        raise ValueError(f"Malformed native action name: expected str, got {type(raw_name_val).__name__}")
+    raw_name = raw_name_val.strip().lower()
+    if not is_valid_action_name(raw_name):
+        raise ValueError(f"Malformed native action name: {raw_name!r}")
+    raw_args = tc.get("args")
+    if raw_args is None:
+        args = {}
+    elif isinstance(raw_args, dict):
+        args = raw_args
+    else:
+        raise ValueError(f"Malformed native args for '{raw_name}': expected dict, got {type(raw_args).__name__}")
     spec = registry.get(raw_name)
     if spec:
         param = str(args.get(spec.param_name, args.get("param", "")) or "").strip() if spec.param_name else ""
@@ -56,7 +93,7 @@ def from_native_call(tc: dict, registry=GLOBAL_ACTION_REGISTRY) -> ActionCall:
     else:
         param = str(args.get("param", next(iter(args.values()), "")) or "").strip()
         canonical = raw_name
-    call_id = tc.get("id") or tc.get("tool_call_id")
+    call_id = tc.get("id") if tc.get("id") is not None else tc.get("tool_call_id")
     return ActionCall(
         name=canonical,
         param=param,

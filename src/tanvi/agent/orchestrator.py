@@ -5,6 +5,7 @@ Pure helpers live beside it: permissions.py (confirmation parsing), prompts.py (
 prompts), speech_stream.py (streaming sentence splitting), tool_calls.py (native tool calls).
 """
 
+from dataclasses import replace
 import datetime
 import inspect
 import os
@@ -201,7 +202,7 @@ class TanviOrchestrator:
         self,
         perm_dict: dict,
         user_goal: str = "",
-        remaining_actions: Optional[List[str]] = None,
+        remaining_actions: Optional[List[ActionCall]] = None,
         tainted: bool = False,
     ):
         perm = dict(perm_dict)
@@ -213,6 +214,16 @@ class TanviOrchestrator:
 
     def _check_permission_response(self, text: str, pending_action_type: str = "") -> Optional[str]:
         return classify_confirmation(text, pending_action_type)
+
+    @staticmethod
+    def _bind_pending_call(perm_result: dict, call: ActionCall) -> dict:
+        if perm_result.get("call") or perm_result.get("target") == "send_message":
+            return perm_result
+        res_type = (perm_result.get("action_type") or "").strip().lower()
+        if res_type and res_type != call.name:
+            return perm_result
+        bound = replace(call, param=perm_result["param"]) if isinstance(perm_result.get("param"), str) else call
+        return {**perm_result, "call": bound}
 
     def _execute_pending_permission(self, user_text: str, speak_fn: Optional[Callable[[str], None]] = None) -> bool:
         """
@@ -277,16 +288,30 @@ class TanviOrchestrator:
                 if act_type == "whatsapp_draft" and hasattr(self.hands, "confirm_whatsapp_send"):
                     res = self.hands.confirm_whatsapp_send(expected_recipient=expected_recip)
                 else:
-                    res = self.hands.execute_action("hotkey: enter", confirmed=True)
+                    res = self.hands.execute_action(parse_action("hotkey: enter", source="approval"), confirmed=True)
                 reply = res.get("message", "Sent! Message has been sent.")
                 say(reply)
                 return True
 
-            action_str = f"{act_type}: {param}" if param else act_type
-            res = self.hands.execute_action(action_str, confirmed=True)
+            approved_call = perm.get("call")
+            if approved_call is None:
+                approved_call = parse_action(f"{act_type}: {param}" if param else act_type, source="approval")
+            elif isinstance(approved_call, ActionCall) and param != approved_call.param:
+                approved_call = replace(approved_call, param=param)
+
+            if (
+                not isinstance(approved_call, ActionCall)
+                or approved_call.spec is None
+                or not approved_call.is_consistent(GLOBAL_ACTION_REGISTRY)
+            ):
+                logger.warning(f"🛡️ Rejected invalid/unregistered approved ActionCall: {approved_call!r}")
+                say("I couldn't execute that action because it isn't a valid registered command.")
+                return True
+
+            res = self.hands.execute_action(approved_call, confirmed=True)
             if res.get("requires_permission"):
                 self._set_pending_permission(
-                    res,
+                    self._bind_pending_call(res, approved_call),
                     user_goal=user_goal or user_text,
                     remaining_actions=remaining,
                     tainted=perm_tainted or bool(res.get("untrusted_content")),
@@ -328,7 +353,7 @@ class TanviOrchestrator:
                     None,
                     1,
                     tainted=perm_tainted or bool(res.get("untrusted_content")),
-                    turn_has_typed=(act_type in ("type", "type_text", "write_text")),
+                    turn_has_typed=(approved_call.name in {"type", "uia_type"}),
                 )
                 cst = cont.get("status")
                 if cst == "permission":
@@ -473,26 +498,28 @@ class TanviOrchestrator:
             name = tc.get("name") or "desktop_action"
             key = name.strip().lower()
             args = tc.get("args") or {}
+            tc_id = tc.get("id")
             if key == "web_search":
-                results.append({"name": name, "output": search_output or "Web search did not execute."})
+                entry = {"name": name, "output": search_output or "Web search did not execute."}
             elif key == "capture_screen":
                 entry = {"name": name, "output": screen_output or "Screen capture did not execute."}
                 if screen_image and not image_attached:
                     entry["image_bytes"] = screen_image
                     image_attached = True
-                results.append(entry)
             elif key == "save_memory":
-                results.append({"name": name, "output": f"Saved memory: {args.get('fact', '')}".strip()})
+                entry = {"name": name, "output": f"Saved memory: {args.get('fact', '')}".strip()}
             elif key == "forget_memory":
-                results.append({"name": name, "output": f"Processed forget_memory for: {args.get('query', '')}".strip()})
+                entry = {"name": name, "output": f"Processed forget_memory for: {args.get('query', '')}".strip()}
             elif key == "set_speech_speed":
-                results.append({"name": name, "output": f"Speech speed updated to {self.tts.speed:.2f}x."})
+                entry = {"name": name, "output": f"Speech speed updated to {self.tts.speed:.2f}x."}
             else:
                 entry = {"name": name, "output": action_output or "Action did not execute."}
                 if screen_image and not image_attached:
                     entry["image_bytes"] = screen_image
                     image_attached = True
-                results.append(entry)
+            if tc_id is not None:
+                entry["id"] = str(tc_id)
+            results.append(entry)
         self.llm.record_tool_results(results)
 
     def _apply_memory_ops(self, reply: ParsedReply):
@@ -534,13 +561,21 @@ class TanviOrchestrator:
             call = raw_action if isinstance(raw_action, ActionCall) else parse_action(raw_action)
             action_payload = call.as_legacy_string()
             remaining_after = [
-                r.as_legacy_string() if isinstance(r, ActionCall) else r
+                r if isinstance(r, ActionCall) else parse_action(r)
                 for r in action_matches[idx + 1:]
             ]
 
             panic_monitor = getattr(self, "panic_monitor", None)
             if panic_monitor and panic_monitor.abort_event.is_set():
                 return {"status": "aborted", "speech": "Stopped immediately.", "has_typed": has_typed_in_turn}
+
+            if call.spec is None or not call.is_consistent(GLOBAL_ACTION_REGISTRY):
+                logger.warning(f"🛡️ Rejected unknown or inconsistent ActionCall '{call.name}' before approval/execution.")
+                return {
+                    "status": "error",
+                    "speech": f"I can't run '{call.name}' because it isn't a valid registered action.",
+                    "has_typed": has_typed_in_turn,
+                }
 
             hud = getattr(self, "hud", None)
             if hud:
@@ -562,10 +597,8 @@ class TanviOrchestrator:
                     ),
                 }
 
-            # 2. Messaging Enter Safety Gate (works across multi-step loops and all hotkey spellings)
-            act_head_lower = call.raw_name
-            act_body = call.param
-            is_enter_hotkey = act_head_lower in ("hotkey", "press_key", "key") and normalize_hotkey(act_body) in (
+            # 2. Messaging Enter Safety Gate (canonical hotkey check)
+            is_enter_hotkey = call.name == "hotkey" and normalize_hotkey(call.param) in (
                 "enter", "ctrl+enter", "shift+enter", "alt+enter"
             )
             if (has_typed_in_turn or is_messaging_turn) and is_enter_hotkey:
@@ -624,12 +657,14 @@ class TanviOrchestrator:
                                     overwrite_note = f" Note: '{os.path.basename(w_path)}' already exists and will be overwritten."
                         except Exception:
                             pass
+                        pending_call = replace(call, param=resolved_param) if resolved_param != call.param else call
                         perm_result = {
                             "success": False,
                             "requires_permission": True,
                             "action_type": canonical_act,
                             "target": verdict["param"] or action_payload,
                             "param": resolved_param,
+                            "call": pending_call,
                             "message": f"Safety check: {verdict['reason']}{overwrite_note} Should I proceed?",
                         }
                         self._set_pending_permission(
@@ -643,12 +678,12 @@ class TanviOrchestrator:
                         return {"status": "permission", "result": perm_result, "speech": perm_result["message"], "has_typed": has_typed_in_turn}
 
                 logger.info(f"🤖 AI triggered system action: '{action_payload}'")
-                result = self.hands.execute_action(action_payload, confirmed=False)
+                result = self.hands.execute_action(call, confirmed=False)
 
             if result.get("untrusted_content"):
                 became_tainted = True
 
-            if result.get("success") and act_head_lower in ("type", "type_text", "write_text", "input_text", "uia_type", "type_ui", "ui_type", "set_ui_text"):
+            if result.get("success") and call.name in {"type", "uia_type"}:
                 has_typed_in_turn = True
                 if is_messaging_turn and not self.pending_permission:
                     self._set_pending_permission(
@@ -666,7 +701,7 @@ class TanviOrchestrator:
             # 3. Permission Gate returned by DesktopController
             if result.get("requires_permission"):
                 self._set_pending_permission(
-                    result,
+                    self._bind_pending_call(result, call),
                     user_goal=user_text,
                     remaining_actions=remaining_after,
                     tainted=became_tainted,
@@ -702,7 +737,7 @@ class TanviOrchestrator:
             if obs_prompt:
                 return {"status": "observe", "llm_prompt": obs_prompt, "tainted": became_tainted, "has_typed": has_typed_in_turn}
 
-            if any(action_payload.lower().startswith(p) for p in ("draft_email", "email_draft", "email", "mail", "create_word_report", "word_report", "create_doc")):
+            if call.name in {"draft_email", "create_word_report"}:
                 last_verified_speech = result.get("message")
 
         return {"status": "done", "verified_speech": last_verified_speech, "tainted": became_tainted, "has_typed": has_typed_in_turn}

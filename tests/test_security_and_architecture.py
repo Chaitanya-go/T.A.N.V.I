@@ -166,11 +166,11 @@ class TestSecurityFixes(unittest.TestCase):
 
         out = orch.process_text_turn("Look at screen, open Notepad and type Hello World")
         self.assertIsNotNone(orch.pending_permission)
-        self.assertEqual(orch.pending_remaining_actions, ["type: Hello World"])
+        self.assertEqual([a.as_legacy_string() for a in orch.pending_remaining_actions], ["type: Hello World"])
         orch.hands.execute_action.assert_not_called()
 
         orch.process_text_turn("yes")
-        calls = [c[0][0] for c in orch.hands.execute_action.call_args_list]
+        calls = [c[0][0].as_legacy_string() for c in orch.hands.execute_action.call_args_list]
         self.assertEqual(calls, ["open_app: Notepad", "type: Hello World"])
 
     def test_permission_strict_matching_ttl_and_downloads_scoping(self):
@@ -202,14 +202,14 @@ class TestSecurityFixes(unittest.TestCase):
         orch.hands.execute_action = MagicMock(return_value={"success": True, "message": "Deleted."})
         orch._execute_pending_permission("yes, from downloads")
         called_cmd = orch.hands.execute_action.call_args[0][0]
-        self.assertEqual(called_cmd, "delete_file: C:/tmp/foo.txt")
+        self.assertEqual(called_cmd.as_legacy_string(), "delete_file: C:/tmp/foo.txt")
 
         # Write_file DOES rewrite to Downloads cleanly
         orch._set_pending_permission({"action_type": "write_file", "target": "C:/tmp/foo.txt", "param": "C:/tmp/foo.txt | hello"})
         orch.hands.execute_action = MagicMock(return_value={"success": True, "message": "Wrote."})
         orch._execute_pending_permission("yes, save it in downloads")
         called_write = orch.hands.execute_action.call_args[0][0]
-        self.assertIn("Downloads", called_write)
+        self.assertIn("Downloads", called_write.param)
 
         # Natural confirmations with pending action's verb MUST be accepted
         self.assertEqual(orch._check_permission_response("yes delete it", "delete_file"), "affirmative")
@@ -639,7 +639,9 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         res = orch.process_text_turn("open the search bar")
         # The screenshot reached the model inside the capture_screen tool response, so the click
         # must run on the next step instead of being treated as blind and re-captured until max_steps.
-        orch.hands.execute_action.assert_called_once_with("click: 500, 300", confirmed=False)
+        orch.hands.execute_action.assert_called_once()
+        self.assertEqual(orch.hands.execute_action.call_args[0][0].as_legacy_string(), "click: 500, 300")
+        self.assertIs(orch.hands.execute_action.call_args.kwargs["confirmed"], False)
         self.assertEqual(len(screenshots), 1)
         self.assertEqual(res["steps"], 2)
 
@@ -941,7 +943,9 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         orch.llm = llm
 
         res = orch.process_text_turn("check cpu and Pune weather")
-        orch.hands.execute_action.assert_called_once_with("system_vitals", confirmed=False)
+        orch.hands.execute_action.assert_called_once()
+        self.assertEqual(orch.hands.execute_action.call_args[0][0].as_legacy_string(), "system_vitals")
+        self.assertIs(orch.hands.execute_action.call_args.kwargs["confirmed"], False)
         orch.web_searcher.search.assert_called_once_with("Pune weather")
         self.assertEqual([r["name"] for r in recorded[-1]], ["system_vitals", "web_search"])
         self.assertIn("CPU 12%", recorded[-1][0]["output"])

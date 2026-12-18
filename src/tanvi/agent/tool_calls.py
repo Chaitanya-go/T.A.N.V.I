@@ -8,6 +8,9 @@ from typing import List, Optional
 
 from tanvi.actions.call import ActionCall, from_native_call, parse_action
 from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
+from tanvi.utils.logger import get_logger
+
+logger = get_logger("ToolCalls")
 
 
 def split_native_tool_calls(tool_calls: List[dict], registry=GLOBAL_ACTION_REGISTRY):
@@ -20,8 +23,16 @@ def split_native_tool_calls(tool_calls: List[dict], registry=GLOBAL_ACTION_REGIS
     speed_val = None
 
     for tc in tool_calls:
-        name = (tc.get("name") or "").strip().lower()
-        args = tc.get("args") or {}
+        if not isinstance(tc, dict):
+            logger.warning(f"Rejected malformed native tool call (expected dict): {tc!r}")
+            continue
+        raw_name = tc.get("name")
+        if not isinstance(raw_name, str):
+            logger.warning(f"Rejected malformed native tool call name: {raw_name!r}")
+            continue
+        name = raw_name.strip().lower()
+        raw_args = tc.get("args")
+        args = raw_args if isinstance(raw_args, dict) else {}
         if name == "web_search":
             search_query = args.get("query", "")
         elif name == "capture_screen":
@@ -35,8 +46,11 @@ def split_native_tool_calls(tool_calls: List[dict], registry=GLOBAL_ACTION_REGIS
         elif name == "set_speech_speed":
             speed_val = str(args.get("value", "")).strip()
         else:
-            # Preserve unknown tool names as spec=None so fail-closed SafetyJudge blocks them
-            action_calls.append(from_native_call(tc, registry))
+            # Reject malformed native calls; preserve valid unknown names as spec=None so fail-closed gate blocks them
+            try:
+                action_calls.append(from_native_call(tc, registry))
+            except ValueError as e:
+                logger.warning(f"Rejected malformed native tool call: {e}")
 
     return action_calls, search_query, screen_focus, memories_to_save, memories_to_forget, speed_val
 

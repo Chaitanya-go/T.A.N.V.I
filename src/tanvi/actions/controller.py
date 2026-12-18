@@ -66,6 +66,10 @@ class DesktopController(
         param = call.param
         logger.info(f"🤖 Executing action: type='{action_type}', param='{param}', confirmed={confirmed}")
 
+        if not call.is_consistent(self.registry):
+            logger.warning(f"Rejected inconsistent/malformed ActionCall '{action_type}'.")
+            return {"success": False, "message": f"Inconsistent or malformed action call '{action_type}'."}
+
         spec = call.spec
         if not spec:
             return {"success": False, "message": f"Unknown action type '{action_type}'."}

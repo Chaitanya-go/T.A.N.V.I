@@ -15,6 +15,7 @@ import pytest
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from tanvi.actions import DesktopController
+from tanvi.actions.call import ActionCall
 from tanvi.actions.registry import ActionSpec, GLOBAL_ACTION_REGISTRY
 from tanvi.agent.orchestrator import TanviOrchestrator
 from tanvi.safety.judge import SafetyJudge
@@ -152,7 +153,10 @@ def test_approval_flow_approve_and_deny():
         t2 = orch.process_text_turn("yes, delete it")
         assert t2["status"] == "permission_handled"
         assert orch.pending_permission is None
-        orch.hands.execute_action.assert_any_call(f"delete_file: {f_ok}", confirmed=True)
+        confirmed_call = orch.hands.execute_action.call_args
+        assert confirmed_call.kwargs["confirmed"] is True
+        assert isinstance(confirmed_call.args[0], ActionCall)
+        assert confirmed_call.args[0].as_legacy_string() == f"delete_file: {f_ok}"
 
         # Deny flow: user says "no", pending clears without confirmed execution
         orch.hands.execute_action.reset_mock()
@@ -184,7 +188,11 @@ def test_approval_flow_ttl_expiry_and_unrelated_utterance_clear():
         orch.hands.execute_action.return_value = {"success": True, "message": "Deleted."}
         res_valid = orch.process_text_turn("yes, delete it")
     assert res_valid["status"] == "permission_handled"
-    orch.hands.execute_action.assert_called_once_with("delete_file: a.txt", confirmed=True)
+    orch.hands.execute_action.assert_called_once()
+    call_valid = orch.hands.execute_action.call_args
+    assert call_valid.kwargs["confirmed"] is True
+    assert isinstance(call_valid.args[0], ActionCall)
+    assert call_valid.args[0].as_legacy_string() == "delete_file: a.txt"
 
     # Expired TTL at 31s (> 30s configured TTL, detects hardcoded 45s timeout)
     orch.hands.execute_action.reset_mock()
@@ -212,8 +220,8 @@ def test_approval_flow_resumes_remaining_actions_after_approval():
     orch.vision.capture_screen = lambda: b"SCREEN"
     executed = []
 
-    def fake_exec(action_str, confirmed=False):
-        executed.append((action_str, confirmed))
+    def fake_exec(action_call, confirmed=False):
+        executed.append((action_call.as_legacy_string(), confirmed))
         return {"success": True, "message": "ok"}
 
     orch.hands.execute_action = fake_exec
@@ -312,10 +320,11 @@ def test_approval_flow_downloads_and_desktop_reroute(phrase, folder_name):
     orch.process_text_turn("write note.txt")
     orch.process_text_turn(phrase)
     called_payload = orch.hands.execute_action.call_args_list[1][0][0]
+    assert isinstance(called_payload, ActionCall)
     expected_dir = os.path.expanduser(f"~/{folder_name}")
-    assert expected_dir in called_payload
-    assert "note.txt" in called_payload
-    assert "body" in called_payload
+    assert expected_dir in called_payload.param
+    assert "note.txt" in called_payload.param
+    assert "body" in called_payload.param
 
 
 # ---------------------------------------------------------------------------
@@ -329,9 +338,9 @@ def test_executed_equals_approved_invariant():
         seen_calls = []
         orig_exec = orch.hands.execute_action
 
-        def spy_exec(action_string, confirmed=False):
-            seen_calls.append((action_string, confirmed))
-            return orig_exec(action_string, confirmed=confirmed)
+        def spy_exec(action_call, confirmed=False):
+            seen_calls.append((action_call, confirmed))
+            return orig_exec(action_call, confirmed=confirmed)
 
         orch.hands.execute_action = spy_exec
         orch.llm = MagicMock()
@@ -349,7 +358,10 @@ def test_executed_equals_approved_invariant():
 
         orch.process_text_turn("yes")
         confirmed_calls = [(s, c) for (s, c) in seen_calls if c is True]
-        assert confirmed_calls == [(expected_action, True)]
+        assert len(confirmed_calls) == 1
+        assert isinstance(confirmed_calls[0][0], ActionCall)
+        assert confirmed_calls[0][0] is pending["call"]
+        assert confirmed_calls[0][0].as_legacy_string() == expected_action
         with open(target, "r", encoding="utf-8") as fp:
             assert fp.read() == "hello phase 0"
 
@@ -388,7 +400,7 @@ def test_create_doc_alias_approval_and_reroute_passes_with_current_fixes():
         orch.hands.execute_action.assert_called_once()
         call = orch.hands.execute_action.call_args
         assert call.kwargs["confirmed"] is True
-        action, param = call.args[0].split(":", 1)
-        assert action == "create_word_report"
+        assert isinstance(call.args[0], ActionCall)
+        assert call.args[0].name == "create_word_report"
         dest = os.path.join(os.path.expanduser("~/Downloads"), "AliasDoc.docx")
-        assert [p.strip() for p in param.split("|", 2)] == [dest, "AliasDoc", "Summary body"]
+        assert [p.strip() for p in call.args[0].param.split("|", 2)] == [dest, "AliasDoc", "Summary body"]
