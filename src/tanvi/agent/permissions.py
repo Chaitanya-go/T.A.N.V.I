@@ -47,33 +47,7 @@ def classify_confirmation(text: str, pending_action_type: str = "") -> Optional[
 
     act_key = (pending_action_type or "").strip().lower()
     spec = GLOBAL_ACTION_REGISTRY.get(act_key) if act_key else None
-    canonical_key = spec.name if spec else act_key
-
-    action_verb_map = {
-        "delete_file": {"delete", "trash", "recycle", "remove"},
-        "read_file": {"read", "open", "summarize"},
-        "open_file": {"open", "launch"},
-        "open_app": {"open", "launch", "start", "run"},
-        "close_app": {"close", "quit", "exit"},
-        "open_url": {"open", "visit", "load", "browse"},
-        "search": {"search", "look"},
-        "whatsapp_open": {"open"},
-        "draft_email": {"draft", "email", "open"},
-        "write_file": {"write", "save", "create"},
-        "create_word_report": {"create", "write", "save", "open"},
-        "run_command": {"run", "execute"},
-        "command": {"run", "execute"},
-        "whatsapp_draft": {"send", "hit", "message", "draft"},
-        "type_enter": {"send", "hit", "message"},
-        "hotkey": {"send", "press", "hit"},
-        "click": {"click"},
-        "uia_click": {"click", "press"},
-        "grounded_click": {"click"},
-        "type": {"type", "enter"},
-        "uia_type": {"type", "enter"},
-        "desktop": {"sleep", "lock"},
-    }
-    pending_verbs = action_verb_map.get(canonical_key, set())
+    pending_verbs = set(spec.confirm_verbs) if (spec and spec.confirm_verbs) else set()
 
     question_or_topic_words = {
         "what", "whats", "why", "how", "when", "where", "who", "which",

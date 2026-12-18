@@ -38,6 +38,7 @@ def execute_approved_through_gate(
     hands: Any,
     store: ApprovalStore,
     panic_monitor: Any = None,
+    source_approval: Optional[PendingApproval] = None,
 ) -> dict:
     """Issues a single-use ExecutionAuthorization and dispatches via ActionGate.execute()."""
     if gate is None:
@@ -57,7 +58,14 @@ def execute_approved_through_gate(
     if approval.expired(now):
         return {"success": False, "expired": True, "rule_id": "approval.expired", "message": "That approval expired before execution, so I cancelled it."}
 
-    auth = store.authorize(approval, call, expected_generation=taken_gen, now=now)
+    auth = store.authorize(
+        approval,
+        call,
+        confirmed=True,
+        expected_generation=taken_gen,
+        source_approval=source_approval,
+        now=now,
+    )
     if auth is None:
         logger.warning(f"🛡️ Could not issue execution authorization for action={call.name}, id={call.tool_call_id or 'none'}")
         return {"success": False, "denied": True, "rule_id": "fail_closed.missing_authorization", "message": "Approval could not be authorized for execution."}
@@ -142,6 +150,7 @@ def handle_reply(
     say = speak_fn or default_say or (lambda _msg: None)
 
     if approval.expired(time.monotonic()):
+        store.clear("expired")
         logger.info(f"⏱️ Pending approval expired after {approval.ttl_seconds:.0f}s; cleared.")
         return False
 
@@ -229,6 +238,7 @@ def handle_reply(
             return True
 
         active_approval = approval
+        source_approval = None
         reroute_notice = ""
         clean_lower = user_text.lower()
         if approved_call.name in ("write_file", "create_word_report"):
@@ -237,17 +247,20 @@ def handle_reply(
                 try:
                     amended = approval.amend_destination(reroute_folder)
                 except ValueError:
+                    store.clear("invalid_reroute_path")
                     logger.warning(f"🛡️ Rejected invalid reroute filename for {approved_call.name}; decision=rejected_path")
                     say("I couldn't determine a valid filename for that destination.")
                     return True
                 new_path = amended.target
                 b_name = os.path.basename(new_path)
                 if is_protected_path(new_path):
+                    store.clear("protected_reroute_path")
                     logger.warning(f"🛡️ Safety Shield blocked rerouted write for {approved_call.name}; decision=blocked_protected")
                     say(f"Safety Shield: I cannot write to protected file '{b_name}'.")
                     return True
                 if os.path.exists(new_path) and approval.overwrite_confirmed_path != new_path:
                     if dry_run:
+                        store.clear("dry_run_reroute_overwrite")
                         if hud:
                             hud.set_state("dry_run", b_name)
                         say(f"Dry-run active: previewed overwrite of '{b_name}' in {reroute_folder} without mutating desktop.")
@@ -276,6 +289,7 @@ def handle_reply(
                             hud.set_state("permission", b_name)
                         say(overwrite_msg)
                     return True
+                source_approval = approval
                 active_approval = amended
                 approved_call = amended.call
                 reroute_notice = f"Saved to {reroute_folder} instead."
@@ -291,6 +305,7 @@ def handle_reply(
         res = execute_approved_through_gate(
             approved_call, active_approval, exec_ctx, taken_gen,
             gate=gate, hands=hands, store=store, panic_monitor=panic_monitor,
+            source_approval=source_approval,
         )
         if res.get("dry_run_block"):
             if hud:
@@ -308,6 +323,7 @@ def handle_reply(
         if (panic_monitor and panic_monitor.abort_event.is_set()) or not store.is_valid_generation(taken_gen):
             return True
 
+        typed_action = bool(approved_call.spec and approved_call.spec.types_text)
         if res.get("requires_permission"):
             armed = arm_pending_permission(
                 store,
@@ -315,7 +331,7 @@ def handle_reply(
                 user_goal=user_goal or user_text,
                 remaining_actions=remaining,
                 tainted=perm_tainted or bool(res.get("untrusted_content")),
-                has_typed=perm_has_typed or (approved_call.name in {"type", "uia_type"}),
+                has_typed=perm_has_typed or typed_action,
                 is_messaging_turn=perm_is_messaging,
                 dry_run=dry_run,
                 panic_monitor=panic_monitor,
@@ -364,13 +380,14 @@ def handle_reply(
                 runner=runner,
                 run_turn_engine=run_turn_engine,
                 tainted=perm_tainted or bool(res.get("untrusted_content")),
-                has_typed=perm_has_typed or (approved_call.name in {"type", "uia_type"}),
+                has_typed=perm_has_typed or typed_action,
                 is_messaging_turn=perm_is_messaging,
             )
 
         return True
 
     elif resp_type == "negative":
+        store.clear("denied")
         denied_act = approval.raw_action_type if isinstance(approval.raw_action_type, str) else "unknown"
         logger.info(f"🛡️ User DENIED permission: action={denied_act}, decision=denied")
         if approval.is_send_message:
@@ -379,5 +396,6 @@ def handle_reply(
             say("Understood, action cancelled.")
         return True
 
+    store.clear("unrelated")
     logger.info("🛡️ Unrelated query received; clearing stale pending permission.")
     return False

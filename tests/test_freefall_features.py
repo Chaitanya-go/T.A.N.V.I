@@ -27,8 +27,8 @@ def _make_orchestrator_with_freefall(dry_run: bool = False):
     orch.hud = TanviHUD(enabled=True, headless=True)
     orch.safety_judge = SafetyJudge(dry_run=dry_run)
     orch.panic_monitor = PanicMonitor()
-    orch.pending_permission = None
-    orch.pending_user_goal = ""
+    from tanvi.agent.approvals import ApprovalStore
+    orch.approvals = ApprovalStore()
     orch.tts = MagicMock()
     orch.memory = MagicMock()
     orch.memory.search_memory.return_value = []
@@ -111,27 +111,29 @@ class TestPanicMonitor(unittest.TestCase):
 class TestSafetyJudge(unittest.TestCase):
     def test_readonly_observations_always_low_risk_even_in_dry_run(self):
         judge = SafetyJudge(dry_run=True)
+        from tanvi.safety.verdict import Decision
         for act in ("list_files: ~/Downloads", "system_vitals", "uia_list: Notepad", "get_active_window"):
             verdict = judge.evaluate(act)
-            self.assertEqual(verdict["risk"], "low", msg=f"Failed for {act}")
-            self.assertFalse(verdict["requires_permission"])
-            self.assertFalse(verdict["dry_run_block"])
+            self.assertEqual(verdict.risk, "low", msg=f"Failed for {act}")
+            self.assertIsNot(verdict.decision, Decision.NEEDS_APPROVAL)
+            self.assertFalse(verdict.dry_run_block)
 
     def test_high_risk_ui_click_intercepted(self):
+        from tanvi.safety.verdict import Decision
         judge = SafetyJudge(dry_run=False)
         verdict = judge.evaluate("uia_click: Checkout | Buy Now")
-        self.assertEqual(verdict["risk"], "high")
-        self.assertTrue(verdict["requires_permission"])
-        self.assertFalse(verdict["dry_run_block"])
+        self.assertEqual(verdict.risk, "high")
+        self.assertIs(verdict.decision, Decision.NEEDS_APPROVAL)
+        self.assertFalse(verdict.dry_run_block)
 
         verdict_confirmed = judge.evaluate("uia_click: Checkout | Buy Now", confirmed=True)
-        self.assertFalse(verdict_confirmed["requires_permission"])
+        self.assertIsNot(verdict_confirmed.decision, Decision.NEEDS_APPROVAL)
 
     def test_dry_run_blocks_mutating_actions(self):
         judge = SafetyJudge(dry_run=True)
         verdict = judge.evaluate("click: 500, 300")
-        self.assertTrue(verdict["dry_run_block"])
-        self.assertIn("Dry-Run", verdict["reason"])
+        self.assertTrue(verdict.dry_run_block)
+        self.assertIn("Dry-Run", verdict.reason)
 
 
 class TestTanviHUDAndHighlight(unittest.TestCase):
@@ -190,7 +192,7 @@ class TestOrchestratorFreefallIntegration(unittest.TestCase):
         orch.llm.chat_stream.return_value = iter(["<ACTION>uia_click: Amazon | Pay Now</ACTION>Proceeding."])
 
         out = orch.process_text_turn("Click Pay Now")
-        self.assertIsNotNone(orch.pending_permission)
+        self.assertIsNotNone(orch.approvals.peek())
         self.assertEqual(orch.hud.current_state, "permission")
         self.assertIn("pay now", out["speech"].lower())
         orch.hands.execute_action.assert_not_called()

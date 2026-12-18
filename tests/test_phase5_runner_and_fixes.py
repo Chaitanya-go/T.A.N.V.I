@@ -234,14 +234,30 @@ def test_write_approval_rejects_arbitrary_content_or_filename_substitution():
             write_verdict,
             call=replace(write_call, param="C:/tmp/evil.txt | original content"),
         )
-    # Pure directory resolution keeping exact basename and content allowed
+    # Pure directory resolution / Downloads reroute allowed; arbitrary directory rejected
+    dl_notes = os.path.abspath(os.path.join(os.path.expanduser("~/Downloads"), "notes.txt"))
     ok_app = PendingApproval.from_verdict(
         write_verdict,
-        call=replace(write_call, param=os.path.abspath("other_dir/notes.txt") + " | original content"),
+        call=replace(write_call, param=f"{dl_notes} | original content"),
     )
     assert ok_app.call.param.endswith("notes.txt | original content")
+    with pytest.raises(ValueError):
+        PendingApproval.from_verdict(
+            write_verdict,
+            call=replace(write_call, param="C:/Windows/Temp/notes.txt | original content"),
+        )
 
-    # Word report also rejects content/title substitution while allowing resolved .docx path
+    # Word report handles 'Quarterly Report | data' cleanly without crashing,
+    # rejects content/title or arbitrary dir substitution, and allows Documents/Downloads/Desktop
+    q_call = parse_action("create_word_report: Quarterly Report | data")
+    q_verdict = Verdict(Decision.NEEDS_APPROVAL, "high", "Allow doc?", "taint.sensitive", q_call)
+    q_resolved = os.path.abspath(os.path.join(os.path.expanduser("~/Documents"), "Quarterly_Report.docx"))
+    q_ok = PendingApproval.from_verdict(
+        q_verdict,
+        call=replace(q_call, param=f"{q_resolved} | Quarterly Report | data"),
+    )
+    assert "Quarterly_Report.docx" in q_ok.call.param
+
     doc_call = parse_action("create_word_report: Quarterly | Part one | Part two")
     doc_verdict = Verdict(Decision.NEEDS_APPROVAL, "high", "Allow doc?", "taint.sensitive", doc_call)
     with pytest.raises(ValueError):
@@ -249,9 +265,15 @@ def test_write_approval_rejects_arbitrary_content_or_filename_substitution():
             doc_verdict,
             call=replace(doc_call, param="Quarterly.docx | Quarterly | Tampered"),
         )
+    with pytest.raises(ValueError):
+        PendingApproval.from_verdict(
+            doc_verdict,
+            call=replace(doc_call, param="C:/Windows/Temp/Quarterly.docx | Quarterly | Part one | Part two"),
+        )
+    dl_doc = os.path.abspath(os.path.join(os.path.expanduser("~/Downloads"), "Quarterly.docx"))
     ok_doc = PendingApproval.from_verdict(
         doc_verdict,
-        call=replace(doc_call, param=os.path.abspath("out/Quarterly.docx") + " | Quarterly | Part one | Part two"),
+        call=replace(doc_call, param=f"{dl_doc} | Quarterly | Part one | Part two"),
     )
     assert "Part two" in ok_doc.call.param
 
@@ -278,7 +300,7 @@ def test_late_created_file_between_prompt_and_confirm_requires_fresh_overwrite_a
 
     t1 = orch.process_text_turn("look at screen and write late_notes.txt")
     assert t1["status"] == "awaiting_approval"
-    assert orch.pending_permission["overwrite_confirmed_path"] is None
+    assert orch.approvals.peek().overwrite_confirmed_path is None
     assert not target_txt.exists()
 
     # File is created by another process AFTER prompt, BEFORE user approves
@@ -289,8 +311,9 @@ def test_late_created_file_between_prompt_and_confirm_requires_fresh_overwrite_a
     assert target_txt.read_text(encoding="utf-8") == "IMPORTANT ORIGINAL DATA"
     assert t2["status"] == "awaiting_approval"
     assert "already exists" in t2["speech"].lower()
-    assert orch.pending_permission is not None
-    assert orch.pending_permission["overwrite_confirmed_path"] == os.path.abspath(str(target_txt))
+    cur_ow = orch.approvals.peek()
+    assert cur_ow is not None
+    assert cur_ow.overwrite_confirmed_path == os.path.abspath(str(target_txt))
 
     # User explicitly confirms overwrite -> now file updates
     t3 = orch.process_text_turn("yes")
@@ -317,7 +340,7 @@ def test_late_created_docx_and_embedded_pipes_preserved(tmp_path):
 
     t1 = orch.process_text_turn("look at screen and create report")
     assert t1["status"] == "awaiting_approval"
-    assert orch.pending_permission["overwrite_confirmed_path"] is None
+    assert orch.approvals.peek().overwrite_confirmed_path is None
 
     # Create preexisting docx after prompt
     target_docx.write_bytes(b"PREEXISTING")
@@ -391,3 +414,269 @@ def test_action_runner_returns_typed_step_result_statuses():
 
     err_res = runner.run([parse_action("nonexistent_cmd: x")], "run cmd", None, 1)
     assert err_res.status is StepStatus.ERROR
+
+
+# ---------------------------------------------------------------------------
+# Phase V Review Regressions (#1–#7 + Windows COM focus validation)
+# ---------------------------------------------------------------------------
+
+def test_phase5_review_1_native_tool_calling_enabled_and_passes_schemas():
+    from tanvi.agent.llm import LLMClient
+
+    orch = _make_orchestrator()
+    # Wire a mock LLM matching real LLMClient.chat_stream signature (has tools=...)
+    captured = {}
+
+    def fake_chat_stream(user_text, image_bytes=None, tools=None):
+        captured["tools"] = tools
+        return iter(["Done."])
+
+    orch.llm = SimpleNamespace(
+        system_prompt="sys",
+        history=[{"role": "system", "content": "sys"}],
+        last_tool_calls=[],
+        chat_stream=fake_chat_stream,
+    )
+    assert orch._llm_supports_tools_kwarg() is True
+    # Also verify real LLMClient.chat_stream signature is detected
+    real_llm = LLMClient(model_name="qwen2.5:3b", system_prompt="sys", provider="ollama", persist_chat_history=False)
+    orch_real = _make_orchestrator()
+    orch_real.llm = real_llm
+    assert orch_real._llm_supports_tools_kwarg() is True
+
+    res = orch.process_text_turn("hello")
+    assert res["status"] == "complete"
+    assert isinstance(captured["tools"], list)
+    assert len(captured["tools"]) == 36
+
+
+def test_phase5_review_2_authorization_non_reissuable_and_binds_metadata():
+    hands = MagicMock()
+    hands.execute_action.return_value = {"success": True, "message": "Ok"}
+    store = ApprovalStore()
+    gate = ActionGate(dry_run=False, hands=hands, approval_store=store)
+
+    send_call = parse_action("hotkey: enter", source="approval")
+    wa_approval = PendingApproval(
+        call=send_call,
+        reason="Shall I send?",
+        rule_id="messaging.enter_after_type",
+        user_goal="message Alex",
+        remaining=(),
+        tainted=False,
+        created_at=100.0,
+        ttl_seconds=45.0,
+        kind="send_message",
+        expected_recipient="Alex",
+        expected_draft="Real draft",
+        raw_action_type="whatsapp_draft",
+        raw_param="enter",
+    )
+    store.set(wa_approval)
+
+    # 1. Pre-confirmation authorize MUST be rejected (not yet taken/confirmed)
+    assert store.authorize(wa_approval, send_call, expected_generation=store.generation, now=101.0) is None
+    # 2. confirmed=False MUST be rejected
+    taken, gen = store.take_with_generation()
+    assert store.authorize(taken, send_call, confirmed=False, expected_generation=gen, now=101.0) is None
+
+    # 3. Altered WhatsApp metadata MUST be rejected by authorize AND consume_authorization
+    tampered = replace(taken, expected_recipient="Attacker", expected_draft="Evil draft")
+    assert store.authorize(tampered, send_call, expected_generation=gen, now=101.0) is None
+
+    # 4. Valid single issuance succeeds ONCE; second authorize call (reissuance) returns None
+    auth = store.authorize(taken, send_call, expected_generation=gen, now=101.0)
+    assert auth is not None
+    assert store.authorize(taken, send_call, expected_generation=gen, now=101.0) is None
+
+    # 5. Tampered approval with original auth is rejected by ActionGate.execute()
+    res_tampered = gate.execute(send_call, tampered, authorization=auth, now=102.0)
+    assert res_tampered["success"] is False and res_tampered["denied"] is True
+    hands.confirm_whatsapp_send.assert_not_called()
+
+    # 6. Clear invalidates taken slot so authorize afterwards returns None even with default expected_generation
+    store2 = ApprovalStore()
+    store2.set(wa_approval)
+    t2, g2 = store2.take_with_generation()
+    store2.clear("cancelled")
+    assert store2.authorize(t2, send_call, now=102.0) is None
+
+
+def test_phase5_review_3_word_report_quarterly_title_and_invalid_graceful_error():
+    orch = _make_orchestrator(dry_run=False, hands=DesktopController(uia=None))
+    orch.vision.is_visual_request = lambda _: True
+    orch.vision.capture_screen = lambda: b"IMG"
+    orch.llm = MagicMock()
+    orch.llm.system_prompt = "sys"
+    orch.llm.history = [{"role": "system", "content": "sys"}]
+    orch.llm.last_tool_calls = []
+    orch.llm.chat_stream.side_effect = [iter(["<ACTION>create_word_report: Quarterly Report | data</ACTION>"])]
+
+    res = orch.process_text_turn("look at screen and create report Quarterly Report | data")
+    assert res["status"] == "awaiting_approval"
+    cur = orch.approvals.peek()
+    assert cur is not None and cur.call is not None
+    assert "Quarterly_Report.docx" in cur.call.param
+
+    # Invalid write path fails gracefully in ActionRunner instead of raising unhandled ValueError
+    runner = orch._get_runner()
+    bad_res = runner.run([parse_action("write_file:  | empty name")], "write empty", b"IMG", 1, tainted=True)
+    assert bad_res.status is StepStatus.ERROR
+
+
+def test_phase5_review_4_atomic_write_and_safe_cleanup_never_deletes_replacement(tmp_path):
+    target_txt = tmp_path / "atomic.txt"
+    hands = DesktopController(uia=None)
+    res_perm = hands.write_file(f"{target_txt} | hello", confirmed=False)
+    assert res_perm["requires_permission"] is True
+
+    # Simulate replacement file appearing before write -> refused with fresh overwrite gate
+    target_txt.write_text("KEEP_ME", encoding="utf-8")
+    res_race = hands.write_file(f"{target_txt} | overwrite", confirmed=True, allow_overwrite=False)
+    assert res_race["requires_permission"] is True
+    assert target_txt.read_text(encoding="utf-8") == "KEEP_ME"
+
+    # Exception cleanup checks inode ownership (different inode is never unlinked)
+    from tanvi.actions.write_paths import unlink_if_owned
+    unrelated = tmp_path / "unrelated.txt"
+    unrelated.write_text("DO_NOT_DELETE", encoding="utf-8")
+    real_stat = os.stat(unrelated)
+    fake_owned = (int(real_stat.st_dev), int(real_stat.st_ino) + 999999)
+    unlink_if_owned(str(unrelated), fake_owned)
+    assert unrelated.read_text(encoding="utf-8") == "DO_NOT_DELETE"
+
+
+def test_phase5_review_5_whatsapp_requires_fresh_element_com_focus_and_window():
+    hands = DesktopController(uia=MagicMock())
+    hands.uia.is_available.return_value = True
+    hands.open_application = lambda _: {"success": True}
+    hands._bring_window_to_foreground = lambda _: 101
+    hands.click_screen = MagicMock(return_value={"success": True})
+    hands._press_key = MagicMock()
+
+    stale_ok_el = SimpleNamespace(
+        CurrentHasKeyboardFocus=1,  # Real Windows COM int TRUE
+        GetCurrentPattern=lambda _: SimpleNamespace(CurrentValue="Hello"),
+    )
+
+    # 1. Missing second element (None) MUST NOT fall back to stale msg_el
+    hands.get_active_window = lambda: {"success": True, "active_title": "WhatsApp"}
+    hands._inspect_whatsapp_chat_box = MagicMock(side_effect=[
+        ({"name": "Type a message to Alex", "center": (900, 820)}, "Alex", stale_ok_el),
+        ({"name": "Type a message to Alex", "center": (900, 820)}, "Alex", None),
+    ])
+    res_no_fallback = hands.confirm_whatsapp_send(expected_recipient="Alex", expected_draft="Hello")
+    assert res_no_fallback["success"] is False
+    hands._press_key.assert_not_called()
+
+    # 2. Foreground window changing right before Enter rejects send
+    hands.get_active_window = MagicMock(side_effect=[
+        {"success": True, "active_title": "WhatsApp"},
+        {"success": True, "active_title": "Notepad"},
+    ])
+    hands._inspect_whatsapp_chat_box = MagicMock(
+        return_value=({"name": "Type a message to Alex", "center": (900, 820)}, "Alex", stale_ok_el)
+    )
+    res_win_flip = hands.confirm_whatsapp_send(expected_recipient="Alex", expected_draft="Hello")
+    assert res_win_flip["success"] is False
+    hands._press_key.assert_not_called()
+
+    # 3. COM integer focus 0 rejected; real COM int 1 accepted (and validate live Windows COM if available)
+    com_zero_el = SimpleNamespace(
+        CurrentHasKeyboardFocus=0,
+        GetCurrentPattern=lambda _: SimpleNamespace(CurrentValue="Hello"),
+    )
+    hands.get_active_window = lambda: {"success": True, "active_title": "WhatsApp"}
+    hands._inspect_whatsapp_chat_box = MagicMock(
+        return_value=({"name": "Type a message to Alex", "center": (900, 820)}, "Alex", com_zero_el)
+    )
+    assert hands.confirm_whatsapp_send(expected_recipient="Alex", expected_draft="Hello")["success"] is False
+    hands._press_key.assert_not_called()
+
+    hands._inspect_whatsapp_chat_box = MagicMock(
+        return_value=({"name": "Type a message to Alex", "center": (900, 820)}, "Alex", stale_ok_el)
+    )
+    assert hands.confirm_whatsapp_send(expected_recipient="Alex", expected_draft="Hello")["success"] is True
+    assert [c.args[0] for c in hands._press_key.call_args_list] == [VK_RETURN]
+
+    # Validate native COM CurrentHasKeyboardFocus type if COM UIA initializes on Windows host
+    from tanvi.perception.uia import WindowsUIAutomation
+    eng = WindowsUIAutomation()
+    if eng.is_available():
+        focused = eng.uia.GetFocusedElement()
+        if focused is not None:
+            raw_focus = getattr(focused, "CurrentHasKeyboardFocus", None)
+            assert isinstance(raw_focus, (bool, int))
+
+
+def test_phase5_review_6_dry_run_no_contradiction_and_multi_action_previews():
+    orch = _make_orchestrator(dry_run=True, hands=MagicMock())
+
+    # 1. Multi-action sequence previews ALL skipped actions instead of stopping after the first
+    runner = orch._get_runner()
+    multi = runner.run(
+        [parse_action("type: test"), parse_action("write_file: out.txt | hello")],
+        "type test and write out.txt",
+        None,
+        1,
+    )
+    assert multi.status is StepStatus.DRY_RUN
+    assert multi.skipped_dry_ops == ("action 'type'", "action 'write_file'")
+    assert "type" in multi.verified_speech.lower()
+    assert "write_file" in multi.verified_speech.lower()
+
+    # 2. Multi-step observation filters contradictory execution claim while keeping factual answer
+    orch.web_searcher.search.return_value = "Pune 28C"
+    orch.llm = MagicMock()
+    orch.llm.system_prompt = "sys"
+    orch.llm.history = [{"role": "system", "content": "sys"}]
+    orch.llm.last_tool_calls = []
+    orch.llm.chat_stream.side_effect = [
+        iter(["<ACTION>type: test</ACTION><SEARCH>weather Pune</SEARCH>"]),
+        iter(["I typed test. Pune is 28 degrees Celsius."]),
+    ]
+    res = orch._run_turn_engine("type test and check Pune weather")
+    assert res["status"] == "complete"
+    assert "i typed test" not in res["speech"].lower()
+    assert "28 degrees celsius" in res["speech"].lower()
+    assert "action 'type'" in res["speech"].lower()
+
+
+def test_phase5_review_7_repeated_downloads_reroute_does_not_loop(tmp_path):
+    orch = _make_orchestrator(dry_run=False, hands=DesktopController(uia=None))
+    orig = tmp_path / "loop_check.txt"
+    call = parse_action(f"write_file: {orig} | new body")
+    dl_path = os.path.abspath(os.path.join(os.path.expanduser("~/Downloads"), "loop_check.txt"))
+
+    orch._set_pending_permission({
+        "action_type": "write_file",
+        "target": str(orig),
+        "param": f"{orig} | new body",
+        "call": call,
+    })
+
+    wrote_calls = []
+    orig_exec = orch.hands.execute_action
+
+    def spy_exec(c, confirmed=False, allow_overwrite=False):
+        wrote_calls.append((c.param, confirmed, allow_overwrite))
+        if confirmed and allow_overwrite:
+            return {"success": True, "target": dl_path, "message": "Wrote Downloads file."}
+        return orig_exec(c, confirmed=confirmed, allow_overwrite=allow_overwrite)
+
+    orch.hands.execute_action = spy_exec
+
+    with patch("tanvi.agent.approval_flow.os.path.exists", side_effect=lambda p: os.path.abspath(p) == dl_path):
+        # Turn 2: first "yes, save it in Downloads" asks for overwrite confirmation ONCE
+        assert orch._execute_pending_permission("yes, save it in Downloads") is True
+        cur = orch.approvals.peek()
+        assert cur is not None
+        assert cur.overwrite_confirmed_path == dl_path
+        assert len(wrote_calls) == 0
+
+        # Turn 3: repeating "yes, save it in Downloads" executes instead of looping!
+        assert orch._execute_pending_permission("yes, save it in Downloads") is True
+        assert orch.approvals.peek() is None
+        assert len(wrote_calls) == 1
+        assert wrote_calls[0][1] is True and wrote_calls[0][2] is True
+

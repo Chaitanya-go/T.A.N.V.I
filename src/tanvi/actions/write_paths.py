@@ -1,0 +1,182 @@
+"""
+src/tanvi/actions/write_paths.py — Shared authoritative write-path resolution and write-plan parser.
+
+Used identically by file/document execution handlers, ActionRunner overwrite checks,
+ActionGate destination inspection, and PendingApproval validation/rerouting.
+"""
+
+import difflib
+import os
+import re
+from typing import Tuple
+
+from tanvi.paths import PROJECT_ROOT
+
+
+def resolve_folder_path(folder_path: str) -> str:
+    """Resolves named folders and relative subfolders including fuzzy subfolder matching."""
+    if not folder_path:
+        return str(PROJECT_ROOT)
+
+    clean = folder_path.strip().strip('"').strip("'").replace("\\", "/")
+    clean = re.sub(r"\bunderscore\b", "_", clean, flags=re.IGNORECASE).strip()
+    clean = re.sub(r"^(?:tanvi|t\.a\.n\.v\.i)[/\\]?", "", clean, flags=re.IGNORECASE)
+
+    if not clean or clean in (".", "workspace", "project", "tanvi"):
+        return str(PROJECT_ROOT)
+
+    expanded = os.path.expanduser(clean)
+    if os.path.isdir(expanded):
+        return os.path.abspath(expanded)
+
+    alias_roots = {
+        "downloads": os.path.expanduser("~/Downloads"),
+        "download": os.path.expanduser("~/Downloads"),
+        "desktop": os.path.expanduser("~/Desktop"),
+        "documents": os.path.expanduser("~/Documents"),
+        "document": os.path.expanduser("~/Documents"),
+    }
+
+    parts = [p for p in clean.split("/") if p]
+    first_lower = parts[0].lower()
+    if first_lower in alias_roots:
+        cur_dir = alias_roots[first_lower]
+        sub_parts = parts[1:]
+    elif os.path.isabs(expanded):
+        parent_dir, trailing_seg = os.path.split(os.path.abspath(expanded))
+        if trailing_seg and os.path.isdir(parent_dir):
+            cur_dir = parent_dir
+            sub_parts = [trailing_seg]
+        else:
+            return os.path.abspath(expanded)
+    else:
+        cur_dir = str(PROJECT_ROOT)
+        sub_parts = parts
+        if not os.path.exists(os.path.join(cur_dir, parts[0])):
+            for cand_root in [
+                os.path.expanduser("~/Downloads"),
+                os.path.expanduser("~/Desktop"),
+                os.path.expanduser("~/Documents"),
+            ]:
+                if os.path.isdir(os.path.join(cand_root, parts[0])):
+                    cur_dir = cand_root
+                    break
+
+    for seg in sub_parts:
+        exact = os.path.join(cur_dir, seg)
+        if os.path.isdir(exact):
+            cur_dir = os.path.abspath(exact)
+            continue
+        try:
+            dirs = [d for d in os.listdir(cur_dir) if os.path.isdir(os.path.join(cur_dir, d))]
+        except OSError:
+            return os.path.abspath(os.path.join(cur_dir, seg))
+
+        ci_match = next((d for d in dirs if d.lower() == seg.lower()), None)
+        if ci_match:
+            cur_dir = os.path.abspath(os.path.join(cur_dir, ci_match))
+            continue
+
+        prefix_match = next((d for d in dirs if seg.lower() in d.lower() or d.lower().startswith(seg.lower())), None)
+        if prefix_match:
+            cur_dir = os.path.abspath(os.path.join(cur_dir, prefix_match))
+            continue
+
+        fuzzy = difflib.get_close_matches(seg, dirs, n=1, cutoff=0.55)
+        if fuzzy:
+            cur_dir = os.path.abspath(os.path.join(cur_dir, fuzzy[0]))
+            continue
+
+        return os.path.abspath(os.path.join(cur_dir, seg))
+
+    return cur_dir
+
+
+def resolve_target_write_path(raw_path: str) -> str:
+    """Resolves destination paths for writing files, anchoring relative paths to PROJECT_ROOT."""
+    clean_path = re.sub(r"^(?:tanvi|t\.a\.n\.v\.i)[\\/]", "", (raw_path or "").strip().strip('"').strip("'"), flags=re.IGNORECASE)
+    clean_path = clean_path.replace("\\", "/")
+
+    if "/" in clean_path and not os.path.isabs(clean_path):
+        dir_part, fname = clean_path.rsplit("/", 1)
+        resolved_dir = resolve_folder_path(dir_part)
+        return os.path.abspath(os.path.join(resolved_dir, fname))
+
+    if not os.path.isabs(clean_path) and not clean_path.startswith((".", "/")):
+        return os.path.abspath(os.path.join(str(PROJECT_ROOT), clean_path))
+    return os.path.abspath(os.path.expanduser(clean_path))
+
+
+def plan_word_report(param: str) -> Tuple[str, str, str]:
+    """Single authoritative parser for create_word_report -> (doc_path, title, content)."""
+    raw = param or ""
+    head, sep1, rest = raw.partition("|")
+    if sep1:
+        first = head.strip().strip('"').strip("'")
+        if first.lower().endswith(".docx") and "|" in rest:
+            title_part, _, body = rest.partition("|")
+            doc_path = resolve_target_write_path(first)
+            title = title_part.strip()
+            content = body.strip()
+        else:
+            content = rest.strip()
+            if first.lower().endswith(".docx") or "/" in first or "\\" in first:
+                doc_path = resolve_target_write_path(first if first.lower().endswith(".docx") else first + ".docx")
+                title = os.path.splitext(os.path.basename(doc_path))[0].replace("_", " ")
+            else:
+                title = first or "Report"
+                safe_filename = re.sub(r"[^a-zA-Z0-9_\- ]", "", title).replace(" ", "_")[:40] or "Report"
+                doc_path = os.path.abspath(os.path.join(os.path.expanduser("~/Documents"), f"{safe_filename}.docx"))
+    else:
+        title = head.strip() or "Report"
+        content = ""
+        safe_filename = re.sub(r"[^a-zA-Z0-9_\- ]", "", title).replace(" ", "_")[:40] or "Report"
+        doc_path = os.path.abspath(os.path.join(os.path.expanduser("~/Documents"), f"{safe_filename}.docx"))
+    return os.path.abspath(doc_path), title, content
+
+
+def plan_write_action(action_name: str, param: str) -> Tuple[str, str, str]:
+    """Resolves (abs_path, title_or_empty, content) for write_file and create_word_report."""
+    if action_name == "create_word_report":
+        return plan_word_report(param)
+    if action_name == "write_file":
+        head, sep, tail = (param or "").partition("|")
+        raw_path = head.strip().strip('"').strip("'")
+        if not raw_path:
+            raise ValueError("Missing destination filename for write_file.")
+        resolved = resolve_target_write_path(raw_path)
+        content = tail.strip() if sep else ""
+        return os.path.abspath(resolved), "", content
+    raise ValueError(f"Unsupported write action: {action_name!r}")
+
+
+def allowed_write_destinations(action_name: str, orig_param: str) -> Tuple[str, str, str]:
+    """Returns (orig_resolved_path, downloads_reroute_path, desktop_reroute_path)."""
+    orig_path, _, _ = plan_write_action(action_name, orig_param)
+    b_name = os.path.basename(orig_path)
+    if not b_name or b_name in (".", ".."):
+        raise ValueError("Invalid destination basename.")
+    return (
+        os.path.abspath(orig_path),
+        os.path.abspath(os.path.join(os.path.expanduser("~/Downloads"), b_name)),
+        os.path.abspath(os.path.join(os.path.expanduser("~/Desktop"), b_name)),
+    )
+
+
+def owned_file_identity(fd: int) -> Tuple[int, int]:
+    """Returns (st_dev, st_ino) for an open file descriptor when supported by the OS."""
+    st = os.fstat(fd)
+    return int(getattr(st, "st_dev", 0) or 0), int(getattr(st, "st_ino", 0) or 0)
+
+
+def unlink_if_owned(filepath: str, owned_id: Tuple[int, int]) -> None:
+    """Deletes filepath only if it still refers to the same inode we exclusively created."""
+    dev, ino = owned_id
+    if not ino:
+        return
+    try:
+        cur = os.stat(filepath)
+        if int(getattr(cur, "st_dev", 0) or 0) == dev and int(getattr(cur, "st_ino", 0) or 0) == ino:
+            os.unlink(filepath)
+    except OSError:
+        pass

@@ -7,6 +7,7 @@ prompts), speech_stream.py (streaming sentence splitting), tool_calls.py (native
 
 from dataclasses import replace
 import datetime
+import inspect
 import random
 import re
 import time
@@ -169,71 +170,6 @@ class TanviOrchestrator:
             store = ApprovalStore()
             self.approvals = store
         return store
-
-    # shortcut: temporary compatibility properties for tests until Phase 6
-    @property
-    def pending_permission(self) -> Optional[dict]:
-        cur = self._approval_store().peek()
-        return cur.to_compat_dict() if cur is not None else None
-
-    @pending_permission.setter
-    def pending_permission(self, value: Optional[Any]):
-        store = self._approval_store()
-        if value is None:
-            store.clear()
-        elif isinstance(value, PendingApproval):
-            store.set(value)
-        elif isinstance(value, dict):
-            ttl = float(getattr(self, "permission_ttl_seconds", 45.0))
-            store.set(PendingApproval.from_dict(value, ttl_seconds=ttl, now=time.monotonic()))
-        else:
-            raise TypeError(f"Unsupported pending_permission value: {type(value).__name__}")
-
-    @property
-    def pending_user_goal(self) -> str:
-        cur = self._approval_store().peek()
-        return cur.user_goal if cur is not None else ""
-
-    @pending_user_goal.setter
-    def pending_user_goal(self, value: str):
-        self._approval_store().update(lambda c: replace(c, user_goal=str(value or "")) if c else None)
-
-    @property
-    def pending_remaining_actions(self) -> List[ActionCall]:
-        cur = self._approval_store().peek()
-        return list(cur.remaining) if cur is not None else []
-
-    @pending_remaining_actions.setter
-    def pending_remaining_actions(self, value: Optional[List[ActionCall]]):
-        rem = tuple(value or ())
-        self._approval_store().update(lambda c: replace(c, remaining=rem) if c else None)
-
-    @property
-    def pending_tainted(self) -> bool:
-        cur = self._approval_store().peek()
-        return bool(cur.tainted) if cur is not None else False
-
-    @pending_tainted.setter
-    def pending_tainted(self, value: bool):
-        self._approval_store().update(lambda c: replace(c, tainted=bool(value)) if c else None)
-
-    @property
-    def pending_has_typed(self) -> bool:
-        cur = self._approval_store().peek()
-        return bool(cur.has_typed) if cur is not None else False
-
-    @pending_has_typed.setter
-    def pending_has_typed(self, value: bool):
-        self._approval_store().update(lambda c: replace(c, has_typed=bool(value)) if c else None)
-
-    @property
-    def pending_is_messaging_turn(self) -> bool:
-        cur = self._approval_store().peek()
-        return bool(cur.is_messaging_turn) if cur is not None else False
-
-    @pending_is_messaging_turn.setter
-    def pending_is_messaging_turn(self, value: bool):
-        self._approval_store().update(lambda c: replace(c, is_messaging_turn=bool(value)) if c else None)
 
     def _clear_pending_permission(self, reason: str = "clear"):
         self._approval_store().clear(reason)
@@ -620,10 +556,34 @@ class TanviOrchestrator:
 
 
     def _llm_supports_tools_kwarg(self) -> bool:
-        try:
-            return "tools" in inspect.signature(self.llm.chat_stream).parameters
-        except Exception:
+        chat_fn = getattr(getattr(self, "llm", None), "chat_stream", None)
+        if chat_fn is None:
             return False
+        try:
+            sig = inspect.signature(chat_fn)
+        except (TypeError, ValueError):
+            return False
+        return "tools" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+
+    @staticmethod
+    def _filter_dry_run_contradictions(text: str) -> str:
+        """Drops unverified execution-claim sentences when dry-run skipped mutations, keeping factual answers."""
+        clean = (text or "").strip()
+        if not clean:
+            return ""
+        claim_re = re.compile(
+            r"\b(?:"
+            r"i(?:'ve| have)?\s+(?:just\s+)?(?:typed|written|wrote|saved|created|deleted|opened|closed|clicked|pressed|sent|run|executed|updated|changed|remembered|set)"
+            r"|i\s+(?:typed|wrote|saved|created|deleted|opened|closed|clicked|pressed|sent|ran|executed|updated|changed|remembered|set)\b"
+            r"|successfully\s+(?:typed|wrote|saved|created|deleted|opened|closed|clicked|pressed|sent|executed|updated)"
+            r"|message\s+has\s+been\s+sent"
+            r")\b",
+            re.IGNORECASE,
+        )
+        kept = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean) if s.strip() and not claim_re.search(s)]
+        return " ".join(kept).strip()
 
     # ------------------------------------------------------------------
     # Unified Closed-Loop Turn Engine (shared by process_text_turn & run)
@@ -654,10 +614,11 @@ class TanviOrchestrator:
                 panic_monitor.clear()
 
             if self._execute_pending_permission(effective_user_text, speak_fn=on_sentence):
-                if self.pending_permission is not None:
+                pending_obj = self._approval_store().peek()
+                if pending_obj is not None:
                     return {
                         "status": "awaiting_approval",
-                        "speech": self.pending_permission.get("message", "I need your permission before proceeding."),
+                        "speech": pending_obj.reason or "I need your permission before proceeding.",
                         "steps": 0,
                         "actions": [],
                         "interrupted": False,
@@ -883,12 +844,17 @@ class TanviOrchestrator:
                     earlier_ops = [op for op in turn_skipped_dry_ops if op not in done_outcome.skipped_dry_ops]
                     earlier_notice = f"Dry-run active: skipped {', '.join(earlier_ops)}." if earlier_ops else ""
                     preview_part = done_outcome.verified_speech or f"Dry-run active: skipped {', '.join(done_outcome.skipped_dry_ops)}."
-                    answer = clean_for_speech(full_response) if turn_had_observation else ""
+                    raw_answer = clean_for_speech(full_response) if turn_had_observation else ""
+                    answer = self._filter_dry_run_contradictions(raw_answer) if raw_answer else ""
                     final_speech = " ".join(p for p in (answer, preview_part, earlier_notice) if p).strip()
                     if on_sentence and final_speech:
                         on_sentence(final_speech)
                 else:
-                    base_speech = done_outcome.verified_speech or clean_for_speech(full_response)
+                    base_speech = done_outcome.verified_speech or (
+                        self._filter_dry_run_contradictions(clean_for_speech(full_response))
+                        if dry_skip_notice
+                        else clean_for_speech(full_response)
+                    )
                     final_speech = f"{base_speech} {dry_skip_notice}".strip() if dry_skip_notice else base_speech
                     if on_sentence:
                         if done_outcome.verified_speech or dry_skip_notice:
@@ -899,7 +865,8 @@ class TanviOrchestrator:
                 break
 
             if dry_skip_notice:
-                answer = clean_for_speech(full_response) if turn_had_observation else ""
+                raw_answer = clean_for_speech(full_response) if turn_had_observation else ""
+                answer = self._filter_dry_run_contradictions(raw_answer) if raw_answer else ""
                 final_speech = f"{answer} {dry_skip_notice}".strip() if answer else dry_skip_notice
                 if on_sentence and final_speech:
                     on_sentence(final_speech)
@@ -1059,7 +1026,7 @@ class TanviOrchestrator:
                 def _emit_sentence(sent: str):
                     if not sent or not sent.strip():
                         return
-                    if hud and not self.pending_permission:
+                    if hud and self._approval_store().peek() is None:
                         hud.set_state("speaking", user_text)
                     self.tts.speak(sent)
 

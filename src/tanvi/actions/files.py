@@ -20,6 +20,12 @@ from tanvi.actions.common import (
     logger,
     send_to_recycle_bin,
 )
+from tanvi.actions.write_paths import (
+    owned_file_identity,
+    resolve_folder_path,
+    resolve_target_write_path,
+    unlink_if_owned,
+)
 from tanvi.safety.policy import (
     DANGEROUS_FILE_EXTENSIONS,
     DANGEROUS_SHELL_APPS,
@@ -31,81 +37,7 @@ from tanvi.safety.policy import (
 class FilesMixin:
     def _resolve_folder_path(self, folder_path: str) -> str:
         """Resolves named folders and relative subfolders including fuzzy subfolder matching."""
-        if not folder_path:
-            return str(PROJECT_ROOT)
-
-        clean = folder_path.strip().strip('"').strip("'").replace("\\", "/")
-        clean = re.sub(r"\bunderscore\b", "_", clean, flags=re.IGNORECASE).strip()
-        clean = re.sub(r"^(?:tanvi|t\.a\.n\.v\.i)[/\\]?", "", clean, flags=re.IGNORECASE)
-
-        if not clean or clean in (".", "workspace", "project", "tanvi"):
-            return str(PROJECT_ROOT)
-
-        expanded = os.path.expanduser(clean)
-        if os.path.isdir(expanded):
-            return os.path.abspath(expanded)
-
-        alias_roots = {
-            "downloads": os.path.expanduser("~/Downloads"),
-            "download": os.path.expanduser("~/Downloads"),
-            "desktop": os.path.expanduser("~/Desktop"),
-            "documents": os.path.expanduser("~/Documents"),
-            "document": os.path.expanduser("~/Documents"),
-        }
-
-        parts = [p for p in clean.split("/") if p]
-        first_lower = parts[0].lower()
-        if first_lower in alias_roots:
-            cur_dir = alias_roots[first_lower]
-            sub_parts = parts[1:]
-        elif os.path.isabs(expanded):
-            parent_dir, trailing_seg = os.path.split(os.path.abspath(expanded))
-            if trailing_seg and os.path.isdir(parent_dir):
-                cur_dir = parent_dir
-                sub_parts = [trailing_seg]
-            else:
-                return os.path.abspath(expanded)
-        else:
-            cur_dir = str(PROJECT_ROOT)
-            sub_parts = parts
-            if not os.path.exists(os.path.join(cur_dir, parts[0])):
-                for cand_root in [
-                    os.path.expanduser("~/Downloads"),
-                    os.path.expanduser("~/Desktop"),
-                    os.path.expanduser("~/Documents"),
-                ]:
-                    if os.path.isdir(os.path.join(cand_root, parts[0])):
-                        cur_dir = cand_root
-                        break
-
-        for seg in sub_parts:
-            exact = os.path.join(cur_dir, seg)
-            if os.path.isdir(exact):
-                cur_dir = os.path.abspath(exact)
-                continue
-            try:
-                dirs = [d for d in os.listdir(cur_dir) if os.path.isdir(os.path.join(cur_dir, d))]
-            except Exception:
-                return os.path.abspath(os.path.join(cur_dir, seg))
-
-            ci_match = next((d for d in dirs if d.lower() == seg.lower()), None)
-            if ci_match:
-                cur_dir = os.path.abspath(os.path.join(cur_dir, ci_match))
-                continue
-
-            prefix_match = next((d for d in dirs if seg.lower() in d.lower() or d.lower().startswith(seg.lower())), None)
-            if prefix_match:
-                cur_dir = os.path.abspath(os.path.join(cur_dir, prefix_match))
-                continue
-
-            fuzzy = difflib.get_close_matches(seg, dirs, n=1, cutoff=0.55)
-            if fuzzy:
-                cur_dir = os.path.abspath(os.path.join(cur_dir, fuzzy[0]))
-                continue
-
-            return os.path.abspath(os.path.join(cur_dir, seg))
-
-        return cur_dir
+        return resolve_folder_path(folder_path)
 
     def _is_generic_pdf_query(self, clean_name: str) -> bool:
         """True only when user asks generically for 'random/any/latest pdf' without a filename."""
@@ -274,6 +206,9 @@ class FilesMixin:
         aliases=[],
         risk="medium",
         read_only=False,
+        taint_sensitive=True,
+        open_world=True,
+        confirm_verbs=("open", "launch"),
         description="Opens a document or file in its default program or a specified app. Executables, scripts, shortcuts, and fuzzy matches require confirmation.",
         param_description="Filename or path, optionally 'file | app_name'",
     )
@@ -454,6 +389,8 @@ class FilesMixin:
         risk="high",
         read_only=True,
         requires_confirmation=True,
+        self_gated=True,
+        confirm_verbs=("read", "open", "summarize"),
         description="Reads text/PDF/Word documents or summarizes all supported files in a folder under confirmation.",
         param_description="Filename, path, or folder path",
     )
@@ -523,17 +460,7 @@ class FilesMixin:
 
     def _resolve_target_write_path(self, raw_path: str) -> str:
         """Resolves destination paths for writing files, anchoring relative paths to PROJECT_ROOT."""
-        clean_path = re.sub(r"^(?:tanvi|t\.a\.n\.v\.i)[\\/]", "", raw_path.strip().strip('"').strip("'"), flags=re.IGNORECASE)
-        clean_path = clean_path.replace("\\", "/")
-
-        if "/" in clean_path and not os.path.isabs(clean_path):
-            dir_part, fname = clean_path.rsplit("/", 1)
-            resolved_dir = self._resolve_folder_path(dir_part)
-            return os.path.abspath(os.path.join(resolved_dir, fname))
-
-        if not os.path.isabs(clean_path) and not clean_path.startswith((".", "/")):
-            return os.path.abspath(os.path.join(str(PROJECT_ROOT), clean_path))
-        return os.path.abspath(os.path.expanduser(clean_path))
+        return resolve_target_write_path(raw_path)
 
     @action(
         name="write_file",
@@ -541,14 +468,18 @@ class FilesMixin:
         risk="high",
         read_only=False,
         requires_confirmation=True,
+        taint_sensitive=True,
+        self_gated=True,
+        destructive=True,
+        confirm_verbs=("write", "save", "create"),
         description="Writes text or Word (.docx) content to a file under protected-path shield and confirmation.",
         param_description="'filepath | content'",
     )
     def write_file(self, param: str, confirmed: bool = False, allow_overwrite: bool = False) -> dict:
-        """Writes content to a file with Safety Shield protection and race-safe overwrite checks."""
-        parts = param.split("|", 1)
+        """Writes content to a file with Safety Shield protection and atomic race-safe overwrite checks."""
+        parts = param.partition("|")
         raw_path = parts[0].strip().strip('"').strip("'")
-        content = parts[1].strip() if len(parts) > 1 else ""
+        content = parts[2].strip() if parts[1] else ""
 
         filepath = self._resolve_target_write_path(raw_path)
         file_basename = os.path.basename(filepath)
@@ -583,40 +514,39 @@ class FilesMixin:
                 ),
             }
 
-        created_exclusive = False
         try:
             os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
-            if not allow_overwrite:
-                try:
-                    fd = os.open(filepath, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                    os.close(fd)
-                    created_exclusive = True
-                except FileExistsError:
-                    return {
-                        "success": False,
-                        "requires_permission": True,
-                        "action_type": "write_file",
-                        "target": filepath,
-                        "param": f"{filepath} | {content}",
-                        "content": content,
-                        "allow_overwrite": True,
-                        "allow_overwrite_path": os.path.abspath(filepath),
-                        "message": f"'{file_basename}' now exists and will be overwritten. Do you approve?",
-                    }
-            if filepath.lower().endswith(".docx"):
-                title = os.path.splitext(file_basename)[0].replace("_", " ")
-                self._save_docx(filepath, title, content)
-            else:
-                with open(filepath, "w", encoding="utf-8") as f:
-                    f.write(content)
+            try:
+                if filepath.lower().endswith(".docx"):
+                    title = os.path.splitext(file_basename)[0].replace("_", " ")
+                    self._save_docx(filepath, title, content, allow_overwrite=allow_overwrite)
+                elif not allow_overwrite:
+                    fd = os.open(filepath, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    owned_id = owned_file_identity(fd)
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as f:
+                            f.write(content)
+                    except Exception:
+                        unlink_if_owned(filepath, owned_id)
+                        raise
+                else:
+                    with open(filepath, "w", encoding="utf-8") as f:
+                        f.write(content)
+            except FileExistsError:
+                return {
+                    "success": False,
+                    "requires_permission": True,
+                    "action_type": "write_file",
+                    "target": filepath,
+                    "param": f"{filepath} | {content}",
+                    "content": content,
+                    "allow_overwrite": True,
+                    "allow_overwrite_path": os.path.abspath(filepath),
+                    "message": f"'{file_basename}' now exists and will be overwritten. Do you approve?",
+                }
             logger.info(f"✍️ Wrote {len(content)} chars.")
             return {"success": True, "target": filepath, "message": f"Successfully created and wrote to '{file_basename}'."}
         except Exception as e:
-            if created_exclusive and os.path.exists(filepath):
-                try:
-                    os.unlink(filepath)
-                except OSError:
-                    pass
             logger.error(f"Error writing file: {e}")
             return {"success": False, "message": f"Could not write file: {e}"}
 
@@ -626,6 +556,10 @@ class FilesMixin:
         risk="high",
         read_only=False,
         requires_confirmation=True,
+        taint_sensitive=True,
+        self_gated=True,
+        destructive=True,
+        confirm_verbs=("delete", "trash", "recycle", "remove"),
         description="Moves a non-protected file safely to the Windows Recycle Bin under confirmation.",
         param_description="Filename or path",
     )

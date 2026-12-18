@@ -110,7 +110,7 @@ def test_unknown_action_cannot_become_executable_after_approval():
 
     t1 = orch.process_text_turn("run fake")
     assert t1["status"] == "failed"
-    assert orch.pending_permission is None
+    assert orch.approvals.peek() is None
     orch.hands.execute_action.assert_not_called()
 
     # Even if an unregistered pending approval is injected directly, execution refuses it
@@ -176,10 +176,11 @@ def test_queued_actions_preserve_action_call_and_tool_ids():
 
     t1 = orch.process_text_turn("look at screen, open notepad and type hello")
     assert t1["status"] == "awaiting_approval"
-    assert isinstance(orch.pending_permission["call"], ActionCall)
-    assert orch.pending_permission["call"].tool_call_id == "call-1"
-    assert len(orch.pending_remaining_actions) == 1
-    queued = orch.pending_remaining_actions[0]
+    cur_app = orch.approvals.peek()
+    assert cur_app is not None and isinstance(cur_app.call, ActionCall)
+    assert cur_app.call.tool_call_id == "call-1"
+    assert len(cur_app.remaining) == 1
+    queued = cur_app.remaining[0]
     assert isinstance(queued, ActionCall)
     assert queued.name == "type"
     assert queued.tool_call_id == "call-2"
@@ -200,10 +201,9 @@ def test_inconsistent_action_call_specs_are_rejected():
     judge = SafetyJudge(dry_run=True)
     verdict = judge.evaluate(spoofed, confirmed=True)
     assert verdict.decision is Decision.DENY
-    assert verdict["denied"] is True
     assert verdict.rule_id == "fail_closed.inconsistent"
-    assert verdict["risk"] == "high"
-    assert verdict["dry_run_block"] is True
+    assert verdict.risk == "high"
+    assert verdict.dry_run_block is True
 
     controller = DesktopController(uia=MagicMock(is_available=lambda: False))
     res = controller.execute_action(spoofed, confirmed=True)
@@ -242,8 +242,9 @@ def test_target_named_send_message_executes_bound_action_not_enter(action_name):
 
     t1 = orch.process_text_turn(f"look at screen and {action_name} send_message")
     assert t1["status"] == "awaiting_approval"
-    assert orch.pending_permission["target"] == "send_message"
-    assert isinstance(orch.pending_permission["call"], ActionCall)
+    cur = orch.approvals.peek()
+    assert cur is not None and cur.target == "send_message"
+    assert isinstance(cur.call, ActionCall)
     orch.hands.execute_action.assert_not_called()
 
     t2 = orch.process_text_turn("yes")
@@ -270,7 +271,7 @@ def test_genuine_message_confirmation_executes_exactly_once():
     })
     assert orch._execute_pending_permission("yes, send it") is True
     orch.hands.confirm_whatsapp_send.assert_called_once_with(expected_recipient="Alex")
-    assert orch.pending_permission is None
+    assert orch.approvals.peek() is None
     assert orch._execute_pending_permission("yes, send it") is False
     orch.hands.confirm_whatsapp_send.assert_called_once()
 
@@ -364,8 +365,10 @@ def test_queued_action_call_identity_preserved_through_resumed_execution():
 
     t1 = orch.process_text_turn("look at screen, open notepad and type hello")
     assert t1["status"] == "awaiting_approval"
-    approved_obj = orch.pending_permission["call"]
-    queued_obj = orch.pending_remaining_actions[0]
+    cur = orch.approvals.peek()
+    assert cur is not None
+    approved_obj = cur.call
+    queued_obj = cur.remaining[0]
 
     t2 = orch.process_text_turn("yes")
     assert t2["status"] == "permission_handled"
@@ -406,8 +409,9 @@ def test_tainted_type_enter_drafts_first_before_separate_send_confirmation():
     assert orch._execute_pending_permission("yes") is True
     hands.type_text.assert_called_once_with("Hello Bob", press_enter=False)
     hands.press_hotkey.assert_not_called()
-    assert orch.pending_permission is not None
-    assert orch._is_send_message_approval(orch.pending_permission)
+    cur_send = orch.approvals.peek()
+    assert cur_send is not None
+    assert cur_send.is_send_message
 
     # Separate second confirmation presses Enter once
     assert orch._execute_pending_permission("yes, send it") is True
@@ -448,7 +452,7 @@ def test_ordinary_typing_text_in_notepad_arms_no_hidden_send_and_messaging_await
 
     t1 = orch.process_text_turn("Type this text in Notepad")
     assert t1["status"] == "complete"
-    assert orch.pending_permission is None
+    assert orch.approvals.peek() is None
     assert orch._execute_pending_permission("yes") is False
 
     # Explicit messaging turn that types MUST return awaiting_approval (never complete with hidden pending)
@@ -457,8 +461,9 @@ def test_ordinary_typing_text_in_notepad_arms_no_hidden_send_and_messaging_await
     orch.llm.chat_stream.side_effect = [iter([])]
     t2 = orch.process_text_turn("WhatsApp Alex and type hey")
     assert t2["status"] == "awaiting_approval"
-    assert orch.pending_permission is not None
-    assert orch._is_send_message_approval(orch.pending_permission)
+    cur_msg = orch.approvals.peek()
+    assert cur_msg is not None
+    assert cur_msg.is_send_message
 
 
 @pytest.mark.parametrize(
@@ -489,9 +494,10 @@ def test_rerouting_to_existing_file_requires_fresh_overwrite_confirmation(
         assert orch._execute_pending_permission(folder_phrase) is True
 
     orch.hands.execute_action.assert_not_called()
-    assert orch.pending_permission is not None
-    assert orch.pending_permission["target"] == expected_dest
-    assert "overwritten" in orch.pending_permission["message"].lower()
+    cur_ow = orch.approvals.peek()
+    assert cur_ow is not None
+    assert cur_ow.target == expected_dest
+    assert "overwritten" in cur_ow.reason.lower()
 
     # Protected destination check also blocks rerouting
     orch.hands.execute_action.reset_mock()
@@ -504,7 +510,7 @@ def test_rerouting_to_existing_file_requires_fresh_overwrite_confirmation(
     with patch("tanvi.agent.approval_flow.is_protected_path", return_value=True):
         assert orch._execute_pending_permission(folder_phrase) is True
     orch.hands.execute_action.assert_not_called()
-    assert orch.pending_permission is None
+    assert orch.approvals.peek() is None
 
 
 def test_whatsapp_strict_recipient_click_focus_and_draft_verification():
@@ -583,8 +589,9 @@ def test_modified_enter_shortcuts_preserve_identity_and_tool_id(combo):
 
     t1 = orch.process_text_turn(f"WhatsApp Alex and press {combo}")
     assert t1["status"] == "awaiting_approval"
-    assert not orch._is_send_message_approval(orch.pending_permission)
-    pending_call = orch.pending_permission["call"]
+    cur_hk = orch.approvals.peek()
+    assert cur_hk is not None and not cur_hk.is_send_message
+    pending_call = cur_hk.call
     assert isinstance(pending_call, ActionCall)
     assert pending_call.name == "hotkey"
     assert pending_call.param == combo

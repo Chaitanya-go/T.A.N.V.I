@@ -98,12 +98,11 @@ def test_safety_judge_evaluate_branches(
 ):
     judge = SafetyJudge(dry_run=dry_run)
     verdict = judge.evaluate(payload, confirmed=confirmed, tainted=tainted)
-    assert verdict["risk"] == expected_risk
-    assert verdict["requires_permission"] is expected_perm
-    assert verdict["dry_run_block"] is expected_dry_run
+    assert verdict.risk == expected_risk
+    assert (verdict.decision is Decision.NEEDS_APPROVAL) is expected_perm
+    assert verdict.dry_run_block is expected_dry_run
     if payload.startswith("totally_unknown_action"):
         assert verdict.decision is Decision.DENY
-        assert verdict["denied"] is True
 
 
 def test_safety_judge_enforces_non_self_gated_requires_confirmation():
@@ -117,9 +116,9 @@ def test_safety_judge_enforces_non_self_gated_requires_confirmation():
     GLOBAL_ACTION_REGISTRY.register(custom_spec)
     try:
         v_unconfirmed = SafetyJudge().evaluate("phase0_gated_sync: now", confirmed=False)
-        assert v_unconfirmed["requires_permission"] is True
+        assert v_unconfirmed.decision is Decision.NEEDS_APPROVAL
         v_confirmed = SafetyJudge().evaluate("phase0_gated_sync: now", confirmed=True)
-        assert v_confirmed["requires_permission"] is False
+        assert v_confirmed.decision is not Decision.NEEDS_APPROVAL
     finally:
         GLOBAL_ACTION_REGISTRY._specs.pop("phase0_gated_sync", None)
         GLOBAL_ACTION_REGISTRY._alias_map.pop("phase0_gated_sync", None)
@@ -152,11 +151,11 @@ def test_approval_flow_approve_and_deny():
 
         t1 = orch.process_text_turn("delete approve_me")
         assert t1["status"] == "awaiting_approval"
-        assert orch.pending_permission is not None
+        assert orch.approvals.peek() is not None
 
         t2 = orch.process_text_turn("yes, delete it")
         assert t2["status"] == "permission_handled"
-        assert orch.pending_permission is None
+        assert orch.approvals.peek() is None
         confirmed_call = orch.hands.execute_action.call_args
         assert confirmed_call.kwargs["confirmed"] is True
         assert isinstance(confirmed_call.args[0], ActionCall)
@@ -169,11 +168,11 @@ def test_approval_flow_approve_and_deny():
         ]
         orch.llm.chat_stream.side_effect = [iter([f"<ACTION>delete_file: {f_no}</ACTION>"])]
         orch.process_text_turn("delete deny_me")
-        assert orch.pending_permission is not None
+        assert orch.approvals.peek() is not None
 
         t_deny = orch.process_text_turn("no")
         assert t_deny["status"] == "permission_handled"
-        assert orch.pending_permission is None
+        assert orch.approvals.peek() is None
         assert orch.hands.execute_action.call_count == 1  # only the initial blocked attempt
 
 
@@ -206,7 +205,7 @@ def test_approval_flow_ttl_expiry_and_unrelated_utterance_clear():
     with patch("tanvi.agent.orchestrator.time.monotonic", return_value=2031.0):
         res_exp = orch.process_text_turn("yes")
     assert res_exp["status"] == "complete"
-    assert orch.pending_permission is None
+    assert orch.approvals.peek() is None
     orch.hands.execute_action.assert_not_called()
 
     # Unrelated question while pending is still fresh clears it and answers the new request
@@ -214,7 +213,7 @@ def test_approval_flow_ttl_expiry_and_unrelated_utterance_clear():
     orch.llm.chat_stream.side_effect = [iter(["Sunny in Pune."])]
     res_unrel = orch.process_text_turn("what is the weather in Pune")
     assert res_unrel["status"] == "complete"
-    assert orch.pending_permission is None
+    assert orch.approvals.peek() is None
     orch.hands.execute_action.assert_not_called()
 
 
@@ -267,7 +266,7 @@ def test_approval_flow_read_file_followup_stays_tainted():
 
         t1 = orch.process_text_turn("read untrusted_note.txt")
         assert t1["status"] == "awaiting_approval"
-        assert orch.pending_permission["action_type"] == "read_file"
+        assert orch.approvals.peek().raw_action_type == "read_file"
 
         # Approve read_file -> follow-up open_url MUST be stopped by taint gate (guard browser too)
         with patch("tanvi.actions.apps.webbrowser.open") as browser:
@@ -275,8 +274,9 @@ def test_approval_flow_read_file_followup_stays_tainted():
             browser.assert_not_called()
         assert t2["status"] == "awaiting_approval"
         assert t2["speech"]
-        assert orch.pending_permission is not None
-        assert orch.pending_permission["action_type"] == "open_url"
+        cur_p = orch.approvals.peek()
+        assert cur_p is not None
+        assert cur_p.raw_action_type == "open_url"
 
 
 def test_approval_flow_whatsapp_routes_through_confirm_whatsapp_send():
@@ -359,14 +359,15 @@ def test_executed_equals_approved_invariant():
         assert result["status"] == "awaiting_approval"
         assert not os.path.exists(target)
         assert not any(confirmed for _, confirmed in seen_calls)
-        pending = dict(orch.pending_permission)
-        expected_action = f"{pending['action_type']}: {pending['param']}"
+        pending = orch.approvals.peek()
+        assert pending is not None and pending.call is not None
+        expected_action = pending.call.as_legacy_string()
 
         orch.process_text_turn("yes")
         confirmed_calls = [(s, c) for (s, c) in seen_calls if c is True]
         assert len(confirmed_calls) == 1
         assert isinstance(confirmed_calls[0][0], ActionCall)
-        assert confirmed_calls[0][0] is pending["call"]
+        assert confirmed_calls[0][0] is pending.call
         assert confirmed_calls[0][0].as_legacy_string() == expected_action
         with open(target, "r", encoding="utf-8") as fp:
             assert fp.read() == "hello phase 0"
@@ -378,7 +379,7 @@ def test_executed_equals_approved_invariant():
 
 def test_safety_judge_canonicalizes_create_doc_alias():
     verdict = SafetyJudge().evaluate("create_doc: Report | Body", tainted=True)
-    assert verdict["action_type"] == "create_word_report"
+    assert verdict.call.name == "create_word_report"
 
 
 def test_create_doc_alias_approval_and_reroute_passes_with_current_fixes():
@@ -398,7 +399,7 @@ def test_create_doc_alias_approval_and_reroute_passes_with_current_fixes():
 
         t1 = orch.process_text_turn("look at screen and create AliasDoc")
         assert t1["status"] == "awaiting_approval"
-        assert orch.pending_permission["action_type"] == "create_word_report"
+        assert orch.approvals.peek().call.name == "create_word_report"
         orch.hands.execute_action.assert_not_called()
 
         t2 = orch.process_text_turn("yes, create it in downloads")

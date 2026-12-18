@@ -208,30 +208,33 @@ def test_set_pending_permission_builds_from_verdict_and_handler_result():
     assert handler_stored.call.tool_call_id == "d-1"
 
 
-def test_compat_properties_delegate_to_store_and_reset_on_clear():
+def test_approval_store_set_update_and_clear_reset_metadata():
+    from dataclasses import replace
     orch = TanviOrchestrator.__new__(TanviOrchestrator)
+    orch.permission_ttl_seconds = 45.0
     call = parse_action("write_file: a.txt | hi")
-    orch.pending_permission = {"action_type": "write_file", "target": "a.txt", "param": "a.txt | hi", "call": call}
-    orch.pending_user_goal = "save a.txt"
-    orch.pending_remaining_actions = [parse_action("system_vitals")]
-    orch.pending_tainted = True
-    orch.pending_has_typed = True
-    orch.pending_is_messaging_turn = True
+    orch._set_pending_permission(
+        {"action_type": "write_file", "target": "a.txt", "param": "a.txt | hi", "call": call},
+        user_goal="save a.txt",
+        remaining_actions=[parse_action("system_vitals")],
+        tainted=True,
+        has_typed=True,
+        is_messaging_turn=True,
+    )
 
     stored = orch.approvals.peek()
+    assert stored is not None
     assert stored.user_goal == "save a.txt"
     assert [c.name for c in stored.remaining] == ["system_vitals"]
     assert stored.tainted is True
     assert stored.has_typed is True
     assert stored.is_messaging_turn is True
 
+    orch.approvals.update(lambda c: replace(c, tainted=False) if c else None)
+    assert orch.approvals.peek().tainted is False
+
     orch._clear_pending_permission("test")
-    assert orch.pending_permission is None
-    assert orch.pending_user_goal == ""
-    assert orch.pending_remaining_actions == []
-    assert orch.pending_tainted is False
-    assert orch.pending_has_typed is False
-    assert orch.pending_is_messaging_turn is False
+    assert orch.approvals.peek() is None
 
 
 # ---------------------------------------------------------------------------
@@ -284,7 +287,6 @@ def test_panic_during_initial_approval_creation_refuses_to_arm():
     out = orch._execute_action_sequence([call], "open example", b"IMG", 1, tainted=True)
     assert out["status"] == "aborted"
     assert orch.approvals.peek() is None
-    assert orch.pending_permission is None
 
 
 def test_replacement_of_in_flight_approval_invalidates_prior_evaluation():

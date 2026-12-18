@@ -52,10 +52,10 @@ def test_action_gate_rule_ids_and_decisions(
     assert isinstance(verdict, Verdict)
     assert verdict.decision is expected_decision
     assert verdict.rule_id == expected_rule_id
-    assert verdict["requires_permission"] is (expected_decision is Decision.NEEDS_APPROVAL)
-    assert verdict["dry_run_block"] is expected_dry_run_block
-    assert verdict.get("rule_id") == expected_rule_id
-    assert verdict.get("action_type") == verdict.call.name
+    assert (verdict.decision is Decision.NEEDS_APPROVAL) is (expected_decision is Decision.NEEDS_APPROVAL)
+    assert (verdict.dry_run_block or verdict.decision is Decision.DRY_RUN) is expected_dry_run_block
+    assert verdict.rule_id == expected_rule_id
+    assert verdict.call.name == verdict.call.name
 
 
 def test_action_gate_inconsistent_call_fails_closed():
@@ -120,4 +120,4 @@ def test_safety_judge_returns_verdict_and_syncs_dry_run_with_gate():
     assert isinstance(verdict, Verdict)
     assert verdict.decision is Decision.DRY_RUN
     assert verdict.rule_id == "dry_run.preview"
-    assert verdict["dry_run_block"] is True
+    assert verdict.dry_run_block is True

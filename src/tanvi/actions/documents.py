@@ -3,16 +3,21 @@ src/tanvi/actions/documents.py — Valid OpenXML Word (.docx) Creation & Formatt
 Protected against overwriting core project/system files.
 """
 
+import io
 import os
-import re
 from tanvi.actions.registry import action
 from tanvi.actions.common import logger
+from tanvi.actions.write_paths import (
+    owned_file_identity,
+    plan_word_report,
+    unlink_if_owned,
+)
 from tanvi.safety.policy import is_protected_path
 
 
 class DocumentsMixin:
-    def _save_docx(self, filepath: str, title: str, content: str) -> str:
-        """Writes valid, formatted Word (.docx) documents using python-docx."""
+    def _save_docx(self, filepath: str, title: str, content: str, *, allow_overwrite: bool = True) -> str:
+        """Writes valid, formatted Word (.docx) documents atomically without close-then-reopen TOCTOU races."""
         import docx
         doc = docx.Document()
         if title:
@@ -41,42 +46,39 @@ class DocumentsMixin:
         else:
             doc.add_paragraph(f"Document: {title or 'Untitled'} (prepared by T.A.N.V.I.).")
 
+        buf = io.BytesIO()
+        doc.save(buf)
+        data = buf.getvalue()
+        if len(data) < 1000:
+            raise ValueError("Generated Word document failed size verification.")
+
         os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
-        doc.save(filepath)
+        if not allow_overwrite:
+            fd = os.open(filepath, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            owned_id = owned_file_identity(fd)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+            except Exception:
+                unlink_if_owned(filepath, owned_id)
+                raise
+        else:
+            with open(filepath, "wb") as f:
+                f.write(data)
         return filepath
 
     def _plan_word_report(self, param: str):
-        """Parses create_word_report params into (doc_path, title, content), preserving embedded pipes."""
-        raw = param or ""
-        head, sep1, rest = raw.partition("|")
-        if sep1:
-            first = head.strip()
-            if first.lower().endswith(".docx") and "|" in rest:
-                title_part, _, body = rest.partition("|")
-                doc_path = self._resolve_target_write_path(first)
-                title = title_part.strip()
-                content = body.strip()
-            else:
-                content = rest.strip()
-                if first.lower().endswith(".docx") or "/" in first or "\\" in first:
-                    doc_path = self._resolve_target_write_path(first if first.lower().endswith(".docx") else first + ".docx")
-                    title = os.path.splitext(os.path.basename(doc_path))[0].replace("_", " ")
-                else:
-                    title = first or "Report"
-                    safe_filename = re.sub(r"[^a-zA-Z0-9_\- ]", "", title).replace(" ", "_")[:40] or "Report"
-                    doc_path = os.path.join(os.path.expanduser("~/Documents"), f"{safe_filename}.docx")
-        else:
-            title = head.strip() or "Report"
-            content = ""
-            safe_filename = re.sub(r"[^a-zA-Z0-9_\- ]", "", title).replace(" ", "_")[:40] or "Report"
-            doc_path = os.path.join(os.path.expanduser("~/Documents"), f"{safe_filename}.docx")
-        return doc_path, title, content
+        """Delegates to the shared write-plan parser."""
+        return plan_word_report(param)
 
     @action(
         name="create_word_report",
         aliases=["word_report", "create_doc", "word_document"],
         risk="medium",
         read_only=False,
+        taint_sensitive=True,
+        destructive=True,
+        confirm_verbs=("create", "write", "save", "open"),
         description="Creates a formatted Microsoft Word (.docx) report and opens it.",
         param_description="'topic_or_path | title | content' or 'title | content'",
     )
@@ -103,33 +105,22 @@ class DocumentsMixin:
                 "message": f"'{os.path.basename(doc_path)}' already exists and will be overwritten. Do you approve?",
             }
 
-        created_exclusive = False
         try:
-            if not allow_overwrite:
-                os.makedirs(os.path.dirname(os.path.abspath(doc_path)), exist_ok=True)
-                try:
-                    fd = os.open(doc_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                    os.close(fd)
-                    created_exclusive = True
-                except FileExistsError:
-                    return {
-                        "success": False,
-                        "requires_permission": True,
-                        "action_type": "create_word_report",
-                        "target": doc_path,
-                        "param": f"{doc_path} | {title} | {content}",
-                        "allow_overwrite": True,
-                        "allow_overwrite_path": os.path.abspath(doc_path),
-                        "message": f"'{os.path.basename(doc_path)}' now exists and will be overwritten. Do you approve?",
-                    }
-            self._save_docx(doc_path, title, content)
-            if not os.path.exists(doc_path) or os.path.getsize(doc_path) < 1000:
-                if created_exclusive and os.path.exists(doc_path):
-                    try:
-                        os.unlink(doc_path)
-                    except OSError:
-                        pass
-                return {"success": False, "message": "Generated Word document failed size verification."}
+            try:
+                self._save_docx(doc_path, title, content, allow_overwrite=allow_overwrite)
+            except FileExistsError:
+                return {
+                    "success": False,
+                    "requires_permission": True,
+                    "action_type": "create_word_report",
+                    "target": doc_path,
+                    "param": f"{doc_path} | {title} | {content}",
+                    "allow_overwrite": True,
+                    "allow_overwrite_path": os.path.abspath(doc_path),
+                    "message": f"'{os.path.basename(doc_path)}' now exists and will be overwritten. Do you approve?",
+                }
+            except ValueError as ve:
+                return {"success": False, "message": str(ve)}
 
             logger.info(f"📄 Created Word document: {doc_path} ({os.path.getsize(doc_path)} bytes)")
             open_res = self.open_file(doc_path)
@@ -148,10 +139,5 @@ class DocumentsMixin:
                 "message": f"Created '{os.path.basename(doc_path)}' and opened it in Word.",
             }
         except Exception as e:
-            if created_exclusive and os.path.exists(doc_path):
-                try:
-                    os.unlink(doc_path)
-                except OSError:
-                    pass
             logger.error(f"Failed to create Word report: {e}")
             return {"success": False, "message": f"Could not create Word document: {e}"}

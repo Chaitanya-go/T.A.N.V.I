@@ -88,6 +88,9 @@ class AppsMixin:
         aliases=["launch", "start_app", "open"],
         risk="medium",
         read_only=False,
+        taint_sensitive=True,
+        open_world=True,
+        confirm_verbs=("open", "launch", "start", "run"),
         description="Launches a Windows application by name (e.g. 'Chrome', 'Notepad | notes.txt').",
         param_description="Application name, optionally followed by ' | file_or_url'",
     )
@@ -230,6 +233,9 @@ class AppsMixin:
         aliases=["close_application", "close", "quit_app", "kill_app"],
         risk="medium",
         read_only=False,
+        taint_sensitive=True,
+        destructive=True,
+        confirm_verbs=("close", "quit", "exit"),
         description="Closes a running application by name or closes the active window.",
         param_description="Application name or 'window'",
         param_required=False,
@@ -285,6 +291,8 @@ class AppsMixin:
         aliases=["youtube", "play_video", "play_stream", "play_song", "play_music"],
         risk="medium",
         read_only=False,
+        taint_sensitive=True,
+        open_world=True,
         description="Searches YouTube and opens the top video in the default or requested browser.",
         param_description="Song, video query, optionally with 'on Chrome/Brave/Edge'",
     )
@@ -339,6 +347,9 @@ class AppsMixin:
         aliases=[],
         risk="medium",
         read_only=False,
+        taint_sensitive=True,
+        open_world=True,
+        confirm_verbs=("open", "visit", "load", "browse"),
         description="Opens a website URL in the user's browser.",
         param_description="Website URL (e.g. 'https://github.com')",
     )
@@ -366,6 +377,9 @@ class AppsMixin:
         aliases=[],
         risk="medium",
         read_only=False,
+        taint_sensitive=True,
+        open_world=True,
+        confirm_verbs=("search", "look"),
         description="Opens a Google search query in the user's browser.",
         param_description="Search query string",
     )

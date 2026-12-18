@@ -43,6 +43,12 @@ def _normalize_draft(text: str) -> str:
     return " ".join((text or "").split()).casefold()
 
 
+def _is_verified_focus(el) -> bool:
+    """Validates Python bools and native Windows COM BOOL/VARIANT_BOOL integers (1/-1), rejecting 0/False/None/mocks."""
+    val = getattr(el, "CurrentHasKeyboardFocus", None)
+    return (isinstance(val, bool) and val) or (type(val) is int and val != 0)
+
+
 class MessagingMixin:
     def _inspect_whatsapp_chat_box(self):
         """Returns (focused_edit_dict_or_None, detected_recipient_str, element_or_None) via UIA."""
@@ -192,10 +198,10 @@ class MessagingMixin:
                 "message": "Safety check: WhatsApp window handle changed before sending. Refusing to send.",
             }
         msg_ctrl_after, detected_after, msg_el_after = self._inspect_whatsapp_chat_box()
-        if not msg_ctrl_after:
+        if not msg_ctrl_after or msg_el_after is None:
             return {
                 "success": False,
-                "message": "Safety check: Lost WhatsApp message input box before sending. Refusing to send.",
+                "message": "Safety check: Lost WhatsApp message input element before sending. Refusing to send.",
             }
         if expected_control_name and (msg_ctrl_after.get("name") or "") != expected_control_name:
             return {
@@ -208,23 +214,28 @@ class MessagingMixin:
                 "success": False,
                 "message": "Safety check: WhatsApp chat recipient changed before sending. Refusing to send.",
             }
-        check_el = msg_el_after if msg_el_after is not None else msg_el
-        if check_el is None:
-            return {
-                "success": False,
-                "message": "Safety check: WhatsApp input element unavailable to verify focus and draft before sending. Refusing to send.",
-            }
-        has_focus = getattr(check_el, "CurrentHasKeyboardFocus", None)
-        if not isinstance(has_focus, bool) or not has_focus:
+        if not _is_verified_focus(msg_el_after):
             return {
                 "success": False,
                 "message": "Safety check: WhatsApp message input box does not have verified keyboard focus. Refusing to send.",
             }
-        live_text = self._read_element_text(check_el)
+        live_text = self._read_element_text(msg_el_after)
         if not live_text or not _normalize_draft(live_text) or _normalize_draft(live_text) != _normalize_draft(expected_draft):
             return {
                 "success": False,
                 "message": "Safety check: WhatsApp draft changed or could not be verified before sending. Refusing to send.",
+            }
+        # Final check immediately before VK_RETURN: foreground window, focus, and cancellation
+        win_final = self.get_active_window()
+        if "whatsapp" not in (win_final.get("active_title") or "").lower():
+            return {
+                "success": False,
+                "message": "Safety check: Foreground window changed from WhatsApp right before sending. Refusing to send.",
+            }
+        if not _is_verified_focus(msg_el_after):
+            return {
+                "success": False,
+                "message": "Safety check: WhatsApp input lost focus right before sending. Refusing to send.",
             }
         if _cancelled():
             return {"success": False, "aborted": True, "message": "Safety check: Message send was cancelled right before sending."}
@@ -239,6 +250,10 @@ class MessagingMixin:
         risk="high",
         read_only=False,
         requires_confirmation=True,
+        taint_sensitive=True,
+        self_gated=True,
+        open_world=True,
+        confirm_verbs=("send", "hit", "message", "draft"),
         description="Opens a WhatsApp chat, verifies the recipient via UIA, drafts the message without sending, and asks before sending.",
         param_description="'recipient | message' or 'message'",
     )
@@ -354,6 +369,9 @@ class MessagingMixin:
         aliases=["open_chat", "whatsapp_chat"],
         risk="medium",
         read_only=False,
+        taint_sensitive=True,
+        open_world=True,
+        confirm_verbs=("open",),
         description="Opens WhatsApp and navigates to a specific contact or group chat without typing a message.",
         param_description="Contact or group name",
     )
@@ -387,6 +405,9 @@ class MessagingMixin:
         aliases=["email_draft", "email", "mail"],
         risk="medium",
         read_only=False,
+        taint_sensitive=True,
+        open_world=True,
+        confirm_verbs=("draft", "email", "open"),
         description="Opens Gmail Compose with a pre-filled draft to recipient email, subject, and body (without sending).",
         param_description="'recipient@example.com | subject | body' or 'recipient@example.com | body'",
     )
@@ -450,6 +471,10 @@ class MessagingMixin:
         risk="high",
         read_only=False,
         requires_confirmation=True,
+        taint_sensitive=True,
+        self_gated=True,
+        open_world=True,
+        confirm_verbs=("send", "hit", "message"),
         description="Drafts text in the focused window without pressing Enter until the user confirms sending.",
         param_description="Text message to draft and confirm before sending",
     )

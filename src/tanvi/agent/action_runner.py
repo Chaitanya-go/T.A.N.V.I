@@ -14,6 +14,7 @@ from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 from tanvi.actions.call import ActionCall, parse_action
 from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
+from tanvi.actions.write_paths import plan_write_action
 from tanvi.agent.approvals import ApprovalStore, PendingApproval
 from tanvi.agent.prompts import observation_prompt
 from tanvi.safety.gate import ActionGate
@@ -258,23 +259,28 @@ class ActionRunner:
         """Resolves destination path and checks existing-file overwrite disclosure BEFORE prompting."""
         overwrite_note = ""
         overwrite_path: Optional[str] = None
-        try:
-            if canonical_act == "create_word_report" and hasattr(hands, "_plan_word_report"):
+        if canonical_act == "create_word_report":
+            if hasattr(hands, "_plan_word_report"):
                 doc_path, title, content = hands._plan_word_report(resolved_param)
-                resolved_param = f"{doc_path} | {title} | {content}"
-                if os.path.exists(doc_path):
-                    abs_doc = os.path.abspath(doc_path)
-                    overwrite_note = f" Note: '{os.path.basename(abs_doc)}' already exists and will be overwritten."
-                    overwrite_path = abs_doc
-            elif canonical_act == "write_file" and hasattr(hands, "_resolve_target_write_path"):
-                raw_p = (resolved_param or "").split("|", 1)[0].strip().strip('"').strip("'")
+            else:
+                doc_path, title, content = plan_write_action(canonical_act, resolved_param)
+            resolved_param = f"{doc_path} | {title} | {content}"
+            abs_doc = os.path.abspath(doc_path)
+            if os.path.exists(abs_doc):
+                overwrite_note = f" Note: '{os.path.basename(abs_doc)}' already exists and will be overwritten."
+                overwrite_path = abs_doc
+        elif canonical_act == "write_file":
+            raw_p = (resolved_param or "").partition("|")[0].strip().strip('"').strip("'")
+            if not raw_p:
+                raise ValueError("Missing destination filename for write_file.")
+            if hasattr(hands, "_resolve_target_write_path"):
                 w_path = hands._resolve_target_write_path(raw_p)
-                if os.path.exists(w_path):
-                    abs_w = os.path.abspath(w_path)
-                    overwrite_note = f" Note: '{os.path.basename(abs_w)}' already exists and will be overwritten."
-                    overwrite_path = abs_w
-        except Exception:
-            pass
+            else:
+                w_path, _, _ = plan_write_action(canonical_act, resolved_param)
+            abs_w = os.path.abspath(w_path)
+            if os.path.exists(abs_w):
+                overwrite_note = f" Note: '{os.path.basename(abs_w)}' already exists and will be overwritten."
+                overwrite_path = abs_w
         return resolved_param, overwrite_note, overwrite_path
 
     def run(
@@ -296,6 +302,14 @@ class ActionRunner:
         )
         last_verified_speech: Optional[str] = None
         became_tainted = bool(tainted)
+        dry_previews: List[str] = []
+        skipped_dry_ops: List[str] = []
+
+        def _note_dry(op_label: str, preview_txt: str) -> None:
+            if preview_txt:
+                dry_previews.append(preview_txt)
+            if op_label and op_label not in skipped_dry_ops:
+                skipped_dry_ops.append(op_label)
 
         gate = self._get_gate()
         hands = self._get_hands()
@@ -315,7 +329,7 @@ class ActionRunner:
             )
 
             if panic_monitor and panic_monitor.abort_event.is_set():
-                return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted)
+                return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted, skipped_dry_ops=tuple(skipped_dry_ops))
 
             if call.spec is None or not call.is_consistent(GLOBAL_ACTION_REGISTRY):
                 logger.warning(f"🛡️ Rejected unknown or inconsistent ActionCall: action={call.name}, id={call.tool_call_id or 'none'}, decision=deny")
@@ -324,6 +338,7 @@ class ActionRunner:
                     speech=f"I can't run '{call.name}' because it isn't a valid registered action.",
                     has_typed=has_typed_in_turn,
                     tainted=became_tainted,
+                    skipped_dry_ops=tuple(skipped_dry_ops),
                 )
 
             if hud:
@@ -338,6 +353,7 @@ class ActionRunner:
                     has_typed=has_typed_in_turn,
                     is_messaging_turn=is_messaging_turn,
                     active_image=vision.capture_screen(),
+                    skipped_dry_ops=tuple(skipped_dry_ops),
                     llm_prompt=(
                         "System Note: You attempted to click screen coordinates without inspecting the user's screen. "
                         "A fresh screenshot has been captured and attached (untrusted external visual content).\n"
@@ -357,7 +373,7 @@ class ActionRunner:
             )
             verdict = safe_gate_check(gate, call, ctx, uia=uia)
             if verdict.decision is Decision.DENY:
-                return StepResult(status=StepStatus.ERROR, speech=verdict.reason, has_typed=has_typed_in_turn, tainted=became_tainted)
+                return StepResult(status=StepStatus.ERROR, speech=verdict.reason, has_typed=has_typed_in_turn, tainted=became_tainted, skipped_dry_ops=tuple(skipped_dry_ops))
 
             if verdict.decision is Decision.DRY_RUN:
                 if hud:
@@ -376,68 +392,73 @@ class ActionRunner:
                     if verdict.rule_id.startswith("messaging.")
                     else f"Dry-run preview: {verdict.reason}"
                 )
-                return StepResult(
-                    status=StepStatus.DRY_RUN,
-                    verified_speech=preview_msg,
-                    has_typed=has_typed_in_turn,
-                    tainted=became_tainted,
-                    skipped_dry_ops=(f"action '{call.name}'",),
-                )
+                _note_dry(f"action '{call.name}'", preview_msg)
+                continue
 
             if verdict.decision is Decision.NEEDS_APPROVAL:
-                if verdict.rule_id in ("messaging.enter_after_type", "messaging.modified_enter_after_type"):
-                    armed_ok = arm_pending_permission(
-                        store,
-                        verdict,
-                        user_goal=user_text,
-                        remaining_actions=remaining_after,
-                        tainted=became_tainted,
-                        has_typed=has_typed_in_turn,
-                        is_messaging_turn=is_messaging_turn,
-                        dry_run=self._is_dry_run(),
-                        panic_monitor=panic_monitor,
-                        ttl_seconds=ttl_seconds,
-                        reason_override=(
-                            verdict.reason
-                            if verdict.rule_id == "messaging.enter_after_type"
-                            else f"Safety check: {verdict.reason}"
-                        ),
-                        target_override=(
-                            "send_message"
-                            if verdict.rule_id == "messaging.enter_after_type"
-                            else normalize_hotkey(call.param)
-                        ),
-                        expected_generation=eval_gen,
-                    )
-                else:
-                    canonical_act = verdict.call.name
-                    resolved_param = verdict.call.param
-                    overwrite_note = ""
-                    overwrite_path = None
-                    if canonical_act in ("create_word_report", "write_file"):
-                        resolved_param, overwrite_note, overwrite_path = self._resolve_write_overwrite_info(
-                            hands, canonical_act, resolved_param
+                try:
+                    if verdict.rule_id in ("messaging.enter_after_type", "messaging.modified_enter_after_type"):
+                        armed_ok = arm_pending_permission(
+                            store,
+                            verdict,
+                            user_goal=user_text,
+                            remaining_actions=remaining_after,
+                            tainted=became_tainted,
+                            has_typed=has_typed_in_turn,
+                            is_messaging_turn=is_messaging_turn,
+                            dry_run=self._is_dry_run(),
+                            panic_monitor=panic_monitor,
+                            ttl_seconds=ttl_seconds,
+                            reason_override=(
+                                verdict.reason
+                                if verdict.rule_id == "messaging.enter_after_type"
+                                else f"Safety check: {verdict.reason}"
+                            ),
+                            target_override=(
+                                "send_message"
+                                if verdict.rule_id == "messaging.enter_after_type"
+                                else normalize_hotkey(call.param)
+                            ),
+                            expected_generation=eval_gen,
                         )
-                    pending_call = replace(call, param=resolved_param) if resolved_param != call.param else call
-                    armed_ok = arm_pending_permission(
-                        store,
-                        verdict,
-                        user_goal=user_text,
-                        remaining_actions=remaining_after,
-                        tainted=became_tainted,
+                    else:
+                        canonical_act = verdict.call.name
+                        resolved_param = verdict.call.param
+                        overwrite_note = ""
+                        overwrite_path = None
+                        if canonical_act in ("create_word_report", "write_file"):
+                            resolved_param, overwrite_note, overwrite_path = self._resolve_write_overwrite_info(
+                                hands, canonical_act, resolved_param
+                            )
+                        pending_call = replace(call, param=resolved_param) if resolved_param != call.param else call
+                        armed_ok = arm_pending_permission(
+                            store,
+                            verdict,
+                            user_goal=user_text,
+                            remaining_actions=remaining_after,
+                            tainted=became_tainted,
+                            has_typed=has_typed_in_turn,
+                            is_messaging_turn=is_messaging_turn,
+                            dry_run=self._is_dry_run(),
+                            panic_monitor=panic_monitor,
+                            ttl_seconds=ttl_seconds,
+                            call_override=pending_call,
+                            reason_override=f"Safety check: {verdict.reason}{overwrite_note} Should I proceed?",
+                            target_override=verdict.call.param or call.name,
+                            overwrite_confirmed_path=overwrite_path,
+                            expected_generation=eval_gen,
+                        )
+                except ValueError as ve:
+                    logger.warning(f"🛡️ Validation rejected approval creation for {call.name}: {ve}")
+                    return StepResult(
+                        status=StepStatus.ERROR,
+                        speech=f"I couldn't verify the parameters for '{call.name}': {ve}",
                         has_typed=has_typed_in_turn,
-                        is_messaging_turn=is_messaging_turn,
-                        dry_run=self._is_dry_run(),
-                        panic_monitor=panic_monitor,
-                        ttl_seconds=ttl_seconds,
-                        call_override=pending_call,
-                        reason_override=f"Safety check: {verdict.reason}{overwrite_note} Should I proceed?",
-                        target_override=verdict.call.param or call.name,
-                        overwrite_confirmed_path=overwrite_path,
-                        expected_generation=eval_gen,
+                        tainted=became_tainted,
+                        skipped_dry_ops=tuple(skipped_dry_ops),
                     )
                 if not armed_ok:
-                    return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted)
+                    return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted, skipped_dry_ops=tuple(skipped_dry_ops))
                 armed_obj = store.peek()
                 armed = armed_obj.to_compat_dict() if armed_obj is not None else None
                 hud_label = armed.get("target", call.name) if armed else call.name
@@ -450,10 +471,11 @@ class ActionRunner:
                     has_typed=has_typed_in_turn,
                     tainted=became_tainted,
                     is_messaging_turn=is_messaging_turn,
+                    skipped_dry_ops=tuple(skipped_dry_ops),
                 )
 
             if (panic_monitor and panic_monitor.abort_event.is_set()) or not store.is_valid_generation(eval_gen):
-                return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted)
+                return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted, skipped_dry_ops=tuple(skipped_dry_ops))
 
             logger.info(f"🤖 AI triggered system action: action={call.name}, id={call.tool_call_id or 'none'}")
             result = hands.execute_action(call, confirmed=False)
@@ -461,11 +483,11 @@ class ActionRunner:
             if result.get("untrusted_content"):
                 became_tainted = True
 
-            if result.get("success") and call.name in {"type", "uia_type"}:
+            if result.get("success") and bool(call.spec and call.spec.types_text):
                 has_typed_in_turn = True
                 # Never interrupt unfinished drafting or explicitly queued shortcuts/sends
                 has_unfinished_drafting = any(
-                    r.name in {"type", "uia_type", "hotkey", "whatsapp_draft", "type_enter"}
+                    bool(r.spec and r.spec.types_text) or r.name in {"hotkey", "whatsapp_draft", "type_enter"}
                     for r in remaining_after
                 )
                 if is_messaging_turn and store.peek() is None and not has_unfinished_drafting:
@@ -484,19 +506,15 @@ class ActionRunner:
                         uia=uia,
                     )
                     if synth_verdict.decision is Decision.DRY_RUN:
-                        return StepResult(
-                            status=StepStatus.DRY_RUN,
-                            verified_speech=synth_verdict.reason,
-                            has_typed=has_typed_in_turn,
-                            tainted=became_tainted,
-                            skipped_dry_ops=("send confirmation",),
-                        )
+                        _note_dry("send confirmation", synth_verdict.reason)
+                        continue
                     if synth_verdict.decision is Decision.DENY:
                         return StepResult(
                             status=StepStatus.ERROR,
                             speech=synth_verdict.reason,
                             has_typed=has_typed_in_turn,
                             tainted=became_tainted,
+                            skipped_dry_ops=tuple(skipped_dry_ops),
                         )
                     if synth_verdict.decision is Decision.NEEDS_APPROVAL:
                         armed_ok = arm_pending_permission(
@@ -513,7 +531,7 @@ class ActionRunner:
                             expected_generation=eval_gen,
                         )
                         if not armed_ok:
-                            return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted)
+                            return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted, skipped_dry_ops=tuple(skipped_dry_ops))
                         armed_obj = store.peek()
                         armed = armed_obj.to_compat_dict() if armed_obj is not None else None
                         if hud:
@@ -525,18 +543,14 @@ class ActionRunner:
                             has_typed=has_typed_in_turn,
                             tainted=became_tainted,
                             is_messaging_turn=True,
+                            skipped_dry_ops=tuple(skipped_dry_ops),
                         )
 
             # 3. Permission Gate returned by DesktopController
             if result.get("requires_permission"):
                 if self._is_dry_run():
-                    return StepResult(
-                        status=StepStatus.DRY_RUN,
-                        verified_speech=f"Dry-run preview: skipped '{call.name}' confirmation.",
-                        has_typed=has_typed_in_turn,
-                        tainted=became_tainted,
-                        skipped_dry_ops=(f"action '{call.name}'",),
-                    )
+                    _note_dry(f"action '{call.name}'", f"Dry-run preview: skipped '{call.name}' confirmation.")
+                    continue
                 armed_ok = arm_pending_permission(
                     store,
                     result,
@@ -552,7 +566,7 @@ class ActionRunner:
                     expected_generation=eval_gen,
                 )
                 if not armed_ok:
-                    return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted)
+                    return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted, skipped_dry_ops=tuple(skipped_dry_ops))
                 if hud:
                     hud.set_state("permission", result.get("action_type", "") or call.name)
                 return StepResult(
@@ -562,6 +576,7 @@ class ActionRunner:
                     has_typed=has_typed_in_turn,
                     tainted=became_tainted,
                     is_messaging_turn=is_messaging_turn,
+                    skipped_dry_ops=tuple(skipped_dry_ops),
                 )
 
             # 4. Self-healing retry on recoverable error
@@ -573,20 +588,31 @@ class ActionRunner:
                         status=StepStatus.SELF_HEAL,
                         tainted=became_tainted,
                         has_typed=has_typed_in_turn,
+                        skipped_dry_ops=tuple(skipped_dry_ops),
                         llm_prompt=(
                             f"System Note: Action '{action_payload}' failed with error: '{fail_msg}'.\n"
                             f"Original user request: '{user_text}'.\n"
                             "Diagnose what went wrong and either call an observation tool or honestly explain the issue."
                         ),
                     )
-                return StepResult(status=StepStatus.ERROR, speech=fail_msg, has_typed=has_typed_in_turn, tainted=became_tainted)
+                return StepResult(status=StepStatus.ERROR, speech=fail_msg, has_typed=has_typed_in_turn, tainted=became_tainted, skipped_dry_ops=tuple(skipped_dry_ops))
 
             # 5. Observation continuation
             obs_prompt = observation_prompt(action_payload, result, user_text)
             if obs_prompt:
-                return StepResult(status=StepStatus.OBSERVE, llm_prompt=obs_prompt, tainted=became_tainted, has_typed=has_typed_in_turn)
+                return StepResult(status=StepStatus.OBSERVE, llm_prompt=obs_prompt, tainted=became_tainted, has_typed=has_typed_in_turn, skipped_dry_ops=tuple(skipped_dry_ops))
 
             if call.name in {"draft_email", "create_word_report"}:
                 last_verified_speech = result.get("message")
+
+        if skipped_dry_ops:
+            combined_preview = " ".join(dry_previews).strip()
+            return StepResult(
+                status=StepStatus.DRY_RUN,
+                verified_speech=combined_preview or f"Dry-run active: skipped {', '.join(skipped_dry_ops)}.",
+                tainted=became_tainted,
+                has_typed=has_typed_in_turn,
+                skipped_dry_ops=tuple(skipped_dry_ops),
+            )
 
         return StepResult(status=StepStatus.DONE, verified_speech=last_verified_speech, tainted=became_tainted, has_typed=has_typed_in_turn)

@@ -61,6 +61,7 @@ class InputMixin:
         aliases=["click_ui", "ui_click", "control_click", "click_button"],
         risk="medium",
         read_only=False,
+        confirm_verbs=("click", "press"),
         description="Clicks a UI element silently via Windows UI Automation by '@eN' ref or 'window | control'.",
         param_description="'@eN' reference ID or 'window_title | control_name'",
     )
@@ -96,6 +97,8 @@ class InputMixin:
         aliases=["type_ui", "ui_type", "set_ui_text"],
         risk="medium",
         read_only=False,
+        types_text=True,
+        confirm_verbs=("type", "enter"),
         description="Sets text directly inside an input box via Windows UI Automation ('@eN | text' or 'window | control | text').",
         param_description="'@eN | text' or 'window | control | text'",
     )
@@ -165,6 +168,7 @@ class InputMixin:
         aliases=["ground_click", "click_element", "click_target", "find_and_click"],
         risk="medium",
         read_only=False,
+        confirm_verbs=("click",),
         description="Locates a UI element on screen with Local Vision and clicks it.",
         param_description="Natural-language target description (e.g. 'search bar')",
     )
@@ -209,6 +213,7 @@ class InputMixin:
         aliases=["click_screen", "mouse_click"],
         risk="medium",
         read_only=False,
+        confirm_verbs=("click",),
         description="Clicks coordinates ('x, y' or 'raw: x, y') or routes descriptive targets via UIA / Local Vision.",
         param_description="'x, y', 'raw: x, y', or 'window | control'",
     )
@@ -360,6 +365,8 @@ class InputMixin:
         aliases=["type_text", "write_text", "input_text"],
         risk="medium",
         read_only=False,
+        types_text=True,
+        confirm_verbs=("type", "enter"),
         description="Types Unicode/emoji text into the active input box without pressing Enter.",
         param_description="Text string to type",
     )
@@ -397,6 +404,7 @@ class InputMixin:
         aliases=["press_key", "key"],
         risk="medium",
         read_only=False,
+        confirm_verbs=("send", "press", "hit"),
         description="Presses a keyboard shortcut such as 'ctrl+c', 'alt+tab', 'enter'. Dangerous shortcuts like 'win+r' or 'ctrl+enter' require confirmation.",
         param_description="Hotkey combination like 'ctrl+c' or 'enter'",
     )

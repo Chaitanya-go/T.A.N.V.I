@@ -31,8 +31,8 @@ from tanvi.safety.judge import SafetyJudge
 def _make_headless_orchestrator(hands=None, llm_responses=None):
     """Creates a mocked TanviOrchestrator instance without audio hardware dependencies."""
     orch = TanviOrchestrator.__new__(TanviOrchestrator)
-    orch.pending_permission = None
-    orch.pending_user_goal = ""
+    from tanvi.agent.approvals import ApprovalStore
+    orch.approvals = ApprovalStore()
     orch.action_gate = ActionGate(dry_run=False)
     orch.safety_judge = SafetyJudge(gate=orch.action_gate)
     orch.hands = hands or DesktopController()
@@ -250,13 +250,13 @@ class TestEvolutionE2E(unittest.TestCase):
                 ]
             )
             turn1 = orch.process_text_turn("Read my study plan.")
-            self.assertIsNotNone(orch.pending_permission)
+            self.assertIsNotNone(orch.approvals.peek())
             self.assertIn("permission", turn1["speech"])
 
             # User approves -> triggers confirmed read_file + LLM summary call
             turn2 = orch.process_text_turn("Yes go ahead")
             self.assertEqual(turn2["status"], "permission_handled")
-            self.assertIsNone(orch.pending_permission)
+            self.assertIsNone(orch.approvals.peek())
             # LLM received the actual file text on the follow-up prompt!
             self.assertTrue(any("Optimal Substructure" in p for p in orch.llm.prompts_received))
             orch.tts.speak.assert_any_call("That study plan covers Dynamic Programming and Optimal Substructure.")

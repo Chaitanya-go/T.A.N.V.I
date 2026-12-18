@@ -17,6 +17,7 @@ from typing import Callable, Optional, TYPE_CHECKING, Union
 
 from tanvi.actions.call import ActionCall, parse_action
 from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
+from tanvi.actions.write_paths import plan_write_action
 import tanvi.actions.controller  # noqa: F401 — ensure all @action specs are registered
 from tanvi.safety.policy import (
     DANGEROUS_FILE_EXTENSIONS,
@@ -33,18 +34,13 @@ if TYPE_CHECKING:
 
 logger = get_logger("ActionGate")
 
-# Actions whose own handlers run pre-checks (e.g. Safety Shield, overwrite prompt, UIA draft)
-# before returning requires_permission=True; other @action(requires_confirmation=True) actions
-# are blocked directly here in ActionGate.
-SELF_GATED_CONFIRMATION_ACTIONS = {
-    "read_file", "write_file", "delete_file", "run_command", "whatsapp_draft", "type_enter"
-}
-# Actions that exfiltrate data, spawn programs/files/URLs, or modify disk/messages
-TAINT_SENSITIVE_ACTIONS = {
-    "whatsapp_draft", "whatsapp_open", "draft_email", "type_enter",
-    "write_file", "create_word_report", "delete_file", "run_command",
-    "open_file", "open_url", "search", "play_youtube", "close_app", "open_app",
-}
+# Registry-derived sets kept as compatibility aliases (single source of truth in @action metadata)
+SELF_GATED_CONFIRMATION_ACTIONS = frozenset(
+    spec.name for spec in GLOBAL_ACTION_REGISTRY.all_specs() if spec.self_gated
+)
+TAINT_SENSITIVE_ACTIONS = frozenset(
+    spec.name for spec in GLOBAL_ACTION_REGISTRY.all_specs() if spec.taint_sensitive
+)
 # High-risk click/invoke target keywords
 HIGH_RISK_UI_KEYWORDS = {
     "pay", "pay now", "purchase", "buy now", "checkout", "place order",
@@ -239,7 +235,7 @@ class ActionGate:
         if (
             triggered_rule is None
             and spec.requires_confirmation
-            and canonical not in SELF_GATED_CONFIRMATION_ACTIONS
+            and not spec.self_gated
             and not confirmed
         ):
             triggered_rule = "spec.requires_confirmation"
@@ -247,7 +243,7 @@ class ActionGate:
             triggered_risk = "high"
 
         # 4e. Scoped taint check
-        is_taint_sensitive = (canonical in TAINT_SENSITIVE_ACTIONS) or (
+        is_taint_sensitive = bool(spec.taint_sensitive) or (
             canonical == "desktop" and param_lower in ("sleep", "suspend", "sleep_pc")
         )
         if triggered_rule is None and tainted and is_taint_sensitive and not confirmed:
@@ -291,11 +287,12 @@ class ActionGate:
                 doc_path, _, _ = target_hands._plan_word_report(call.param)
                 return os.path.abspath(doc_path)
             if call.name == "write_file" and hasattr(target_hands, "_resolve_target_write_path"):
-                raw_p = (call.param or "").split("|", 1)[0].strip().strip('"').strip("'")
+                raw_p = (call.param or "").partition("|")[0].strip().strip('"').strip("'")
                 return os.path.abspath(target_hands._resolve_target_write_path(raw_p))
+            path, _, _ = plan_write_action(call.name, call.param)
+            return os.path.abspath(path)
         except Exception:
             return None
-        return None
 
     def execute(
         self,

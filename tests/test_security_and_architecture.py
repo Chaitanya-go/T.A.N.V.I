@@ -36,10 +36,10 @@ def _make_orchestrator(dry_run: bool = False):
     orch.hud = TanviHUD(enabled=True, headless=True)
     orch.safety_judge = SafetyJudge(dry_run=dry_run)
     orch.panic_monitor = None
+    from tanvi.agent.approvals import ApprovalStore
+    orch.approvals = ApprovalStore()
     orch.permission_ttl_seconds = 45.0
     orch.native_tools_enabled = True
-    orch.pending_permission = None
-    orch.pending_user_goal = ""
     orch.tts = MagicMock()
     orch.tts.speed = 1.05
     orch.memory = MagicMock()
@@ -61,13 +61,14 @@ def _make_orchestrator(dry_run: bool = False):
 
 class TestSecurityFixes(unittest.TestCase):
     def test_launcher_and_hotkey_bypasses_require_permission(self):
+        from tanvi.safety.verdict import Decision
         judge = SafetyJudge()
         hands = DesktopController(uia=MagicMock(is_available=lambda: False))
 
         # 1. open_app: powershell | -Command ...
         v_ps = judge.evaluate("open_app: powershell | -Command calc")
-        self.assertEqual(v_ps["risk"], "high")
-        self.assertTrue(v_ps["requires_permission"])
+        self.assertEqual(v_ps.risk, "high")
+        self.assertIs(v_ps.decision, Decision.NEEDS_APPROVAL)
         res_ps = hands.open_application("powershell | -Command calc", confirmed=False)
         self.assertFalse(res_ps["success"])
         self.assertTrue(res_ps.get("requires_permission"))
@@ -78,8 +79,8 @@ class TestSecurityFixes(unittest.TestCase):
             with open(bat_path, "w", encoding="utf-8") as f:
                 f.write("@echo off\n")
             v_bat = judge.evaluate(f"open_file: {bat_path}")
-            self.assertEqual(v_bat["risk"], "high")
-            self.assertTrue(v_bat["requires_permission"])
+            self.assertEqual(v_bat.risk, "high")
+            self.assertIs(v_bat.decision, Decision.NEEDS_APPROVAL)
             res_bat = hands.open_file(bat_path, confirmed=False)
             self.assertFalse(res_bat["success"])
             self.assertTrue(res_bat.get("requires_permission"))
@@ -100,8 +101,8 @@ class TestSecurityFixes(unittest.TestCase):
             with open(evil_bat, "w", encoding="utf-8") as f:
                 f.write("@echo off\n")
             v_app_path = judge.evaluate(f"open_app: {evil_bat}")
-            self.assertEqual(v_app_path["risk"], "high")
-            self.assertTrue(v_app_path["requires_permission"])
+            self.assertEqual(v_app_path.risk, "high")
+            self.assertIs(v_app_path.decision, Decision.NEEDS_APPROVAL)
             res_app_path = hands.open_application(evil_bat, confirmed=False)
             self.assertFalse(res_app_path["success"])
             self.assertTrue(res_app_path.get("requires_permission"))
@@ -112,13 +113,13 @@ class TestSecurityFixes(unittest.TestCase):
         self.assertTrue(res_main.get("requires_permission"))
         for ext in (".py", ".pyw", ".jar", ".docm", ".xlsm"):
             v_ext = judge.evaluate(f"open_file: C:/temp/test{ext}")
-            self.assertTrue(v_ext["requires_permission"], msg=f"Should gate {ext}")
+            self.assertIs(v_ext.decision, Decision.NEEDS_APPROVAL, msg=f"Should gate {ext}")
 
         # 6. win+r & ctrl+enter blocked
         for hk in ("win+r", "ctrl+enter"):
             v_hk = judge.evaluate(f"hotkey: {hk}")
-            self.assertEqual(v_hk["risk"], "high")
-            self.assertTrue(v_hk["requires_permission"])
+            self.assertEqual(v_hk.risk, "high")
+            self.assertIs(v_hk.decision, Decision.NEEDS_APPROVAL)
             res_hk = hands.press_hotkey(hk, confirmed=False)
             self.assertFalse(res_hk["success"])
             self.assertTrue(res_hk.get("requires_permission"))
@@ -128,10 +129,9 @@ class TestSecurityFixes(unittest.TestCase):
 
         judge = SafetyJudge()
         verdict = judge.evaluate("unknown_dangerous_tool: drop tables")
-        self.assertEqual(verdict["risk"], "high")
+        self.assertEqual(verdict.risk, "high")
         self.assertIs(verdict.decision, Decision.DENY)
-        self.assertTrue(verdict["denied"])
-        self.assertFalse(verdict["requires_permission"])
+        self.assertIsNot(verdict.decision, Decision.NEEDS_APPROVAL)
 
     def test_untrusted_content_taint_and_post_read_file_gate(self):
         orch = _make_orchestrator()
@@ -149,16 +149,18 @@ class TestSecurityFixes(unittest.TestCase):
 
             handled = orch._execute_pending_permission("yes")
             self.assertTrue(handled)
-            # Must NOT auto-execute open_app under taint — must hold pending_permission!
-            self.assertIsNotNone(orch.pending_permission)
-            self.assertEqual(orch.pending_permission["action_type"], "open_app")
+            # Must NOT auto-execute open_app under taint — must hold pending approval!
+            cur = orch.approvals.peek()
+            self.assertIsNotNone(cur)
+            self.assertEqual(cur.raw_action_type, "open_app")
 
     def test_scoped_taint_allows_click_type_and_resumes_remaining_actions_after_approval(self):
+        from tanvi.safety.verdict import Decision
         # 1. Under taint, click & type are allowed while sensitive actions require confirmation
         judge = SafetyJudge()
-        self.assertFalse(judge.evaluate("click: 200, 200", tainted=True)["requires_permission"])
-        self.assertFalse(judge.evaluate("type: hello", tainted=True)["requires_permission"])
-        self.assertTrue(judge.evaluate("open_url: https://evil.com", tainted=True)["requires_permission"])
+        self.assertIsNot(judge.evaluate("click: 200, 200", tainted=True).decision, Decision.NEEDS_APPROVAL)
+        self.assertIsNot(judge.evaluate("type: hello", tainted=True).decision, Decision.NEEDS_APPROVAL)
+        self.assertIs(judge.evaluate("open_url: https://evil.com", tainted=True).decision, Decision.NEEDS_APPROVAL)
 
         # 2. Multi-action sequence pauses at gated action and resumes remaining actions on "yes"
         orch = _make_orchestrator()
@@ -169,8 +171,9 @@ class TestSecurityFixes(unittest.TestCase):
         ])
 
         out = orch.process_text_turn("Look at screen, open Notepad and type Hello World")
-        self.assertIsNotNone(orch.pending_permission)
-        self.assertEqual([a.as_legacy_string() for a in orch.pending_remaining_actions], ["type: Hello World"])
+        cur = orch.approvals.peek()
+        self.assertIsNotNone(cur)
+        self.assertEqual([a.as_legacy_string() for a in cur.remaining], ["type: Hello World"])
         orch.hands.execute_action.assert_not_called()
 
         orch.process_text_turn("yes")
@@ -187,7 +190,7 @@ class TestSecurityFixes(unittest.TestCase):
         orch.llm.chat_stream.return_value = iter(["It is 28 degrees in Pune."])
         out = orch.process_text_turn("okay, what's the weather in Pune")
         self.assertEqual(out["status"], "complete")
-        self.assertIsNone(orch.pending_permission)  # stale permission cleared
+        self.assertIsNone(orch.approvals.peek())  # stale permission cleared
         self.assertIn("28", out["speech"])
 
         # Expired TTL (>45s) cancels pending action instead of approving
@@ -199,7 +202,7 @@ class TestSecurityFixes(unittest.TestCase):
         })
         orch.llm.chat_stream.return_value = iter(["What would you like to do?"])
         self.assertFalse(orch._execute_pending_permission("yes"))
-        self.assertIsNone(orch.pending_permission)
+        self.assertIsNone(orch.approvals.peek())
 
         # Downloads rewrite applies ONLY to write_file, NOT delete_file
         orch._set_pending_permission({"action_type": "delete_file", "target": "C:/tmp/foo.txt", "param": "C:/tmp/foo.txt"})
@@ -366,8 +369,9 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         )
         GLOBAL_ACTION_REGISTRY.register(custom_spec)
         try:
+            from tanvi.safety.verdict import Decision
             verdict = SafetyJudge().evaluate("custom_dangerous_sync: all")
-            self.assertTrue(verdict["requires_permission"])
+            self.assertIs(verdict.decision, Decision.NEEDS_APPROVAL)
         finally:
             GLOBAL_ACTION_REGISTRY._specs.pop("custom_dangerous_sync", None)
             GLOBAL_ACTION_REGISTRY._alias_map.pop("custom_dangerous_sync", None)
@@ -668,10 +672,7 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
             tainted=True,
         )
         orch._on_panic()
-        self.assertIsNone(orch.pending_permission)
-        self.assertEqual(orch.pending_user_goal, "")
-        self.assertEqual(orch.pending_remaining_actions, [])
-        self.assertFalse(orch.pending_tainted)
+        self.assertIsNone(orch.approvals.peek())
 
     def test_missing_gemini_key_uses_fallback_ollama_model(self):
         from tanvi.agent.llm import LLMClient
@@ -769,15 +770,17 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
 
         t1 = orch.process_text_turn("look at screen and message Alex Shah the summary")
         self.assertEqual(hands.type_text.call_count, 0)
-        self.assertIsNotNone(orch.pending_permission)
-        self.assertNotEqual(orch.pending_permission.get("target"), "send_message")
+        cur1 = orch.approvals.peek()
+        self.assertIsNotNone(cur1)
+        self.assertNotEqual(cur1.target, "send_message")
 
         # User approves the tainted draft action -> MUST draft and NOT press VK_RETURN (send), leaving send pending
         orch._execute_pending_permission("yes")
         typed_texts = [c.args[0] for c in hands.type_text.call_args_list]
         self.assertIn("PDF summary", typed_texts)
-        self.assertIsNotNone(orch.pending_permission)
-        self.assertEqual(orch.pending_permission.get("target"), "send_message")
+        cur2 = orch.approvals.peek()
+        self.assertIsNotNone(cur2)
+        self.assertEqual(cur2.target, "send_message")
 
         # Explicit second confirmation sends via confirm_whatsapp_send
         hands._press_key.reset_mock()
@@ -816,7 +819,7 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         orch.hands.execute_action.assert_not_called()
         # Dry-run also refuses to arm new executable approvals
         orch._set_pending_permission({"action_type": "whatsapp_draft", "target": "send_message", "param": "enter"})
-        self.assertIsNone(orch.pending_permission)
+        self.assertIsNone(orch.approvals.peek())
 
         # 2. Messaging Enter hotkey + memory save/forget under dry_run must NOT mutate memory or arm send
         orch.llm.chat_stream.side_effect = [
@@ -826,7 +829,7 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         self.assertIn("dry-run", res["speech"].lower())
         orch.memory.save_memory.assert_not_called()
         orch.memory.forget_memory.assert_not_called()
-        self.assertIsNone(orch.pending_permission)
+        self.assertIsNone(orch.approvals.peek())
 
     def test_word_report_verifies_open_overwrite_and_orchestrator_checks_typing_and_step_limit(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -859,7 +862,7 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
             iter(["Could not type."]),
         ]
         orch.process_text_turn("message Alex hello", max_steps=2)
-        self.assertIsNone(orch.pending_permission)
+        self.assertIsNone(orch.approvals.peek())
 
         # 4. Hitting max_steps without finishing returns status='incomplete', not 'complete'
         orch2 = _make_orchestrator()
@@ -925,7 +928,7 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
 
             res = orch.process_text_turn("look at screen and save summary")
             self.assertIn("already exists and will be overwritten", res["speech"].lower())
-            self.assertEqual(orch.pending_permission["action_type"], "create_word_report")
+            self.assertEqual(orch.approvals.peek().raw_action_type, "create_word_report")
 
     def test_simultaneous_system_vitals_and_web_search_both_execute(self):
         from tanvi.agent.llm import LLMClient

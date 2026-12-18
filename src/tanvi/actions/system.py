@@ -263,6 +263,8 @@ class SystemMixin:
         aliases=[],
         risk="medium",
         read_only=False,
+        destructive=True,
+        confirm_verbs=("sleep", "lock"),
         description="Performs desktop-level actions: 'show', 'lock', 'sleep' (confirmation required), 'minimize', 'maximize', 'screenshot'.",
         param_description="'show', 'lock', 'sleep', 'minimize', 'maximize', or 'screenshot'",
     )
@@ -337,6 +339,11 @@ class SystemMixin:
         risk="high",
         read_only=False,
         requires_confirmation=True,
+        taint_sensitive=True,
+        self_gated=True,
+        destructive=True,
+        open_world=True,
+        confirm_verbs=("run", "execute"),
         description="Executes a Windows shell command after explicitly reading it aloud for user confirmation.",
         param_description="Exact shell command to execute",
     )

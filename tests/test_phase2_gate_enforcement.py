@@ -92,7 +92,7 @@ def test_every_action_alias_matrix(spec, alias, source, confirmed, dry_run, tain
     elif dry_run and not spec.read_only:
         # EVERY mutating action (including confirmed) MUST return DRY_RUN in dry-run mode
         assert verdict.decision is Decision.DRY_RUN
-        assert verdict["dry_run_block"] is True
+        assert verdict.dry_run_block is True
     elif tainted and not confirmed and spec.name in TAINT_SENSITIVE_ACTIONS:
         assert verdict.decision is Decision.NEEDS_APPROVAL
         assert verdict.rule_id == "taint.sensitive"
@@ -145,11 +145,11 @@ def test_dry_run_blocks_speed_memory_and_never_arms_permissions():
     orch.memory.save_memory.assert_not_called()
     assert "skipped" in recorded[-1][0]["output"].lower()
     assert "skipped" in recorded[-1][1]["output"].lower()
-    assert orch.pending_permission is None
+    assert orch.approvals.peek() is None
 
     # Even _set_pending_permission refuses to arm during dry-run
     orch._set_pending_permission({"action_type": "type", "target": "x", "param": "x"})
-    assert orch.pending_permission is None
+    assert orch.approvals.peek() is None
 
     # Even a confirmed pending action cannot mutate during dry-run
     orch.action_gate.set_dry_run(False)
@@ -249,19 +249,21 @@ def test_typing_intermediate_approval_then_enter_preserves_context():
     ]
     out1 = orch._execute_action_sequence(seq, "open example", b"IMG", 1, tainted=True)
     assert out1["status"] == "permission"
-    assert orch.pending_permission["action_type"] == "open_url"
-    assert orch.pending_has_typed is True
-    assert orch.pending_tainted is True
-    assert [c.tool_call_id for c in orch.pending_remaining_actions] == ["c3"]
+    cur1 = orch.approvals.peek()
+    assert cur1 is not None and cur1.raw_action_type == "open_url"
+    assert cur1.has_typed is True
+    assert cur1.tainted is True
+    assert [c.tool_call_id for c in cur1.remaining] == ["c3"]
 
     # Approving open_url resumes enter — which MUST be caught by messaging.enter_after_type (NOT run blindly!)
     orch.hands.execute_action.reset_mock()
     assert orch._execute_pending_permission("yes") is True
     assert orch.hands.execute_action.call_count == 1
     assert orch.hands.execute_action.call_args.args[0].name == "open_url"
-    assert orch.pending_permission is not None
-    assert orch.pending_permission["rule_id"] == "messaging.enter_after_type"
-    assert orch._is_send_message_approval(orch.pending_permission)
+    cur2 = orch.approvals.peek()
+    assert cur2 is not None
+    assert cur2.rule_id == "messaging.enter_after_type"
+    assert cur2.is_send_message
 
 
 def test_typing_shift_enter_continued_typing_preserves_identity_and_queue():
@@ -281,10 +283,11 @@ def test_typing_shift_enter_continued_typing_preserves_identity_and_queue():
     ]
     out = orch._execute_action_sequence(seq, "WhatsApp Alex", b"IMG", 1, tainted=True)
     assert out["status"] == "permission"
-    assert orch.pending_permission["rule_id"] == "messaging.modified_enter_after_type"
-    assert orch.pending_permission["call"].param == "shift+enter"
-    assert orch.pending_permission["call"].tool_call_id == "hk1"
-    assert [c.tool_call_id for c in orch.pending_remaining_actions] == ["t2"]
+    cur = orch.approvals.peek()
+    assert cur.rule_id == "messaging.modified_enter_after_type"
+    assert cur.call.param == "shift+enter"
+    assert cur.call.tool_call_id == "hk1"
+    assert [c.tool_call_id for c in cur.remaining] == ["t2"]
 
     orch.hands.execute_action.reset_mock()
     assert orch._execute_pending_permission("yes") is True
@@ -294,8 +297,9 @@ def test_typing_shift_enter_continued_typing_preserves_identity_and_queue():
         ("type", "line 2", "t2"),
     ]
     # After typing line 2 in a messaging turn, synthetic Enter is armed via ActionGate
-    assert orch.pending_permission is not None
-    assert orch.pending_permission["rule_id"] == "messaging.enter_after_type"
+    cur_after = orch.approvals.peek()
+    assert cur_after is not None
+    assert cur_after.rule_id == "messaging.enter_after_type"
 
 
 @pytest.mark.parametrize("combo", ["ctrl+enter", "alt+enter"])
@@ -314,9 +318,10 @@ def test_ctrl_and_alt_enter_preserve_identity_when_queued(combo):
     ]
     out = orch._execute_action_sequence(seq, "WhatsApp Alex", b"IMG", 1)
     assert out["status"] == "permission"
-    assert orch.pending_permission["call"].param == combo
-    assert orch.pending_permission["call"].tool_call_id == "hk-mod"
-    assert not orch._is_send_message_approval(orch.pending_permission)
+    cur_mod = orch.approvals.peek()
+    assert cur_mod.call.param == combo
+    assert cur_mod.call.tool_call_id == "hk-mod"
+    assert not cur_mod.is_send_message
 
 
 def test_synthetic_enter_respects_action_gate_and_dry_run():
@@ -336,7 +341,7 @@ def test_synthetic_enter_respects_action_gate_and_dry_run():
         1,
     )
     assert out["status"] == "error"
-    assert orch.pending_permission is None
+    assert orch.approvals.peek() is None
 
 
 def test_denial_expiry_panic_and_replay_clear_all_context():
@@ -354,12 +359,7 @@ def test_denial_expiry_panic_and_replay_clear_all_context():
         )
 
     def _assert_cleared():
-        assert orch.pending_permission is None
-        assert orch.pending_user_goal == ""
-        assert orch.pending_remaining_actions == []
-        assert orch.pending_tainted is False
-        assert orch.pending_has_typed is False
-        assert orch.pending_is_messaging_turn is False
+        assert orch.approvals.peek() is None
 
     # Denial
     _arm()
@@ -404,7 +404,7 @@ def test_overwrite_reroute_does_not_loop():
 
     with patch("tanvi.agent.approval_flow.os.path.exists", return_value=True):
         assert orch._execute_pending_permission("yes, save it in downloads") is True
-        assert orch.pending_permission is not None
+        assert orch.approvals.peek() is not None
         orch.hands.execute_action.assert_not_called()
         # Second confirmation for the SAME rerouted path MUST execute instead of looping forever
         assert orch._execute_pending_permission("yes, save it in downloads") is True
@@ -483,9 +483,10 @@ def test_plain_enter_preserves_tool_call_id_and_resumes_remaining_queue():
     ]
     out = orch._execute_action_sequence(seq, "WhatsApp Alex", b"IMG", 1)
     assert out["status"] == "permission"
-    assert orch._is_send_message_approval(orch.pending_permission)
-    assert orch.pending_permission["call"].tool_call_id == "ent-42"
-    assert [c.tool_call_id for c in orch.pending_remaining_actions] == ["sv-99"]
+    cur_ent = orch.approvals.peek()
+    assert cur_ent.is_send_message
+    assert cur_ent.call.tool_call_id == "ent-42"
+    assert [c.tool_call_id for c in cur_ent.remaining] == ["sv-99"]
 
     orch.hands.execute_action.reset_mock()
     assert orch._execute_pending_permission("yes, send it") is True
@@ -513,9 +514,10 @@ def test_type_line1_type_line2_shift_enter_never_fires_premature_synthetic_enter
     ]
     out = orch._execute_action_sequence(seq, "WhatsApp Alex", b"IMG", 1)
     assert out["status"] == "permission"
-    assert orch.pending_permission["rule_id"] == "messaging.modified_enter_after_type"
-    assert orch.pending_permission["call"].param == "shift+enter"
-    assert orch.pending_permission["call"].tool_call_id == "sh-1"
+    cur_sh = orch.approvals.peek()
+    assert cur_sh.rule_id == "messaging.modified_enter_after_type"
+    assert cur_sh.call.param == "shift+enter"
+    assert cur_sh.call.tool_call_id == "sh-1"
     ran = [c.args[0] for c in orch.hands.execute_action.call_args_list]
     assert [(r.name, r.param, r.tool_call_id) for r in ran] == [
         ("type", "line 1", "t1"),

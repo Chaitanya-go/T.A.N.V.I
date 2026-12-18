@@ -9,7 +9,7 @@ Provides:
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -19,6 +19,12 @@ class ActionSpec:
     risk: str = "high"  # fail-closed default
     read_only: bool = False
     requires_confirmation: bool = False
+    taint_sensitive: bool = False
+    self_gated: bool = False
+    types_text: bool = False
+    confirm_verbs: Tuple[str, ...] = ()
+    destructive: bool = False
+    open_world: bool = False
     aliases: List[str] = field(default_factory=list)
     description: str = ""
     param_name: str = "param"
@@ -95,6 +101,12 @@ def action(
     risk: str = "medium",
     read_only: bool = False,
     requires_confirmation: bool = False,
+    taint_sensitive: bool = False,
+    self_gated: bool = False,
+    types_text: bool = False,
+    confirm_verbs: Optional[Iterable[str]] = None,
+    destructive: bool = False,
+    open_world: bool = False,
     description: str = "",
     param_name: str = "param",
     param_description: str = "Action parameter string",
@@ -108,6 +120,12 @@ def action(
             risk=risk,
             read_only=read_only,
             requires_confirmation=requires_confirmation,
+            taint_sensitive=bool(taint_sensitive),
+            self_gated=bool(self_gated),
+            types_text=bool(types_text),
+            confirm_verbs=tuple(v.strip().lower() for v in (confirm_verbs or ()) if v and v.strip()),
+            destructive=bool(destructive),
+            open_world=bool(open_world),
             aliases=[a.strip().lower() for a in (aliases or [])],
             description=description,
             param_name=param_name,
