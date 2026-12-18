@@ -681,6 +681,20 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         self.assertEqual(client.provider, "ollama")
         self.assertEqual(client.model, "qwen2.5:3b")
 
+    def test_parse_reply_does_not_duplicate_native_and_xml_actions(self):
+        from tanvi.agent.tool_calls import parse_reply
+
+        parsed = parse_reply(
+            "<ACTION>type_text: hello</ACTION><MEMORY>likes tea</MEMORY>Typed hello.",
+            native_calls=[{"name": "type_text", "args": {"param": "hello"}}],
+        )
+        self.assertEqual(parsed.actions, ["type: hello"])
+        self.assertEqual(parsed.memories_to_save, [])
+
+        # XML fallback still works when no native call was returned
+        fallback = parse_reply("<ACTION>type_text: hello</ACTION>", native_calls=[])
+        self.assertEqual(fallback.actions, ["type_text: hello"])
+
 
 if __name__ == "__main__":
     unittest.main()

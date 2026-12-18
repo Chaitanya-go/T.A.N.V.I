@@ -73,13 +73,23 @@ def _first(tag: str, text: str) -> Optional[str]:
 
 
 def parse_reply(full_response: str, native_calls: List[dict], registry=GLOBAL_ACTION_REGISTRY) -> ParsedReply:
-    """Native tool calls take precedence; XML tags in the text are the fallback protocol."""
-    n_actions, n_search, n_screen, n_save, n_forget, n_speed = split_native_tool_calls(native_calls, registry)
+    """Native tool calls take precedence; XML tags in the text are used only when no native call was made."""
+    calls = list(native_calls) if isinstance(native_calls, (list, tuple)) else []
+    if calls:
+        n_actions, n_search, n_screen, n_save, n_forget, n_speed = split_native_tool_calls(calls, registry)
+        return ParsedReply(
+            actions=n_actions,
+            search_query=n_search,
+            screen_focus=n_screen,
+            speed=n_speed,
+            memories_to_save=n_save,
+            memories_to_forget=n_forget,
+        )
     return ParsedReply(
-        actions=n_actions + [a.strip() for a in _TAG_RE["ACTION"].findall(full_response)],
-        search_query=n_search or _first("SEARCH", full_response),
-        screen_focus=n_screen or _first("SCREEN", full_response),
-        speed=n_speed or _first("SPEED", full_response),
-        memories_to_save=n_save + [m.strip() for m in _TAG_RE["MEMORY"].findall(full_response) if m.strip()],
-        memories_to_forget=n_forget,
+        actions=[a.strip() for a in _TAG_RE["ACTION"].findall(full_response)],
+        search_query=_first("SEARCH", full_response),
+        screen_focus=_first("SCREEN", full_response),
+        speed=_first("SPEED", full_response),
+        memories_to_save=[m.strip() for m in _TAG_RE["MEMORY"].findall(full_response) if m.strip()],
+        memories_to_forget=[],
     )

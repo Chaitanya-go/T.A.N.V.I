@@ -760,7 +760,8 @@ class TanviOrchestrator:
 
             full_response = speech.full_response
 
-            native_calls = getattr(self.llm, "last_tool_calls", []) or []
+            raw_calls = getattr(self.llm, "last_tool_calls", None)
+            native_calls = list(raw_calls) if isinstance(raw_calls, (list, tuple)) else []
             reply = parse_reply(full_response, native_calls)
             action_matches = reply.actions
             search_query = reply.search_query
