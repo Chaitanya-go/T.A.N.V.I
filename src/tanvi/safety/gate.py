@@ -9,9 +9,11 @@ Security guarantees:
     decision, risk — never raw parameters or message content).
 """
 
+import inspect
 import os
 import re
-from typing import Optional, Union
+import time
+from typing import Callable, Optional, TYPE_CHECKING, Union
 
 from tanvi.actions.call import ActionCall, parse_action
 from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
@@ -25,6 +27,9 @@ from tanvi.safety.policy import (
 )
 from tanvi.safety.verdict import Decision, TurnContext, Verdict
 from tanvi.utils.logger import get_logger
+
+if TYPE_CHECKING:
+    from tanvi.agent.approvals import PendingApproval
 
 logger = get_logger("ActionGate")
 
@@ -60,10 +65,11 @@ def _match_high_risk_ui_keyword(text: str) -> Optional[str]:
 
 
 class ActionGate:
-    """Single authoritative source of deterministic action safety rules."""
+    """Single authoritative source of deterministic action safety rules and approval-bound dispatch."""
 
-    def __init__(self, dry_run: bool = False):
+    def __init__(self, dry_run: bool = False, hands=None):
         self.dry_run = bool(dry_run)
+        self.hands = hands
 
     def set_dry_run(self, enabled: bool):
         self.dry_run = bool(enabled)
@@ -276,3 +282,130 @@ class ActionGate:
             "allow.default",
             call,
         )
+
+    def execute(
+        self,
+        call: ActionCall,
+        approval: Optional["PendingApproval"] = None,
+        *,
+        hands=None,
+        ctx: Optional[TurnContext] = None,
+        now: Optional[float] = None,
+        now_fn: Optional[Callable[[], float]] = None,
+        abort_check: Optional[Callable[[], Optional[str]]] = None,
+    ) -> dict:
+        """
+        Single authorized dispatch path for DesktopController.
+        `confirmed=True` may ONLY be reached here with a matching, unexpired PendingApproval
+        whose ActionCall fingerprint matches `call.fingerprint()`.
+        """
+        from tanvi.agent.approvals import PendingApproval
+
+        target_hands = hands if hands is not None else self.hands
+        if target_hands is None:
+            return {"success": False, "rule_id": "fail_closed.no_hands", "message": "Desktop controller is unavailable."}
+        if not isinstance(call, ActionCall) or not call.is_consistent(GLOBAL_ACTION_REGISTRY) or call.spec is None:
+            logger.warning("🛡️ ActionGate.execute rejected malformed/unregistered ActionCall.")
+            return {"success": False, "denied": True, "rule_id": "fail_closed.inconsistent", "message": "Invalid or unregistered action call."}
+
+        uia = getattr(target_hands, "uia", None)
+
+        if approval is None:
+            base_ctx = ctx if ctx is not None else TurnContext(confirmed=False)
+            unconfirmed_ctx = TurnContext(
+                user_text=base_ctx.user_text,
+                tainted=base_ctx.tainted,
+                has_typed=base_ctx.has_typed,
+                is_messaging_turn=base_ctx.is_messaging_turn,
+                confirmed=False,
+            )
+            verdict = self.check(call, unconfirmed_ctx, uia=uia)
+            if not isinstance(verdict, Verdict) or verdict.call != call:
+                return {"success": False, "denied": True, "rule_id": "fail_closed.call_mismatch", "message": "Safety verdict mismatch."}
+            if verdict.decision is Decision.DENY:
+                return {"success": False, "denied": True, "rule_id": verdict.rule_id, "message": verdict.reason}
+            if verdict.decision is Decision.DRY_RUN or (verdict.decision is Decision.ALLOW and verdict.dry_run_block):
+                return {"success": False, "dry_run_block": True, "rule_id": verdict.rule_id, "message": verdict.reason}
+            if verdict.decision is Decision.NEEDS_APPROVAL:
+                return {"success": False, "requires_permission": True, "verdict": verdict, "rule_id": verdict.rule_id, "message": verdict.reason}
+            if verdict.decision is not Decision.ALLOW:
+                return {"success": False, "denied": True, "rule_id": "fail_closed.invalid_verdict", "message": "Unsupported safety decision."}
+            if abort_check:
+                abort_reason = abort_check()
+                if abort_reason:
+                    return {"success": False, "aborted": True, "message": abort_reason}
+            return target_hands.execute_action(call, confirmed=False)
+
+        # Approval-bound confirmed execution
+        if not isinstance(approval, PendingApproval):
+            return {"success": False, "denied": True, "rule_id": "fail_closed.invalid_approval", "message": "Missing valid PendingApproval."}
+
+        if approval.call is not None:
+            if (
+                not isinstance(approval.call, ActionCall)
+                or not approval.call.is_consistent(GLOBAL_ACTION_REGISTRY)
+                or approval.call.fingerprint() != call.fingerprint()
+                or approval.call.name != call.name
+                or approval.call.tool_call_id != call.tool_call_id
+            ):
+                logger.warning(f"🛡️ ActionGate.execute fingerprint/identity mismatch for action={call.name}, id={call.tool_call_id or 'none'}.")
+                return {"success": False, "denied": True, "rule_id": "fail_closed.approval_mismatch", "message": "Approved action does not match the pending approval."}
+        elif not (approval.is_send_message and call.name == "hotkey" and normalize_hotkey(call.param) == "enter"):
+            return {"success": False, "denied": True, "rule_id": "fail_closed.approval_mismatch", "message": "Pending approval has no matching ActionCall."}
+
+        current_now = now_fn() if now_fn is not None else (time.monotonic() if now is None else now)
+        if approval.expired(current_now):
+            logger.info(f"⏱️ ActionGate.execute blocked expired approval for action={call.name}, id={call.tool_call_id or 'none'}.")
+            return {"success": False, "expired": True, "rule_id": "approval.expired", "message": "That approval expired before execution, so I cancelled it."}
+
+        base_ctx = ctx if ctx is not None else TurnContext(
+            user_text=approval.user_goal,
+            tainted=approval.tainted,
+            has_typed=approval.has_typed,
+            is_messaging_turn=approval.is_messaging_turn,
+            confirmed=True,
+        )
+        confirmed_ctx = TurnContext(
+            user_text=base_ctx.user_text,
+            tainted=base_ctx.tainted,
+            has_typed=base_ctx.has_typed,
+            is_messaging_turn=base_ctx.is_messaging_turn,
+            confirmed=True,
+        )
+        recheck = self.check(call, confirmed_ctx, uia=uia)
+        if not isinstance(recheck, Verdict) or recheck.call != call:
+            return {"success": False, "denied": True, "rule_id": "fail_closed.call_mismatch", "message": "Safety verdict mismatch."}
+        if recheck.decision is Decision.DRY_RUN or (recheck.decision is Decision.ALLOW and recheck.dry_run_block):
+            return {"success": False, "dry_run_block": True, "rule_id": recheck.rule_id, "message": recheck.reason}
+        if recheck.decision is not Decision.ALLOW:
+            return {"success": False, "denied": True, "rule_id": recheck.rule_id, "message": recheck.reason}
+
+        # Final staleness check right before dispatch (catches panic/replacement/expiry inside check())
+        if abort_check:
+            abort_reason = abort_check()
+            if abort_reason:
+                return {"success": False, "aborted": True, "message": abort_reason}
+        post_now = now_fn() if now_fn is not None else (time.monotonic() if now is None else now)
+        if approval.expired(post_now):
+            return {"success": False, "expired": True, "rule_id": "approval.expired", "message": "That approval expired before execution, so I cancelled it."}
+
+        if (
+            approval.is_send_message
+            and isinstance(approval.raw_action_type, str)
+            and approval.raw_action_type.lower() == "whatsapp_draft"
+            and hasattr(target_hands, "confirm_whatsapp_send")
+        ):
+            send_kwargs = {"expected_recipient": approval.expected_recipient}
+            try:
+                sig_params = inspect.signature(target_hands.confirm_whatsapp_send).parameters
+            except Exception:
+                sig_params = {}
+            if approval.expected_draft and "expected_draft" in sig_params:
+                send_kwargs["expected_draft"] = approval.expected_draft
+            if approval.expected_hwnd is not None and "expected_hwnd" in sig_params:
+                send_kwargs["expected_hwnd"] = approval.expected_hwnd
+            if approval.expected_control_name and "expected_control_name" in sig_params:
+                send_kwargs["expected_control_name"] = approval.expected_control_name
+            return target_hands.confirm_whatsapp_send(**send_kwargs)
+
+        return target_hands.execute_action(call, confirmed=True)

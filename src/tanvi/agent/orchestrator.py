@@ -152,6 +152,7 @@ class TanviOrchestrator:
             hud=self.hud,
             user_name=self.config.user_name,
         )
+        self.action_gate.hands = self.hands
 
         logger.info("All systems online and ready.")
 
@@ -316,24 +317,25 @@ class TanviOrchestrator:
     def _handle_runtime_command(self, user_text: str) -> Optional[str]:
         """Handles instant local runtime commands like toggling dry-run preview mode."""
         normalized = (user_text or "").strip().lower().rstrip(".!?,")
-        judge = getattr(self, "safety_judge", None)
+        gate = self._get_gate()
+        target = gate if gate is not None else getattr(self, "safety_judge", None)
         hud = getattr(self, "hud", None)
         if normalized in ("enable dry run", "turn on dry run", "start dry run", "dry run on", "enable dry-run", "turn on dry-run"):
-            if judge:
-                judge.set_dry_run(True)
+            if target:
+                target.set_dry_run(True)
             if hud:
                 hud.set_state("dry_run", "Dry-Run Enabled")
             return "Dry-run preview mode is now enabled. I will preview actions without executing clicks or edits."
         if normalized in ("disable dry run", "turn off dry run", "stop dry run", "dry run off", "exit dry run", "disable dry-run", "turn off dry-run"):
-            if judge:
-                judge.set_dry_run(False)
+            if target:
+                target.set_dry_run(False)
             if hud:
                 hud.set_state("ready", "Dry-Run Disabled")
             return "Dry-run preview mode is now disabled. Normal execution is restored."
         if normalized in ("toggle dry run", "toggle dry-run"):
-            new_state = not bool(judge.dry_run) if judge else True
-            if judge:
-                judge.set_dry_run(new_state)
+            new_state = not bool(target.dry_run) if target else True
+            if target:
+                target.set_dry_run(new_state)
             if hud:
                 hud.set_state("dry_run" if new_state else "ready", "Dry-Run On" if new_state else "Dry-Run Off")
             return "Dry-run preview mode is now enabled." if new_state else "Dry-run preview mode is now disabled."
@@ -442,23 +444,43 @@ class TanviOrchestrator:
             )
         return True
 
-    def _abort_if_approval_stale(self, approval: PendingApproval, taken_gen: int, say: Callable[[str], None]) -> bool:
-        """Returns True (and skips dispatch) if panic, replacement, or expiry occurred during revalidation."""
+    def _execute_approved_through_gate(
+        self,
+        call: ActionCall,
+        approval: PendingApproval,
+        ctx: TurnContext,
+        taken_gen: int,
+    ) -> dict:
+        """Dispatches an approved ActionCall exclusively via ActionGate.execute()."""
+        gate = self._get_gate()
+        if gate is None:
+            logger.error(f"🛡️ ActionGate missing; refusing approved action={call.name}, id={call.tool_call_id or 'none'}")
+            return {"success": False, "denied": True, "message": "Safety gate is unavailable; refusing to execute."}
+        store = self._approval_store()
         panic_monitor = getattr(self, "panic_monitor", None)
-        if (panic_monitor and panic_monitor.abort_event.is_set()) or not self._approval_store().is_valid_generation(taken_gen):
-            logger.warning("🛑 In-flight approval invalidated by panic or replacement before dispatch.")
-            say("Stopped immediately.")
-            return True
-        if approval.expired(time.monotonic()):
-            logger.info(f"⏱️ Pending approval expired during revalidation (ttl={approval.ttl_seconds:.0f}s); cancelled.")
-            say("That approval expired before execution, so I cancelled it.")
-            return True
-        return False
+
+        def _abort_check() -> Optional[str]:
+            if (panic_monitor and panic_monitor.abort_event.is_set()) or not store.is_valid_generation(taken_gen):
+                return "Stopped immediately."
+            return None
+
+        try:
+            return gate.execute(
+                call,
+                approval,
+                hands=self.hands,
+                ctx=ctx,
+                now_fn=time.monotonic,
+                abort_check=_abort_check,
+            )
+        except Exception as e:
+            logger.error(f"🛡️ ActionGate.execute error ({type(e).__name__}) for action={call.name}, id={call.tool_call_id or 'none'}")
+            return {"success": False, "denied": True, "message": "Safety gate encountered an error; refusing to execute."}
 
     def _execute_pending_permission(self, user_text: str, speak_fn: Optional[Callable[[str], None]] = None) -> bool:
         """
-        Atomically takes the active PendingApproval from ApprovalStore and verifies
-        generation, panic state, and TTL again right before dispatch.
+        Atomically takes the active PendingApproval from ApprovalStore and dispatches
+        exclusively through ActionGate.execute().
         """
         store = self._approval_store()
         approval, taken_gen = store.take_with_generation()
@@ -486,44 +508,25 @@ class TanviOrchestrator:
             if approval.is_send_message:
                 act_type = raw_act_type.lower()
                 send_call = approval.call if isinstance(approval.call, ActionCall) else parse_action("hotkey: enter", source="approval")
-                send_verdict = self._safe_gate_check(
-                    send_call,
-                    TurnContext(
-                        user_text=user_goal or user_text,
-                        tainted=perm_tainted,
-                        has_typed=perm_has_typed,
-                        is_messaging_turn=perm_is_messaging,
-                        confirmed=True,
-                    ),
+                send_ctx = TurnContext(
+                    user_text=user_goal or user_text,
+                    tainted=perm_tainted,
+                    has_typed=perm_has_typed,
+                    is_messaging_turn=perm_is_messaging,
+                    confirmed=True,
                 )
-                if send_verdict.decision is Decision.DRY_RUN:
+                res = self._execute_approved_through_gate(send_call, approval, send_ctx, taken_gen)
+                if res.get("dry_run_block"):
                     hud = getattr(self, "hud", None)
                     if hud:
                         hud.set_state("dry_run", "send_message")
                     say("Dry-run active: previewed 'send_message' without mutating desktop.")
                     return True
-                if send_verdict.decision is not Decision.ALLOW:
-                    say(send_verdict.reason)
-                    return True
-                if self._abort_if_approval_stale(approval, taken_gen, say):
+                if res.get("aborted") or res.get("expired") or res.get("denied"):
+                    say(res.get("message", "Action cancelled."))
                     return True
 
                 logger.info(f"🛡️ User GRANTED permission for {act_type} on 'send_message' (id={send_call.tool_call_id or 'none'}, decision=granted)")
-                if act_type == "whatsapp_draft" and hasattr(self.hands, "confirm_whatsapp_send"):
-                    send_kwargs = {"expected_recipient": approval.expected_recipient}
-                    try:
-                        sig_params = inspect.signature(self.hands.confirm_whatsapp_send).parameters
-                    except Exception:
-                        sig_params = {}
-                    if approval.expected_draft and "expected_draft" in sig_params:
-                        send_kwargs["expected_draft"] = approval.expected_draft
-                    if approval.expected_hwnd is not None and "expected_hwnd" in sig_params:
-                        send_kwargs["expected_hwnd"] = approval.expected_hwnd
-                    if approval.expected_control_name and "expected_control_name" in sig_params:
-                        send_kwargs["expected_control_name"] = approval.expected_control_name
-                    res = self.hands.confirm_whatsapp_send(**send_kwargs)
-                else:
-                    res = self.hands.execute_action(send_call, confirmed=True)
                 reply = res.get("message", "Sent! Message has been sent.")
                 say(reply)
                 panic_monitor = getattr(self, "panic_monitor", None)
@@ -569,7 +572,9 @@ class TanviOrchestrator:
                 say("I couldn't execute that action because the approval details didn't match.")
                 return True
 
-            # Restrict "downloads"/"desktop" folder re-routing strictly to write actions
+            # Restrict "downloads"/"desktop" folder re-routing strictly to write actions via PendingApproval.amend_destination
+            active_approval = approval
+            reroute_notice = ""
             clean_lower = user_text.lower()
             if approved_call.name in ("write_file", "create_word_report"):
                 reroute_folder = "Downloads" if "download" in clean_lower else ("Desktop" if "desktop" in clean_lower else None)
@@ -611,42 +616,34 @@ class TanviOrchestrator:
                                 hud.set_state("permission", b_name)
                             say(overwrite_msg)
                         return True
+                    active_approval = amended
                     approved_call = amended.call
+                    reroute_notice = f"Saved to {reroute_folder} instead."
                     logger.info(f"📂 Re-routed write action={approved_call.name} to {reroute_folder} (id={approved_call.tool_call_id or 'none'}).")
 
-            # Revalidate approved action through the authoritative ActionGate before execution
-            recheck = self._safe_gate_check(
-                approved_call,
-                TurnContext(
-                    user_text=user_goal or user_text,
-                    tainted=perm_tainted,
-                    has_typed=perm_has_typed,
-                    is_messaging_turn=perm_is_messaging,
-                    confirmed=True,
-                ),
+            # Dispatch exclusively through ActionGate.execute(call, approval)
+            exec_ctx = TurnContext(
+                user_text=user_goal or user_text,
+                tainted=perm_tainted,
+                has_typed=perm_has_typed,
+                is_messaging_turn=perm_is_messaging,
+                confirmed=True,
             )
-            if recheck.decision is Decision.DRY_RUN:
+            res = self._execute_approved_through_gate(approved_call, active_approval, exec_ctx, taken_gen)
+            if res.get("dry_run_block"):
                 hud = getattr(self, "hud", None)
                 if hud:
                     hud.set_state("dry_run", approved_call.name)
                 say(f"Dry-run active: previewed '{approved_call.name}' without mutating desktop.")
                 return True
-            if recheck.decision is not Decision.ALLOW:
-                logger.warning(
-                    f"🛡️ Revalidation blocked approved action: action={approved_call.name}, "
-                    f"rule_id={recheck.rule_id}, decision={recheck.decision.value}"
-                )
-                say(recheck.reason)
-                return True
-            if self._abort_if_approval_stale(approval, taken_gen, say):
+            if res.get("aborted") or res.get("expired") or res.get("denied"):
+                say(res.get("message", "Action cancelled."))
                 return True
 
             logger.info(
                 f"🛡️ User GRANTED permission: action={approved_call.name}, "
                 f"id={approved_call.tool_call_id or 'none'}, decision=granted"
             )
-
-            res = self.hands.execute_action(approved_call, confirmed=True)
             panic_monitor = getattr(self, "panic_monitor", None)
             if (panic_monitor and panic_monitor.abort_event.is_set()) or not store.is_valid_generation(taken_gen):
                 return True
@@ -670,6 +667,8 @@ class TanviOrchestrator:
                 return True
 
             reply = res.get("message", "Permission granted. Action executed.")
+            if reroute_notice and res.get("success"):
+                reply = f"{reroute_notice} {reply}".strip()
             say(reply)
 
             # Follow-up reasoning after verified read_file (runs THROUGH guarded execution with taint=True)
@@ -1285,6 +1284,7 @@ class TanviOrchestrator:
         step_count = 0
         final_speech = ""
         actions_trace: List[str] = []
+        turn_skipped_dry_ops: List[str] = []
         interrupted_flag = False
         turn_status = "incomplete"
         use_native_tools = getattr(self, "native_tools_enabled", False) and self._llm_supports_tools_kwarg()
@@ -1312,6 +1312,7 @@ class TanviOrchestrator:
                 on_sentence,
                 tool_calls_seen=lambda: bool(getattr(self.llm, "last_tool_calls", None)),
                 on_code_notice=on_code_notice,
+                defer_all=self._is_dry_run(),
             )
 
             stream_iter = (
@@ -1343,6 +1344,10 @@ class TanviOrchestrator:
             if reply.speed:
                 speed_skipped_dry_run = not self._apply_speed_change(reply.speed)
             saved_any_mem, replaced_notes, mem_skipped_dry_run = self._apply_memory_ops(reply)
+            if speed_skipped_dry_run and "speech speed change" not in turn_skipped_dry_ops:
+                turn_skipped_dry_ops.append("speech speed change")
+            if mem_skipped_dry_run and "memory update" not in turn_skipped_dry_ops:
+                turn_skipped_dry_ops.append("memory update")
 
             action_obs = ""
             search_obs = ""
@@ -1439,12 +1444,7 @@ class TanviOrchestrator:
                     llm_prompt = "\n\n".join(obs_parts)
                 continue
 
-            skipped_dry_ops = []
-            if speed_skipped_dry_run:
-                skipped_dry_ops.append("speech speed change")
-            if mem_skipped_dry_run:
-                skipped_dry_ops.append("memory update")
-            dry_skip_notice = f"Dry-run active: skipped {', '.join(skipped_dry_ops)}." if skipped_dry_ops else ""
+            dry_skip_notice = f"Dry-run active: skipped {', '.join(turn_skipped_dry_ops)}." if turn_skipped_dry_ops else ""
 
             if done_outcome is not None:
                 base_speech = done_outcome.get("verified_speech") or clean_for_speech(full_response)

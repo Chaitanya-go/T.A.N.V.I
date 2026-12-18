@@ -51,10 +51,12 @@ class SpeechStream:
         on_sentence: Optional[Callable[[str], None]],
         tool_calls_seen: Callable[[], bool] = lambda: False,
         on_code_notice: Optional[Callable[[str], None]] = None,
+        defer_all: bool = False,
     ):
         self.on_sentence = on_sentence
         self.tool_calls_seen = tool_calls_seen
         self.on_code_notice = on_code_notice
+        self.defer_all = bool(defer_all)
         self._parts: List[str] = []
         self._length = 0
         self._tail = ""            # last few chars, to catch fences/tags split across tokens
@@ -69,7 +71,7 @@ class SpeechStream:
         return "".join(self._parts)
 
     def _deferring(self) -> bool:
-        return self._tag_seen or bool(self.tool_calls_seen())
+        return self.defer_all or self._tag_seen or bool(self.tool_calls_seen())
 
     def _scan(self, token: str):
         """Updates fence count and tool-tag flag using only the new token plus a short tail."""
