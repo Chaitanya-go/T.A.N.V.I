@@ -17,6 +17,7 @@ from typing import Callable, List, Optional
 from tanvi.actions import DesktopController
 from tanvi.actions.call import ActionCall, is_valid_action_name, parse_action
 from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
+from tanvi.agent.approvals import ApprovalStore, PendingApproval
 from tanvi.agent.llm import LLMClient, build_builtin_orchestrator_tools
 from tanvi.agent.permissions import classify_confirmation
 from tanvi.agent.prompts import observation_prompt
@@ -136,13 +137,14 @@ class TanviOrchestrator:
             host=self.config.local_vision.host,
         )
 
-        # 8. HUD, Fail-Closed SafetyJudge, Double-Esc PanicMonitor & Hands
+        # 8. HUD, Fail-Closed ActionGate/SafetyJudge, Double-Esc PanicMonitor, ApprovalStore & Hands
         self.hud = TanviHUD(enabled=self.config.hud_enabled, headless=headless_hud)
         self.action_gate = ActionGate(dry_run=self.config.dry_run)
         self.safety_judge = SafetyJudge(gate=self.action_gate)
         self.panic_monitor = PanicMonitor(on_panic=self._on_panic)
+        self.approvals = ApprovalStore()
 
-        self._clear_pending_permission()
+        self._clear_pending_permission("init")
         self.hands = DesktopController(
             notify_callback=self._on_timer_alert,
             local_vision=self.local_vision,
@@ -161,13 +163,80 @@ class TanviOrchestrator:
     def _get_tool_schemas() -> List[dict]:
         return GLOBAL_ACTION_REGISTRY.to_tool_declarations() + build_builtin_orchestrator_tools()
 
-    def _clear_pending_permission(self):
-        self.pending_permission = None
-        self.pending_user_goal = ""
-        self.pending_remaining_actions = []
-        self.pending_tainted = False
-        self.pending_has_typed = False
-        self.pending_is_messaging_turn = False
+    def _approval_store(self) -> ApprovalStore:
+        store = getattr(self, "approvals", None)
+        if store is None:
+            store = ApprovalStore()
+            self.approvals = store
+        return store
+
+    # shortcut: temporary compatibility properties for tests until Phase 6
+    @property
+    def pending_permission(self) -> Optional[dict]:
+        cur = self._approval_store().peek()
+        return cur.to_compat_dict() if cur is not None else None
+
+    @pending_permission.setter
+    def pending_permission(self, value: Optional[Any]):
+        store = self._approval_store()
+        if value is None:
+            store.clear()
+        elif isinstance(value, PendingApproval):
+            store.set(value)
+        elif isinstance(value, dict):
+            ttl = float(getattr(self, "permission_ttl_seconds", 45.0))
+            store.set(PendingApproval.from_dict(value, ttl_seconds=ttl, now=time.monotonic()))
+        else:
+            raise TypeError(f"Unsupported pending_permission value: {type(value).__name__}")
+
+    @property
+    def pending_user_goal(self) -> str:
+        cur = self._approval_store().peek()
+        return cur.user_goal if cur is not None else ""
+
+    @pending_user_goal.setter
+    def pending_user_goal(self, value: str):
+        self._approval_store().update(lambda c: replace(c, user_goal=str(value or "")) if c else None)
+
+    @property
+    def pending_remaining_actions(self) -> List[ActionCall]:
+        cur = self._approval_store().peek()
+        return list(cur.remaining) if cur is not None else []
+
+    @pending_remaining_actions.setter
+    def pending_remaining_actions(self, value: Optional[List[ActionCall]]):
+        rem = tuple(value or ())
+        self._approval_store().update(lambda c: replace(c, remaining=rem) if c else None)
+
+    @property
+    def pending_tainted(self) -> bool:
+        cur = self._approval_store().peek()
+        return bool(cur.tainted) if cur is not None else False
+
+    @pending_tainted.setter
+    def pending_tainted(self, value: bool):
+        self._approval_store().update(lambda c: replace(c, tainted=bool(value)) if c else None)
+
+    @property
+    def pending_has_typed(self) -> bool:
+        cur = self._approval_store().peek()
+        return bool(cur.has_typed) if cur is not None else False
+
+    @pending_has_typed.setter
+    def pending_has_typed(self, value: bool):
+        self._approval_store().update(lambda c: replace(c, has_typed=bool(value)) if c else None)
+
+    @property
+    def pending_is_messaging_turn(self) -> bool:
+        cur = self._approval_store().peek()
+        return bool(cur.is_messaging_turn) if cur is not None else False
+
+    @pending_is_messaging_turn.setter
+    def pending_is_messaging_turn(self, value: bool):
+        self._approval_store().update(lambda c: replace(c, is_messaging_turn=bool(value)) if c else None)
+
+    def _clear_pending_permission(self, reason: str = "clear"):
+        self._approval_store().clear(reason)
 
     def _get_gate(self) -> Optional[ActionGate]:
         """Returns the single authoritative ActionGate, or None if missing/disabled (fail closed)."""
@@ -233,7 +302,7 @@ class TanviOrchestrator:
     def _on_panic(self):
         """Hardware Double-Esc panic handler: abort speech & active actions."""
         logger.warning("🛑 HARDWARE PANIC (Double-Esc): Aborting active T.A.N.V.I. execution!")
-        self._clear_pending_permission()
+        self._clear_pending_permission("panic")
         tts = getattr(self, "tts", None)
         if tts:
             try:
@@ -276,31 +345,74 @@ class TanviOrchestrator:
 
     def _set_pending_permission(
         self,
-        perm_dict: dict,
+        perm_or_verdict,
         user_goal: str = "",
         remaining_actions: Optional[List[ActionCall]] = None,
         tainted: bool = False,
         has_typed: bool = False,
         is_messaging_turn: bool = False,
+        *,
+        source_call: Optional[ActionCall] = None,
+        call_override: Optional[ActionCall] = None,
+        reason_override: Optional[str] = None,
+        target_override: Optional[str] = None,
     ):
         if self._is_dry_run():
             logger.info("🧪 Dry-Run: refused to arm executable pending permission.")
             return
-        perm = dict(perm_dict)
-        perm.setdefault("created_at", time.monotonic())
-        self.pending_permission = perm
-        self.pending_user_goal = user_goal
-        self.pending_remaining_actions = list(remaining_actions or [])
-        self.pending_tainted = bool(tainted)
-        self.pending_has_typed = bool(has_typed)
-        self.pending_is_messaging_turn = bool(is_messaging_turn)
+        ttl = float(getattr(self, "permission_ttl_seconds", 45.0))
+        rem = tuple(remaining_actions or ())
+        now = time.monotonic()
+
+        if isinstance(perm_or_verdict, PendingApproval):
+            approval = perm_or_verdict
+        elif isinstance(perm_or_verdict, Verdict):
+            approval = PendingApproval.from_verdict(
+                perm_or_verdict,
+                call=call_override,
+                reason=reason_override,
+                target=target_override,
+                user_goal=user_goal,
+                remaining=rem,
+                tainted=tainted,
+                has_typed=has_typed,
+                is_messaging_turn=is_messaging_turn,
+                ttl_seconds=ttl,
+                created_at=now,
+            )
+        elif source_call is not None:
+            approval = PendingApproval.from_handler_result(
+                perm_or_verdict,
+                source_call,
+                user_goal=user_goal,
+                remaining=rem,
+                tainted=tainted,
+                has_typed=has_typed,
+                is_messaging_turn=is_messaging_turn,
+                ttl_seconds=ttl,
+                created_at=now,
+            )
+        else:
+            approval = PendingApproval.from_dict(
+                perm_or_verdict,
+                user_goal=user_goal,
+                remaining=rem,
+                tainted=tainted,
+                has_typed=has_typed,
+                is_messaging_turn=is_messaging_turn,
+                ttl_seconds=ttl,
+                now=now,
+            )
+        self._approval_store().set(approval)
 
     def _check_permission_response(self, text: str, pending_action_type: str = "") -> Optional[str]:
         return classify_confirmation(text, pending_action_type)
 
     @staticmethod
-    def _is_send_message_approval(perm: dict) -> bool:
+    def _is_send_message_approval(perm) -> bool:
         """True only for genuine WhatsApp/Enter send confirmations (never ordinary bound actions)."""
+        if isinstance(perm, PendingApproval):
+            return perm.is_send_message
         if not isinstance(perm, dict) or perm.get("target") != "send_message":
             return False
         act_type = perm.get("action_type")
@@ -322,55 +434,37 @@ class TanviOrchestrator:
             )
         return True
 
-    @staticmethod
-    def _bind_pending_call(perm_result: dict, call: ActionCall) -> dict:
-        if perm_result.get("call") is not None or TanviOrchestrator._is_send_message_approval(perm_result):
-            return perm_result
-        res_type = perm_result.get("action_type")
-        if isinstance(res_type, str) and res_type.lower() != call.name:
-            return perm_result
-        if "param" in perm_result and not isinstance(perm_result["param"], str):
-            return perm_result
-        bound = replace(call, param=perm_result["param"]) if isinstance(perm_result.get("param"), str) else call
-        return {**perm_result, "call": bound}
-
     def _execute_pending_permission(self, user_text: str, speak_fn: Optional[Callable[[str], None]] = None) -> bool:
         """
-        Executes or cancels a pending permission if confirmed/denied before TTL expires.
-        If expired or user starts a different request, clears pending permission and returns False.
+        Atomically takes the active PendingApproval from ApprovalStore so a granted or
+        cancelled approval can never run twice (double 'yes' or panic-thread race).
         """
-        if not self.pending_permission:
+        store = self._approval_store()
+        approval = store.take()
+        if approval is None:
             return False
 
         say = speak_fn or (lambda msg: (self.tts.speak(msg), self.tts.wait_until_finished()))
 
-        ttl = float(getattr(self, "permission_ttl_seconds", 45.0))
-        created_at = self.pending_permission.get("created_at")
-        if created_at is not None and (time.monotonic() - created_at) > ttl:
-            logger.info(f"⏱️ Pending permission expired after {ttl:.0f}s; clearing.")
-            self._clear_pending_permission()
+        if approval.expired(time.monotonic()):
+            logger.info(f"⏱️ Pending approval expired after {approval.ttl_seconds:.0f}s; cleared.")
             return False
 
-        pending_action_type = self.pending_permission.get("action_type", "")
-        resp_type = self._check_permission_response(
-            user_text,
-            pending_action_type=pending_action_type if isinstance(pending_action_type, str) else "",
-        )
-        if resp_type == "affirmative":
-            perm = self.pending_permission
-            user_goal = getattr(self, "pending_user_goal", "") or ""
-            remaining = list(getattr(self, "pending_remaining_actions", []) or [])
-            perm_tainted = bool(getattr(self, "pending_tainted", False))
-            perm_has_typed = bool(getattr(self, "pending_has_typed", False))
-            perm_is_messaging = bool(getattr(self, "pending_is_messaging_turn", False))
-            self._clear_pending_permission()
-            raw_act_type = perm.get("action_type")
-            raw_param = perm.get("param", "")
+        pending_action_type = approval.raw_action_type if isinstance(approval.raw_action_type, str) else ""
+        resp_type = self._check_permission_response(user_text, pending_action_type=pending_action_type)
 
-            if self._is_send_message_approval(perm):
+        if resp_type == "affirmative":
+            user_goal = approval.user_goal
+            remaining = list(approval.remaining)
+            perm_tainted = approval.tainted
+            perm_has_typed = approval.has_typed
+            perm_is_messaging = approval.is_messaging_turn
+            raw_act_type = approval.raw_action_type
+            raw_param = approval.raw_param if approval.raw_param is not None else ""
+
+            if approval.is_send_message:
                 act_type = raw_act_type.lower()
-                bound_send = perm.get("call")
-                send_call = bound_send if isinstance(bound_send, ActionCall) else parse_action("hotkey: enter", source="approval")
+                send_call = approval.call if isinstance(approval.call, ActionCall) else parse_action("hotkey: enter", source="approval")
                 send_verdict = self._safe_gate_check(
                     send_call,
                     TurnContext(
@@ -392,28 +486,25 @@ class TanviOrchestrator:
                     return True
 
                 logger.info(f"🛡️ User GRANTED permission for {act_type} on 'send_message' (id={send_call.tool_call_id or 'none'}, decision=granted)")
-                expected_recip = perm.get("expected_recipient", "")
-                expected_draft = perm.get("expected_draft", "")
-                expected_hwnd = perm.get("expected_hwnd")
-                expected_control_name = perm.get("expected_control_name", "")
                 if act_type == "whatsapp_draft" and hasattr(self.hands, "confirm_whatsapp_send"):
-                    send_kwargs = {"expected_recipient": expected_recip}
+                    send_kwargs = {"expected_recipient": approval.expected_recipient}
                     try:
                         sig_params = inspect.signature(self.hands.confirm_whatsapp_send).parameters
                     except Exception:
                         sig_params = {}
-                    if expected_draft and "expected_draft" in sig_params:
-                        send_kwargs["expected_draft"] = expected_draft
-                    if expected_hwnd is not None and "expected_hwnd" in sig_params:
-                        send_kwargs["expected_hwnd"] = expected_hwnd
-                    if expected_control_name and "expected_control_name" in sig_params:
-                        send_kwargs["expected_control_name"] = expected_control_name
+                    if approval.expected_draft and "expected_draft" in sig_params:
+                        send_kwargs["expected_draft"] = approval.expected_draft
+                    if approval.expected_hwnd is not None and "expected_hwnd" in sig_params:
+                        send_kwargs["expected_hwnd"] = approval.expected_hwnd
+                    if approval.expected_control_name and "expected_control_name" in sig_params:
+                        send_kwargs["expected_control_name"] = approval.expected_control_name
                     res = self.hands.confirm_whatsapp_send(**send_kwargs)
                 else:
                     res = self.hands.execute_action(send_call, confirmed=True)
                 reply = res.get("message", "Sent! Message has been sent.")
                 say(reply)
-                if remaining and res.get("success"):
+                panic_monitor = getattr(self, "panic_monitor", None)
+                if remaining and res.get("success") and not (panic_monitor and panic_monitor.abort_event.is_set()):
                     self._resume_remaining_actions(
                         remaining,
                         user_goal or user_text,
@@ -433,65 +524,41 @@ class TanviOrchestrator:
                 return True
             act_type = raw_act_type.lower()
 
-            if "call" in perm and perm["call"] is not None:
-                bound_call = perm["call"]
-                if (
-                    not isinstance(bound_call, ActionCall)
-                    or bound_call.spec is None
-                    or not bound_call.is_consistent(GLOBAL_ACTION_REGISTRY)
-                    or act_type != bound_call.name
-                    or raw_param != bound_call.param
-                ):
-                    call_name = bound_call.name if isinstance(bound_call, ActionCall) else type(bound_call).__name__
-                    call_id = (bound_call.tool_call_id or "none") if isinstance(bound_call, ActionCall) else "none"
-                    logger.warning(
-                        f"🛡️ Rejected mismatched or invalid approval: "
-                        f"action={act_type}, call_name={call_name}, id={call_id}, decision=rejected_mismatch"
-                    )
-                    say("I couldn't execute that action because the approval details didn't match.")
-                    return True
-                approved_call = bound_call
-            else:
-                spec = GLOBAL_ACTION_REGISTRY.get(act_type) if is_valid_action_name(act_type) else None
-                if spec is None:
-                    logger.warning("🛡️ Rejected malformed or unregistered legacy approval: decision=rejected_invalid")
-                    say("I couldn't execute that action because it isn't a valid registered command.")
-                    return True
-                approved_call = ActionCall(
-                    name=spec.name,
-                    param=raw_param,
-                    raw_name=act_type,
-                    spec=spec,
-                    source="approval",
+            approved_call = approval.call
+            if (
+                not isinstance(approved_call, ActionCall)
+                or approved_call.spec is None
+                or not approved_call.is_consistent(GLOBAL_ACTION_REGISTRY)
+                or act_type != approved_call.name
+                or raw_param != approved_call.param
+            ):
+                call_name = approved_call.name if isinstance(approved_call, ActionCall) else type(approved_call).__name__
+                call_id = (approved_call.tool_call_id or "none") if isinstance(approved_call, ActionCall) else "none"
+                logger.warning(
+                    f"🛡️ Rejected mismatched or invalid approval: "
+                    f"action={act_type}, call_name={call_name}, id={call_id}, decision=rejected_mismatch"
                 )
-                if not approved_call.is_consistent(GLOBAL_ACTION_REGISTRY):
-                    logger.warning(
-                        f"🛡️ Rejected inconsistent legacy approval: action={approved_call.name}, decision=rejected_inconsistent"
-                    )
-                    say("I couldn't execute that action because it isn't a valid registered command.")
-                    return True
+                say("I couldn't execute that action because the approval details didn't match.")
+                return True
 
             # Restrict "downloads"/"desktop" folder re-routing strictly to write actions
             clean_lower = user_text.lower()
             if approved_call.name in ("write_file", "create_word_report"):
                 reroute_folder = "Downloads" if "download" in clean_lower else ("Desktop" if "desktop" in clean_lower else None)
                 if reroute_folder:
-                    param = approved_call.param
-                    parts = param.split("|", 1)
-                    b_name = os.path.basename(parts[0].strip().strip('"').strip("'"))
-                    if not b_name or b_name in (".", ".."):
+                    try:
+                        amended = approval.amend_destination(reroute_folder)
+                    except ValueError:
                         logger.warning(f"🛡️ Rejected invalid reroute filename for {approved_call.name}; decision=rejected_path")
                         say("I couldn't determine a valid filename for that destination.")
                         return True
-                    content = parts[1] if len(parts) > 1 else ""
-                    new_path = os.path.abspath(os.path.join(os.path.expanduser(f"~/{reroute_folder}"), b_name))
+                    new_path = amended.target
+                    b_name = os.path.basename(new_path)
                     if is_protected_path(new_path):
                         logger.warning(f"🛡️ Safety Shield blocked rerouted write for {approved_call.name}; decision=blocked_protected")
                         say(f"Safety Shield: I cannot write to protected file '{b_name}'.")
                         return True
-                    new_param = f"{new_path} | {content}"
-                    rerouted_call = replace(approved_call, param=new_param)
-                    if os.path.exists(new_path) and perm.get("overwrite_confirmed_path") != new_path:
+                    if os.path.exists(new_path) and approval.overwrite_confirmed_path != new_path:
                         if self._is_dry_run():
                             hud = getattr(self, "hud", None)
                             if hud:
@@ -502,31 +569,21 @@ class TanviOrchestrator:
                             f"🛡️ Rerouted destination exists for {approved_call.name}; "
                             f"id={approved_call.tool_call_id or 'none'}, decision=reconfirm_overwrite"
                         )
-                        overwrite_perm = {
-                            "success": False,
-                            "requires_permission": True,
-                            "action_type": rerouted_call.name,
-                            "target": new_path,
-                            "param": new_param,
-                            "call": rerouted_call,
-                            "overwrite_confirmed_path": new_path,
-                            "rule_id": "overwrite.rerouted_destination",
-                            "message": f"'{b_name}' already exists in {reroute_folder} and will be overwritten. Do you approve?",
-                        }
-                        self._set_pending_permission(
-                            overwrite_perm,
-                            user_goal=user_goal or user_text,
-                            remaining_actions=remaining,
-                            tainted=perm_tainted,
-                            has_typed=perm_has_typed,
-                            is_messaging_turn=perm_is_messaging,
+                        overwrite_msg = f"'{b_name}' already exists in {reroute_folder} and will be overwritten. Do you approve?"
+                        overwrite_approval = replace(
+                            amended,
+                            reason=overwrite_msg,
+                            rule_id="overwrite.rerouted_destination",
+                            overwrite_confirmed_path=new_path,
+                            created_at=time.monotonic(),
                         )
+                        self._set_pending_permission(overwrite_approval)
                         hud = getattr(self, "hud", None)
                         if hud:
                             hud.set_state("permission", b_name)
-                        say(overwrite_perm["message"])
+                        say(overwrite_msg)
                         return True
-                    approved_call = rerouted_call
+                    approved_call = amended.call
                     logger.info(f"📂 Re-routed write action={approved_call.name} to {reroute_folder} (id={approved_call.tool_call_id or 'none'}).")
 
             # Revalidate approved action through the authoritative ActionGate before execution
@@ -560,14 +617,19 @@ class TanviOrchestrator:
             )
 
             res = self.hands.execute_action(approved_call, confirmed=True)
+            panic_monitor = getattr(self, "panic_monitor", None)
+            if panic_monitor and panic_monitor.abort_event.is_set():
+                return True
+
             if res.get("requires_permission"):
                 self._set_pending_permission(
-                    self._bind_pending_call(res, approved_call),
+                    res,
                     user_goal=user_goal or user_text,
                     remaining_actions=remaining,
                     tainted=perm_tainted or bool(res.get("untrusted_content")),
                     has_typed=perm_has_typed or (approved_call.name in {"type", "uia_type"}),
                     is_messaging_turn=perm_is_messaging,
+                    source_call=approved_call,
                 )
                 hud = getattr(self, "hud", None)
                 if hud:
@@ -614,19 +676,16 @@ class TanviOrchestrator:
             return True
 
         elif resp_type == "negative":
-            perm = self.pending_permission
-            self._clear_pending_permission()
-            denied_act = perm.get("action_type") if isinstance(perm.get("action_type"), str) else "unknown"
+            denied_act = approval.raw_action_type if isinstance(approval.raw_action_type, str) else "unknown"
             logger.info(f"🛡️ User DENIED permission: action={denied_act}, decision=denied")
-            if self._is_send_message_approval(perm):
+            if approval.is_send_message:
                 say("Understood, message cancelled. I haven't sent it.")
             else:
                 say("Understood, action cancelled.")
             return True
 
-        # Any unrelated utterance cancels the stale pending permission so it never stays armed
+        # Any unrelated utterance already cleared the stale approval via store.take()
         logger.info("🛡️ Unrelated query received; clearing stale pending permission.")
-        self._clear_pending_permission()
         return False
 
     def _resume_remaining_actions(
@@ -928,31 +987,25 @@ class TanviOrchestrator:
                 return {"status": "done", "verified_speech": preview_msg, "has_typed": has_typed_in_turn, "tainted": became_tainted}
 
             if verdict.decision is Decision.NEEDS_APPROVAL:
-                if verdict.rule_id == "messaging.enter_after_type":
-                    perm_result = {
-                        "success": False,
-                        "requires_permission": True,
-                        "action_type": "hotkey",
-                        "target": "send_message",
-                        "param": "enter",
-                        "call": call,
-                        "rule_id": verdict.rule_id,
-                        "message": verdict.reason,
-                    }
-                    hud_label = "send_message"
-                elif verdict.rule_id == "messaging.modified_enter_after_type":
-                    norm_hk = normalize_hotkey(call.param)
-                    perm_result = {
-                        "success": False,
-                        "requires_permission": True,
-                        "action_type": call.name,
-                        "target": norm_hk,
-                        "param": call.param,
-                        "call": call,
-                        "rule_id": verdict.rule_id,
-                        "message": f"Safety check: {verdict.reason}",
-                    }
-                    hud_label = norm_hk
+                if verdict.rule_id in ("messaging.enter_after_type", "messaging.modified_enter_after_type"):
+                    self._set_pending_permission(
+                        verdict,
+                        user_goal=user_text,
+                        remaining_actions=remaining_after,
+                        tainted=became_tainted,
+                        has_typed=has_typed_in_turn,
+                        is_messaging_turn=is_messaging_turn,
+                        reason_override=(
+                            verdict.reason
+                            if verdict.rule_id == "messaging.enter_after_type"
+                            else f"Safety check: {verdict.reason}"
+                        ),
+                        target_override=(
+                            "send_message"
+                            if verdict.rule_id == "messaging.enter_after_type"
+                            else normalize_hotkey(call.param)
+                        ),
+                    )
                 else:
                     canonical_act = verdict.call.name
                     resolved_param = verdict.call.param
@@ -971,31 +1024,25 @@ class TanviOrchestrator:
                     except Exception:
                         pass
                     pending_call = replace(call, param=resolved_param) if resolved_param != call.param else call
-                    perm_result = {
-                        "success": False,
-                        "requires_permission": True,
-                        "action_type": canonical_act,
-                        "target": verdict.call.param or call.name,
-                        "param": resolved_param,
-                        "call": pending_call,
-                        "rule_id": verdict.rule_id,
-                        "message": f"Safety check: {verdict.reason}{overwrite_note} Should I proceed?",
-                    }
-                    hud_label = canonical_act
-                self._set_pending_permission(
-                    perm_result,
-                    user_goal=user_text,
-                    remaining_actions=remaining_after,
-                    tainted=became_tainted,
-                    has_typed=has_typed_in_turn,
-                    is_messaging_turn=is_messaging_turn,
-                )
+                    self._set_pending_permission(
+                        verdict,
+                        user_goal=user_text,
+                        remaining_actions=remaining_after,
+                        tainted=became_tainted,
+                        has_typed=has_typed_in_turn,
+                        is_messaging_turn=is_messaging_turn,
+                        call_override=pending_call,
+                        reason_override=f"Safety check: {verdict.reason}{overwrite_note} Should I proceed?",
+                        target_override=verdict.call.param or call.name,
+                    )
+                armed = self.pending_permission
+                hud_label = armed.get("target", call.name) if armed else call.name
                 if hud:
-                    hud.set_state("permission", hud_label)
+                    hud.set_state("permission", hud_label if hud_label == "send_message" else call.name)
                 return {
                     "status": "permission",
-                    "result": perm_result,
-                    "speech": perm_result["message"],
+                    "result": armed,
+                    "speech": armed["message"] if armed else verdict.reason,
                     "has_typed": has_typed_in_turn,
                     "tainted": became_tainted,
                     "is_messaging_turn": is_messaging_turn,
@@ -1042,29 +1089,21 @@ class TanviOrchestrator:
                             "tainted": became_tainted,
                         }
                     if synth_verdict.decision is Decision.NEEDS_APPROVAL:
-                        send_perm = {
-                            "success": False,
-                            "requires_permission": True,
-                            "action_type": "hotkey",
-                            "target": "send_message",
-                            "param": "enter",
-                            "rule_id": synth_verdict.rule_id,
-                            "message": synth_verdict.reason,
-                        }
                         self._set_pending_permission(
-                            send_perm,
+                            synth_verdict,
                             user_goal=user_text,
                             remaining_actions=remaining_after,
                             tainted=became_tainted,
                             has_typed=True,
                             is_messaging_turn=True,
                         )
+                        armed = self.pending_permission
                         if hud:
                             hud.set_state("permission", "send_message")
                         return {
                             "status": "permission",
-                            "result": send_perm,
-                            "speech": send_perm["message"],
+                            "result": armed,
+                            "speech": armed["message"] if armed else synth_verdict.reason,
                             "has_typed": has_typed_in_turn,
                             "tainted": became_tainted,
                             "is_messaging_turn": True,
@@ -1080,12 +1119,13 @@ class TanviOrchestrator:
                         "tainted": became_tainted,
                     }
                 self._set_pending_permission(
-                    self._bind_pending_call(result, call),
+                    result,
                     user_goal=user_text,
                     remaining_actions=remaining_after,
                     tainted=became_tainted,
                     has_typed=has_typed_in_turn,
                     is_messaging_turn=is_messaging_turn,
+                    source_call=call,
                 )
                 if hud:
                     hud.set_state("permission", result.get("action_type", "") or call.name)

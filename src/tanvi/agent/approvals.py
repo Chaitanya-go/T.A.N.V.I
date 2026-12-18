@@ -1,0 +1,315 @@
+"""
+src/tanvi/agent/approvals.py — Immutable PendingApproval and thread-safe single-slot ApprovalStore.
+"""
+
+from dataclasses import dataclass, replace
+import os
+import threading
+import time
+from typing import Any, Callable, Optional, Tuple
+
+from tanvi.actions.call import ActionCall, is_valid_action_name
+from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
+from tanvi.safety.policy import normalize_hotkey
+from tanvi.safety.verdict import Verdict
+from tanvi.utils.logger import get_logger
+
+logger = get_logger("ApprovalStore")
+
+
+def _extract_legacy_call(
+    raw_action_type: Any,
+    raw_param: Any,
+    bound_call: Any = None,
+) -> Optional[ActionCall]:
+    if bound_call is not None:
+        return bound_call if isinstance(bound_call, ActionCall) else None
+    if not isinstance(raw_action_type, str) or not isinstance(raw_param, str):
+        return None
+    act_low = raw_action_type.lower()
+    if not is_valid_action_name(act_low):
+        return None
+    spec = GLOBAL_ACTION_REGISTRY.get(act_low)
+    if spec is None:
+        return None
+    return ActionCall(
+        name=spec.name,
+        param=raw_param,
+        raw_name=act_low,
+        spec=spec,
+        source="approval",
+    )
+
+
+@dataclass(frozen=True)
+class PendingApproval:
+    call: Optional[ActionCall]
+    reason: str
+    rule_id: str
+    user_goal: str
+    remaining: Tuple[ActionCall, ...]
+    tainted: bool
+    created_at: float
+    ttl_seconds: float
+    kind: str = "action"                     # "action" | "send_message"
+    expected_recipient: str = ""
+    expected_draft: str = ""
+    expected_hwnd: Optional[int] = None
+    expected_control_name: str = ""
+    has_typed: bool = False
+    is_messaging_turn: bool = False
+    overwrite_confirmed_path: Optional[str] = None
+    target: str = ""
+    raw_action_type: Any = None
+    raw_param: Any = None
+
+    def expired(self, now: float) -> bool:
+        return (now - self.created_at) > self.ttl_seconds
+
+    @property
+    def is_send_message(self) -> bool:
+        if self.kind != "send_message":
+            return False
+        if not isinstance(self.raw_action_type, str) or not isinstance(self.raw_param, str):
+            return False
+        if self.raw_action_type.lower() not in ("whatsapp_draft", "hotkey") or self.raw_param.lower() != "enter":
+            return False
+        if self.call is not None:
+            return (
+                isinstance(self.call, ActionCall)
+                and self.call.name == "hotkey"
+                and normalize_hotkey(self.call.param) == "enter"
+                and self.call.is_consistent(GLOBAL_ACTION_REGISTRY)
+            )
+        return True
+
+    def amend_destination(self, folder: str) -> "PendingApproval":
+        """Re-routes a write action strictly to Downloads or Desktop, keeping basename and content."""
+        if self.call is None or self.call.name not in ("write_file", "create_word_report"):
+            raise ValueError("Destination amendment is restricted to write_file and create_word_report.")
+        if folder not in ("Downloads", "Desktop"):
+            raise ValueError(f"Unsupported reroute folder: {folder!r}")
+        parts = self.call.param.split("|", 1)
+        b_name = os.path.basename(parts[0].strip().strip('"').strip("'"))
+        if not b_name or b_name in (".", ".."):
+            raise ValueError("Invalid filename for rerouted destination.")
+        content = parts[1].lstrip() if len(parts) > 1 else ""
+        new_path = os.path.abspath(os.path.join(os.path.expanduser(f"~/{folder}"), b_name))
+        new_param = f"{new_path} | {content}"
+        new_call = replace(self.call, param=new_param)
+        return replace(
+            self,
+            call=new_call,
+            target=new_path,
+            raw_action_type=new_call.name,
+            raw_param=new_param,
+        )
+
+    @classmethod
+    def from_verdict(
+        cls,
+        verdict: Verdict,
+        *,
+        call: Optional[ActionCall] = None,
+        reason: Optional[str] = None,
+        target: Optional[str] = None,
+        user_goal: str = "",
+        remaining: Tuple[ActionCall, ...] = (),
+        tainted: bool = False,
+        has_typed: bool = False,
+        is_messaging_turn: bool = False,
+        ttl_seconds: float = 45.0,
+        created_at: Optional[float] = None,
+    ) -> "PendingApproval":
+        resolved_call = call if call is not None else verdict.call
+        is_send = verdict.rule_id == "messaging.enter_after_type"
+        return cls(
+            call=resolved_call,
+            reason=reason if reason is not None else verdict.reason,
+            rule_id=verdict.rule_id,
+            user_goal=user_goal,
+            remaining=tuple(remaining),
+            tainted=bool(tainted),
+            created_at=time.monotonic() if created_at is None else float(created_at),
+            ttl_seconds=float(ttl_seconds),
+            kind="send_message" if is_send else "action",
+            has_typed=bool(has_typed),
+            is_messaging_turn=bool(is_messaging_turn),
+            target="send_message" if is_send else (target if target is not None else (resolved_call.param or resolved_call.name)),
+            raw_action_type="hotkey" if is_send else resolved_call.name,
+            raw_param="enter" if is_send else resolved_call.param,
+        )
+
+    @classmethod
+    def from_handler_result(
+        cls,
+        result: dict,
+        call: ActionCall,
+        *,
+        user_goal: str = "",
+        remaining: Tuple[ActionCall, ...] = (),
+        tainted: bool = False,
+        has_typed: bool = False,
+        is_messaging_turn: bool = False,
+        ttl_seconds: float = 45.0,
+        created_at: Optional[float] = None,
+    ) -> "PendingApproval":
+        is_send = (
+            result.get("target") == "send_message"
+            and isinstance(result.get("action_type"), str)
+            and result["action_type"].lower() in ("whatsapp_draft", "hotkey")
+            and isinstance(result.get("param"), str)
+            and result["param"].lower() == "enter"
+        )
+        raw_type = result.get("action_type") if "action_type" in result else call.name
+        raw_param = result.get("param") if "param" in result else call.param
+        bound = result.get("call")
+        if bound is None and not is_send:
+            res_type = result.get("action_type")
+            if not (isinstance(res_type, str) and res_type.lower() != call.name):
+                if isinstance(raw_param, str):
+                    bound = replace(call, param=raw_param)
+                else:
+                    bound = call
+        return cls(
+            call=bound,
+            reason=str(result.get("message") or "I need your permission before proceeding."),
+            rule_id=str(result.get("rule_id") or f"handler:{call.name}"),
+            user_goal=user_goal,
+            remaining=tuple(remaining),
+            tainted=bool(tainted),
+            created_at=time.monotonic() if created_at is None else float(created_at),
+            ttl_seconds=float(ttl_seconds),
+            kind="send_message" if is_send else "action",
+            expected_recipient=str(result.get("expected_recipient") or ""),
+            expected_draft=str(result.get("expected_draft") or ""),
+            expected_hwnd=result.get("expected_hwnd"),
+            expected_control_name=str(result.get("expected_control_name") or ""),
+            has_typed=bool(has_typed),
+            is_messaging_turn=bool(is_messaging_turn),
+            overwrite_confirmed_path=result.get("overwrite_confirmed_path"),
+            target=str(result.get("target") or (bound.param if bound else "")),
+            raw_action_type=raw_type,
+            raw_param=raw_param,
+        )
+
+    @classmethod
+    def from_dict(
+        cls,
+        perm_dict: dict,
+        *,
+        user_goal: str = "",
+        remaining: Tuple[ActionCall, ...] = (),
+        tainted: bool = False,
+        has_typed: bool = False,
+        is_messaging_turn: bool = False,
+        ttl_seconds: float = 45.0,
+        now: Optional[float] = None,
+    ) -> "PendingApproval":
+        raw_act = perm_dict.get("action_type")
+        raw_param = perm_dict.get("param", "")
+        has_explicit_call = "call" in perm_dict and perm_dict["call"] is not None
+        bound_call = perm_dict.get("call") if has_explicit_call else None
+
+        is_send = (
+            perm_dict.get("target") == "send_message"
+            and isinstance(raw_act, str)
+            and raw_act.lower() in ("whatsapp_draft", "hotkey")
+            and isinstance(raw_param, str)
+            and raw_param.lower() == "enter"
+            and (
+                not has_explicit_call
+                or (
+                    isinstance(bound_call, ActionCall)
+                    and bound_call.name == "hotkey"
+                    and normalize_hotkey(bound_call.param) == "enter"
+                    and bound_call.is_consistent(GLOBAL_ACTION_REGISTRY)
+                )
+            )
+        )
+        extracted_call = bound_call if (has_explicit_call or is_send) else _extract_legacy_call(raw_act, raw_param)
+        created = perm_dict.get("created_at")
+        if created is None:
+            created = time.monotonic() if now is None else float(now)
+
+        act_label = raw_act.lower() if isinstance(raw_act, str) else "unknown"
+        return cls(
+            call=extracted_call,
+            reason=str(perm_dict.get("message") or perm_dict.get("reason") or "I need your permission before proceeding."),
+            rule_id=str(perm_dict.get("rule_id") or f"handler:{act_label}"),
+            user_goal=user_goal,
+            remaining=tuple(remaining),
+            tainted=bool(tainted),
+            created_at=float(created),
+            ttl_seconds=float(ttl_seconds),
+            kind="send_message" if is_send else "action",
+            expected_recipient=str(perm_dict.get("expected_recipient") or ""),
+            expected_draft=str(perm_dict.get("expected_draft") or ""),
+            expected_hwnd=perm_dict.get("expected_hwnd"),
+            expected_control_name=str(perm_dict.get("expected_control_name") or ""),
+            has_typed=bool(has_typed),
+            is_messaging_turn=bool(is_messaging_turn),
+            overwrite_confirmed_path=perm_dict.get("overwrite_confirmed_path"),
+            target=str(perm_dict.get("target") or ""),
+            raw_action_type=raw_act,
+            raw_param=raw_param,
+        )
+
+    # shortcut: temporary dict-style compatibility view for tests until Phase 6
+    def to_compat_dict(self) -> dict:
+        act = self.raw_action_type if self.raw_action_type is not None else (self.call.name if self.call else "")
+        param = self.raw_param if self.raw_param is not None else (self.call.param if self.call else "")
+        return {
+            "action_type": act,
+            "param": param,
+            "target": self.target or (self.call.param if self.call else ""),
+            "call": self.call,
+            "reason": self.reason,
+            "rule_id": self.rule_id,
+            "message": self.reason,
+            "created_at": self.created_at,
+            "expected_recipient": self.expected_recipient,
+            "expected_draft": self.expected_draft,
+            "expected_hwnd": self.expected_hwnd,
+            "expected_control_name": self.expected_control_name,
+            "overwrite_confirmed_path": self.overwrite_confirmed_path,
+            "kind": self.kind,
+            "requires_permission": True,
+        }
+
+
+class ApprovalStore:
+    """Thread-safe single-slot holder for the currently active PendingApproval."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._current: Optional[PendingApproval] = None
+
+    def set(self, approval: PendingApproval) -> None:
+        if not isinstance(approval, PendingApproval):
+            raise TypeError(f"Expected PendingApproval, got {type(approval).__name__}")
+        with self._lock:
+            self._current = approval
+
+    def peek(self) -> Optional[PendingApproval]:
+        with self._lock:
+            return self._current
+
+    def take(self) -> Optional[PendingApproval]:
+        """Atomically reads and clears the active approval so it cannot execute twice."""
+        with self._lock:
+            current = self._current
+            self._current = None
+            return current
+
+    def update(self, fn: Callable[[Optional[PendingApproval]], Optional[PendingApproval]]) -> Optional[PendingApproval]:
+        with self._lock:
+            self._current = fn(self._current)
+            return self._current
+
+    def clear(self, reason: str = "") -> None:
+        with self._lock:
+            had = self._current is not None
+            self._current = None
+        if had and reason:
+            logger.info(f"🛡️ Cleared pending approval: reason={reason}")
