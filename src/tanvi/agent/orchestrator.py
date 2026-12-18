@@ -12,7 +12,7 @@ import os
 import random
 import re
 import time
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 
 from tanvi.actions import DesktopController
 from tanvi.actions.call import ActionCall, is_valid_action_name, parse_action
@@ -356,10 +356,15 @@ class TanviOrchestrator:
         call_override: Optional[ActionCall] = None,
         reason_override: Optional[str] = None,
         target_override: Optional[str] = None,
-    ):
+        expected_generation: Optional[int] = None,
+    ) -> bool:
         if self._is_dry_run():
             logger.info("🧪 Dry-Run: refused to arm executable pending permission.")
-            return
+            return False
+        panic_monitor = getattr(self, "panic_monitor", None)
+        if panic_monitor and panic_monitor.abort_event.is_set():
+            logger.info("🛑 Panic active: refused to arm pending permission.")
+            return False
         ttl = float(getattr(self, "permission_ttl_seconds", 45.0))
         rem = tuple(remaining_actions or ())
         now = time.monotonic()
@@ -403,7 +408,10 @@ class TanviOrchestrator:
                 ttl_seconds=ttl,
                 now=now,
             )
-        self._approval_store().set(approval)
+        stored = self._approval_store().set(approval, expected_generation=expected_generation)
+        if not stored:
+            logger.info("🛡️ Stale/replaced generation; refused to arm in-flight pending permission.")
+        return stored
 
     def _check_permission_response(self, text: str, pending_action_type: str = "") -> Optional[str]:
         return classify_confirmation(text, pending_action_type)
@@ -434,13 +442,26 @@ class TanviOrchestrator:
             )
         return True
 
+    def _abort_if_approval_stale(self, approval: PendingApproval, taken_gen: int, say: Callable[[str], None]) -> bool:
+        """Returns True (and skips dispatch) if panic, replacement, or expiry occurred during revalidation."""
+        panic_monitor = getattr(self, "panic_monitor", None)
+        if (panic_monitor and panic_monitor.abort_event.is_set()) or not self._approval_store().is_valid_generation(taken_gen):
+            logger.warning("🛑 In-flight approval invalidated by panic or replacement before dispatch.")
+            say("Stopped immediately.")
+            return True
+        if approval.expired(time.monotonic()):
+            logger.info(f"⏱️ Pending approval expired during revalidation (ttl={approval.ttl_seconds:.0f}s); cancelled.")
+            say("That approval expired before execution, so I cancelled it.")
+            return True
+        return False
+
     def _execute_pending_permission(self, user_text: str, speak_fn: Optional[Callable[[str], None]] = None) -> bool:
         """
-        Atomically takes the active PendingApproval from ApprovalStore so a granted or
-        cancelled approval can never run twice (double 'yes' or panic-thread race).
+        Atomically takes the active PendingApproval from ApprovalStore and verifies
+        generation, panic state, and TTL again right before dispatch.
         """
         store = self._approval_store()
-        approval = store.take()
+        approval, taken_gen = store.take_with_generation()
         if approval is None:
             return False
 
@@ -484,6 +505,8 @@ class TanviOrchestrator:
                 if send_verdict.decision is not Decision.ALLOW:
                     say(send_verdict.reason)
                     return True
+                if self._abort_if_approval_stale(approval, taken_gen, say):
+                    return True
 
                 logger.info(f"🛡️ User GRANTED permission for {act_type} on 'send_message' (id={send_call.tool_call_id or 'none'}, decision=granted)")
                 if act_type == "whatsapp_draft" and hasattr(self.hands, "confirm_whatsapp_send"):
@@ -504,7 +527,12 @@ class TanviOrchestrator:
                 reply = res.get("message", "Sent! Message has been sent.")
                 say(reply)
                 panic_monitor = getattr(self, "panic_monitor", None)
-                if remaining and res.get("success") and not (panic_monitor and panic_monitor.abort_event.is_set()):
+                if (
+                    remaining
+                    and res.get("success")
+                    and store.is_valid_generation(taken_gen)
+                    and not (panic_monitor and panic_monitor.abort_event.is_set())
+                ):
                     self._resume_remaining_actions(
                         remaining,
                         user_goal or user_text,
@@ -577,11 +605,11 @@ class TanviOrchestrator:
                             overwrite_confirmed_path=new_path,
                             created_at=time.monotonic(),
                         )
-                        self._set_pending_permission(overwrite_approval)
-                        hud = getattr(self, "hud", None)
-                        if hud:
-                            hud.set_state("permission", b_name)
-                        say(overwrite_msg)
+                        if self._set_pending_permission(overwrite_approval, expected_generation=taken_gen):
+                            hud = getattr(self, "hud", None)
+                            if hud:
+                                hud.set_state("permission", b_name)
+                            say(overwrite_msg)
                         return True
                     approved_call = amended.call
                     logger.info(f"📂 Re-routed write action={approved_call.name} to {reroute_folder} (id={approved_call.tool_call_id or 'none'}).")
@@ -610,6 +638,8 @@ class TanviOrchestrator:
                 )
                 say(recheck.reason)
                 return True
+            if self._abort_if_approval_stale(approval, taken_gen, say):
+                return True
 
             logger.info(
                 f"🛡️ User GRANTED permission: action={approved_call.name}, "
@@ -618,11 +648,11 @@ class TanviOrchestrator:
 
             res = self.hands.execute_action(approved_call, confirmed=True)
             panic_monitor = getattr(self, "panic_monitor", None)
-            if panic_monitor and panic_monitor.abort_event.is_set():
+            if (panic_monitor and panic_monitor.abort_event.is_set()) or not store.is_valid_generation(taken_gen):
                 return True
 
             if res.get("requires_permission"):
-                self._set_pending_permission(
+                armed = self._set_pending_permission(
                     res,
                     user_goal=user_goal or user_text,
                     remaining_actions=remaining,
@@ -630,11 +660,13 @@ class TanviOrchestrator:
                     has_typed=perm_has_typed or (approved_call.name in {"type", "uia_type"}),
                     is_messaging_turn=perm_is_messaging,
                     source_call=approved_call,
+                    expected_generation=taken_gen,
                 )
-                hud = getattr(self, "hud", None)
-                if hud:
-                    hud.set_state("permission", res.get("action_type", "") or approved_call.name)
-                say(res.get("message", "I need your permission before proceeding."))
+                if armed:
+                    hud = getattr(self, "hud", None)
+                    if hud:
+                        hud.set_state("permission", res.get("action_type", "") or approved_call.name)
+                    say(res.get("message", "I need your permission before proceeding."))
                 return True
 
             reply = res.get("message", "Permission granted. Action executed.")
@@ -956,6 +988,7 @@ class TanviOrchestrator:
                 }
 
             # 2. Fail-closed ActionGate evaluation — ONLY Decision.ALLOW may execute
+            eval_gen = self._approval_store().generation
             ctx = TurnContext(
                 user_text=user_text,
                 tainted=became_tainted,
@@ -988,7 +1021,7 @@ class TanviOrchestrator:
 
             if verdict.decision is Decision.NEEDS_APPROVAL:
                 if verdict.rule_id in ("messaging.enter_after_type", "messaging.modified_enter_after_type"):
-                    self._set_pending_permission(
+                    armed_ok = self._set_pending_permission(
                         verdict,
                         user_goal=user_text,
                         remaining_actions=remaining_after,
@@ -1005,6 +1038,7 @@ class TanviOrchestrator:
                             if verdict.rule_id == "messaging.enter_after_type"
                             else normalize_hotkey(call.param)
                         ),
+                        expected_generation=eval_gen,
                     )
                 else:
                     canonical_act = verdict.call.name
@@ -1024,7 +1058,7 @@ class TanviOrchestrator:
                     except Exception:
                         pass
                     pending_call = replace(call, param=resolved_param) if resolved_param != call.param else call
-                    self._set_pending_permission(
+                    armed_ok = self._set_pending_permission(
                         verdict,
                         user_goal=user_text,
                         remaining_actions=remaining_after,
@@ -1034,7 +1068,10 @@ class TanviOrchestrator:
                         call_override=pending_call,
                         reason_override=f"Safety check: {verdict.reason}{overwrite_note} Should I proceed?",
                         target_override=verdict.call.param or call.name,
+                        expected_generation=eval_gen,
                     )
+                if not armed_ok:
+                    return {"status": "aborted", "speech": "Stopped immediately.", "has_typed": has_typed_in_turn}
                 armed = self.pending_permission
                 hud_label = armed.get("target", call.name) if armed else call.name
                 if hud:
@@ -1047,6 +1084,9 @@ class TanviOrchestrator:
                     "tainted": became_tainted,
                     "is_messaging_turn": is_messaging_turn,
                 }
+
+            if (panic_monitor and panic_monitor.abort_event.is_set()) or not self._approval_store().is_valid_generation(eval_gen):
+                return {"status": "aborted", "speech": "Stopped immediately.", "has_typed": has_typed_in_turn}
 
             logger.info(f"🤖 AI triggered system action: action={call.name}, id={call.tool_call_id or 'none'}")
             result = self.hands.execute_action(call, confirmed=False)
@@ -1089,14 +1129,17 @@ class TanviOrchestrator:
                             "tainted": became_tainted,
                         }
                     if synth_verdict.decision is Decision.NEEDS_APPROVAL:
-                        self._set_pending_permission(
+                        armed_ok = self._set_pending_permission(
                             synth_verdict,
                             user_goal=user_text,
                             remaining_actions=remaining_after,
                             tainted=became_tainted,
                             has_typed=True,
                             is_messaging_turn=True,
+                            expected_generation=eval_gen,
                         )
+                        if not armed_ok:
+                            return {"status": "aborted", "speech": "Stopped immediately.", "has_typed": has_typed_in_turn}
                         armed = self.pending_permission
                         if hud:
                             hud.set_state("permission", "send_message")
@@ -1118,7 +1161,7 @@ class TanviOrchestrator:
                         "has_typed": has_typed_in_turn,
                         "tainted": became_tainted,
                     }
-                self._set_pending_permission(
+                armed_ok = self._set_pending_permission(
                     result,
                     user_goal=user_text,
                     remaining_actions=remaining_after,
@@ -1126,7 +1169,10 @@ class TanviOrchestrator:
                     has_typed=has_typed_in_turn,
                     is_messaging_turn=is_messaging_turn,
                     source_call=call,
+                    expected_generation=eval_gen,
                 )
+                if not armed_ok:
+                    return {"status": "aborted", "speech": "Stopped immediately.", "has_typed": has_typed_in_turn}
                 if hud:
                     hud.set_state("permission", result.get("action_type", "") or call.name)
                 return {

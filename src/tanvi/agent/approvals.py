@@ -11,7 +11,7 @@ from typing import Any, Callable, Optional, Tuple
 from tanvi.actions.call import ActionCall, is_valid_action_name
 from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
 from tanvi.safety.policy import normalize_hotkey
-from tanvi.safety.verdict import Verdict
+from tanvi.safety.verdict import Decision, Verdict
 from tanvi.utils.logger import get_logger
 
 logger = get_logger("ApprovalStore")
@@ -121,6 +121,23 @@ class PendingApproval:
         ttl_seconds: float = 45.0,
         created_at: Optional[float] = None,
     ) -> "PendingApproval":
+        if not isinstance(verdict, Verdict) or verdict.decision is not Decision.NEEDS_APPROVAL:
+            raise ValueError(
+                f"Cannot construct PendingApproval from non-NEEDS_APPROVAL verdict: {getattr(verdict, 'decision', verdict)!r}"
+            )
+        if not isinstance(verdict.call, ActionCall) or verdict.call.spec is None or not verdict.call.is_consistent(GLOBAL_ACTION_REGISTRY):
+            raise ValueError("Cannot construct PendingApproval from invalid or unregistered ActionCall.")
+        if call is not None:
+            if (
+                not isinstance(call, ActionCall)
+                or call.spec is None
+                or not call.is_consistent(GLOBAL_ACTION_REGISTRY)
+                or call.name != verdict.call.name
+                or call.tool_call_id != verdict.call.tool_call_id
+            ):
+                raise ValueError("Approved ActionCall override must preserve verdict action identity and tool_call_id.")
+            if call.param != verdict.call.param and verdict.call.name not in ("write_file", "create_word_report"):
+                raise ValueError("Parameter amendments are restricted to write destination resolution.")
         resolved_call = call if call is not None else verdict.call
         is_send = verdict.rule_id == "messaging.enter_after_type"
         return cls(
@@ -279,17 +296,31 @@ class PendingApproval:
 
 
 class ApprovalStore:
-    """Thread-safe single-slot holder for the currently active PendingApproval."""
+    """Thread-safe single-slot holder for PendingApproval with monotonic invalidation generation."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._current: Optional[PendingApproval] = None
+        self._generation: int = 0
 
-    def set(self, approval: PendingApproval) -> None:
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    def is_valid_generation(self, expected_generation: int) -> bool:
+        with self._lock:
+            return self._generation == expected_generation
+
+    def set(self, approval: PendingApproval, *, expected_generation: Optional[int] = None) -> bool:
         if not isinstance(approval, PendingApproval):
             raise TypeError(f"Expected PendingApproval, got {type(approval).__name__}")
         with self._lock:
+            if expected_generation is not None and self._generation != expected_generation:
+                return False
+            self._generation += 1
             self._current = approval
+            return True
 
     def peek(self) -> Optional[PendingApproval]:
         with self._lock:
@@ -302,6 +333,13 @@ class ApprovalStore:
             self._current = None
             return current
 
+    def take_with_generation(self) -> Tuple[Optional[PendingApproval], int]:
+        """Atomically takes the active approval and returns the current invalidation generation."""
+        with self._lock:
+            current = self._current
+            self._current = None
+            return current, self._generation
+
     def update(self, fn: Callable[[Optional[PendingApproval]], Optional[PendingApproval]]) -> Optional[PendingApproval]:
         with self._lock:
             self._current = fn(self._current)
@@ -311,5 +349,6 @@ class ApprovalStore:
         with self._lock:
             had = self._current is not None
             self._current = None
+            self._generation += 1
         if had and reason:
             logger.info(f"🛡️ Cleared pending approval: reason={reason}")
