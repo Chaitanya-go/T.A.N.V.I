@@ -708,8 +708,13 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
     def test_whatsapp_tainted_draft_never_sends_and_rejects_partial_surname_match(self):
         from tanvi.actions.messaging import _recipients_match
 
-        # 1. Partial token overlap ('Alex Shah' vs 'Alex Kumar') must NOT match
+        # 1. Unicode, substring-inside-word ('Ann' vs 'Joanne'), unknown, and partial token checks
         self.assertFalse(_recipients_match("Alex Shah", "Alex Kumar"))
+        self.assertFalse(_recipients_match("Ann", "Joanne"))
+        self.assertFalse(_recipients_match("राम", "सीता"))
+        self.assertFalse(_recipients_match("Alex Shah", "Unknown recipient"))
+        self.assertFalse(_recipients_match("Alex Shah", ""))
+        self.assertTrue(_recipients_match("राम", "राम"))
         self.assertTrue(_recipients_match("Chaitanya Joshi", "Joshi Chaitanya"))
         self.assertTrue(_recipients_match("Alex", "Alex Kumar"))
 
@@ -760,6 +765,16 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         from tanvi.actions.common import VK_RETURN
         enter_calls = [c for c in hands._press_key.call_args_list if c.args[0] == VK_RETURN]
         self.assertEqual(len(enter_calls), 1)
+
+        # 3. Failed type_text inside whatsapp_draft MUST NOT arm send_message confirmation
+        hands.type_text = MagicMock(return_value={"success": False, "message": "Input blocked"})
+        res_fail = hands.whatsapp_draft("Alex Shah | Important text", confirmed=False)
+        self.assertFalse(res_fail["success"])
+        self.assertFalse(res_fail.get("requires_permission"))
+        # Also confirm_whatsapp_send rejects when detected recipient is Unknown/empty
+        hands.uia.find_first_control.return_value = {"name": "Type a message", "center": (900, 820), "element": None}
+        res_unknown = hands.confirm_whatsapp_send(expected_recipient="Alex Shah")
+        self.assertFalse(res_unknown["success"])
 
     def test_dry_run_blocks_confirmed_send_and_memory_mutations(self):
         orch = _make_orchestrator(dry_run=True)

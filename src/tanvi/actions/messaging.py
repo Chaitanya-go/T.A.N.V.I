@@ -17,22 +17,30 @@ from tanvi.actions.registry import action
 from tanvi.actions.common import VK_BACK, VK_DOWN, VK_RETURN, logger
 
 
+_UNKNOWN_RECIPIENTS = {"unknown", "unknown recipient", "recipient", ""}
+
+
+def _tokenize_name(name: str) -> list:
+    """Splits a Unicode name on whitespace/punctuation cleanly without stripping non-ASCII letters."""
+    return [t for t in re.split(r"[\s,.;:!?()\[\]{}<>/\\|\"'`—–-]+", (name or "").casefold().strip()) if t]
+
+
 def _recipients_match(expected: str, detected: str) -> bool:
-    """Case-insensitive full-name / full-token check between requested contact and UIA chat header."""
-    exp_words = re.findall(r"[a-z0-9]+", (expected or "").lower())
-    det_words = re.findall(r"[a-z0-9]+", (detected or "").lower())
-    if not exp_words or not det_words:
-        return True
-    exp_norm = " ".join(exp_words)
-    det_norm = " ".join(det_words)
-    if exp_norm in det_norm or det_norm in exp_norm:
-        return True
-    exp_tokens = {t for t in exp_words if len(t) >= 2}
-    det_tokens = {t for t in det_words if len(t) >= 2}
+    """Unicode-aware whole-token recipient matching (never substring inside another word)."""
+    exp_tokens = _tokenize_name(expected)
+    det_tokens = _tokenize_name(detected)
+    exp_clean = " ".join(exp_tokens)
+    det_clean = " ".join(det_tokens)
     if not exp_tokens or not det_tokens:
         return False
-    # All non-trivial tokens of the shorter name must match (blocks 'Alex Shah' matching 'Alex Kumar')
-    return exp_tokens <= det_tokens or det_tokens <= exp_tokens
+    if exp_clean in _UNKNOWN_RECIPIENTS or det_clean in _UNKNOWN_RECIPIENTS:
+        return False
+    if exp_tokens == det_tokens:
+        return True
+    exp_set = set(exp_tokens)
+    det_set = set(det_tokens)
+    # Every whole word of the requested contact must appear as a whole word in the detected name (blocks 'Ann' matching 'Joanne' and 'Alex Shah' matching 'Alex Kumar')
+    return exp_set <= det_set or (len(det_set) >= 2 and det_set <= exp_set)
 
 
 class MessagingMixin:
@@ -87,10 +95,10 @@ class MessagingMixin:
                 "success": False,
                 "message": "Safety check: Could not verify the WhatsApp message input box before sending. Cancelled.",
             }
-        if expected_recipient and detected_recipient and not _recipients_match(expected_recipient, detected_recipient):
+        if expected_recipient and not _recipients_match(expected_recipient, detected_recipient):
             return {
                 "success": False,
-                "message": f"Safety check: Expected '{expected_recipient}' on WhatsApp, but chat is '{detected_recipient}'. Refusing to send.",
+                "message": f"Safety check: Expected '{expected_recipient}' on WhatsApp, but chat reports '{detected_recipient or 'unknown recipient'}'. Refusing to send.",
             }
         cx, cy = msg_ctrl.get("center", (0, 0))
         if cx and cy:
@@ -160,11 +168,11 @@ class MessagingMixin:
                 "message": "Could not locate WhatsApp's message box safely via UIA. Please open the chat window manually first.",
             }
 
-        if contact and not is_pronoun_or_current and detected_recipient and not _recipients_match(contact, detected_recipient):
-            logger.warning(f"🛡️ Recipient mismatch: requested '{contact}', UIA detected '{detected_recipient}'.")
+        if contact and not is_pronoun_or_current and not _recipients_match(contact, detected_recipient):
+            logger.warning(f"🛡️ Recipient mismatch: requested '{contact}', UIA detected '{detected_recipient or 'unknown'}'.")
             return {
                 "success": False,
-                "message": f"Safety check: You asked for '{contact}', but WhatsApp opened '{detected_recipient}'. Cancelled without drafting.",
+                "message": f"Safety check: You asked for '{contact}', but WhatsApp reports '{detected_recipient or 'unknown recipient'}'. Cancelled without drafting.",
             }
 
         cx, cy = msg_ctrl.get("center", (0, 0))
@@ -173,7 +181,11 @@ class MessagingMixin:
 
         verified_draft = False
         if message:
-            self.type_text(message, press_enter=False)
+            type_res = self.type_text(message, press_enter=False)
+            if isinstance(type_res, dict) and not type_res.get("success", True):
+                err = type_res.get("message", "Could not type message into WhatsApp.")
+                logger.warning(f"🛡️ WhatsApp draft typing failed: {err}")
+                return {"success": False, "message": f"Could not draft WhatsApp message: {err}"}
             logger.info(f"✍️ Drafted message in WhatsApp: '{message}'")
             if message_edit_el is not None and self.uia:
                 try:
@@ -187,6 +199,12 @@ class MessagingMixin:
                             break
                 except Exception:
                     pass
+                if not verified_draft:
+                    logger.warning("🛡️ WhatsApp draft verification failed; refusing to ask to send.")
+                    return {
+                        "success": False,
+                        "message": "Could not verify the drafted message in WhatsApp's input box; cancelled before sending.",
+                    }
 
         target_label = contact if (contact and not is_pronoun_or_current) else (detected_recipient or "recipient")
         expected_recip = detected_recipient or (contact if not is_pronoun_or_current else "")
