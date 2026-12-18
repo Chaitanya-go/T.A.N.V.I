@@ -186,7 +186,7 @@ class TestScreenControlBrutal(unittest.TestCase):
             self.assertEqual(res_draft["param"], "enter")
             self.assertIn("drafted", res_draft["message"])
 
-            res_conf = self.hands.execute_action(f"whatsapp_draft: {contact} | {message}", confirmed=True)
+            res_conf = self.hands.confirm_whatsapp_send(expected_recipient=contact)
             self.assertTrue(res_conf["success"], res_conf.get("message"))
             self.assertIn("Sent", res_conf["message"])
         finally:

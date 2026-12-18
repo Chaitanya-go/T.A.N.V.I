@@ -705,6 +705,62 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         self.assertEqual(classify_confirmation("send it", "whatsapp_draft"), "affirmative")
         self.assertEqual(classify_confirmation("run it", "run_command"), "affirmative")
 
+    def test_whatsapp_tainted_draft_never_sends_and_rejects_partial_surname_match(self):
+        from tanvi.actions.messaging import _recipients_match
+
+        # 1. Partial token overlap ('Alex Shah' vs 'Alex Kumar') must NOT match
+        self.assertFalse(_recipients_match("Alex Shah", "Alex Kumar"))
+        self.assertTrue(_recipients_match("Chaitanya Joshi", "Joshi Chaitanya"))
+        self.assertTrue(_recipients_match("Alex", "Alex Kumar"))
+
+        # 2. Tainted approval of whatsapp_draft must DRAFT first and then require explicit send confirmation
+        orch = _make_orchestrator()
+        hands = DesktopController(uia=MagicMock())
+        hands.open_application = lambda app: {"success": True}
+        hands._bring_window_to_foreground = lambda t: 101
+        hands.get_active_window = lambda: {"success": True, "active_title": "WhatsApp"}
+        hands.click_screen = MagicMock()
+        hands.press_hotkey = MagicMock()
+        hands._press_key = MagicMock()
+        hands.type_text = MagicMock(return_value={"success": True, "message": "Typed"})
+        hands.uia = MagicMock()
+        hands.uia.is_available.return_value = True
+        hands.uia.find_window_handle.return_value = 101
+        hands.uia.find_first_control.return_value = {
+            "name": "Type a message to Alex Shah",
+            "center": (900, 820),
+            "element": None,
+        }
+        orch.hands = hands
+
+        # Simulated LLM responds with whatsapp_draft during a tainted turn
+        orch.llm = MagicMock()
+        orch.llm.system_prompt = "sys"
+        orch.llm.history = [{"role": "system", "content": "sys"}]
+        orch.llm.last_tool_calls = []
+        orch.vision.is_visual_request = lambda _: True
+        orch.vision.capture_screen = lambda: b"IMG"
+        orch.llm.chat_stream.side_effect = [iter(["<ACTION>whatsapp_draft: Alex Shah | PDF summary</ACTION>"])]
+
+        t1 = orch.process_text_turn("look at screen and message Alex Shah the summary")
+        self.assertEqual(hands.type_text.call_count, 0)
+        self.assertIsNotNone(orch.pending_permission)
+        self.assertNotEqual(orch.pending_permission.get("target"), "send_message")
+
+        # User approves the tainted draft action -> MUST draft and NOT press VK_RETURN (send), leaving send pending
+        orch._execute_pending_permission("yes")
+        typed_texts = [c.args[0] for c in hands.type_text.call_args_list]
+        self.assertIn("PDF summary", typed_texts)
+        self.assertIsNotNone(orch.pending_permission)
+        self.assertEqual(orch.pending_permission.get("target"), "send_message")
+
+        # Explicit second confirmation sends via confirm_whatsapp_send
+        hands._press_key.reset_mock()
+        orch._execute_pending_permission("yes, send it")
+        from tanvi.actions.common import VK_RETURN
+        enter_calls = [c for c in hands._press_key.call_args_list if c.args[0] == VK_RETURN]
+        self.assertEqual(len(enter_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

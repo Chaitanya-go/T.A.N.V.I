@@ -237,8 +237,8 @@ class TestHandsModule(unittest.TestCase):
             self.assertIn("Alex", res["message"])
             self.assertIn("drafted", res["message"])
 
-            # Confirmed: verifies WhatsApp & recipient, presses Enter to send
-            res_conf = self.hands.execute_action("whatsapp_draft: Alex | Hey, are you free?", confirmed=True)
+            # Send happens ONLY via confirm_whatsapp_send after explicit send confirmation
+            res_conf = self.hands.confirm_whatsapp_send(expected_recipient="Alex")
             self.assertTrue(res_conf["success"])
             self.assertIn("Sent", res_conf["message"])
         finally:

@@ -274,6 +274,19 @@ class TanviOrchestrator:
 
             action_str = f"{act_type}: {param}" if param else act_type
             res = self.hands.execute_action(action_str, confirmed=True)
+            if res.get("requires_permission"):
+                self._set_pending_permission(
+                    res,
+                    user_goal=user_goal or user_text,
+                    remaining_actions=remaining,
+                    tainted=perm_tainted or bool(res.get("untrusted_content")),
+                )
+                hud = getattr(self, "hud", None)
+                if hud:
+                    hud.set_state("permission", res.get("target") or res.get("action_type", ""))
+                say(res.get("message", "I need your permission before proceeding."))
+                return True
+
             reply = res.get("message", "Permission granted. Action executed.")
             say(reply)
 

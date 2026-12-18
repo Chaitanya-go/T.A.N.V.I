@@ -18,16 +18,21 @@ from tanvi.actions.common import VK_BACK, VK_DOWN, VK_RETURN, logger
 
 
 def _recipients_match(expected: str, detected: str) -> bool:
-    """Case-insensitive token/substring check between requested contact and UIA chat header."""
-    exp = (expected or "").strip().lower()
-    det = (detected or "").strip().lower()
-    if not exp or not det:
+    """Case-insensitive full-name / full-token check between requested contact and UIA chat header."""
+    exp_words = re.findall(r"[a-z0-9]+", (expected or "").lower())
+    det_words = re.findall(r"[a-z0-9]+", (detected or "").lower())
+    if not exp_words or not det_words:
         return True
-    if exp in det or det in exp:
+    exp_norm = " ".join(exp_words)
+    det_norm = " ".join(det_words)
+    if exp_norm in det_norm or det_norm in exp_norm:
         return True
-    exp_tokens = {t for t in re.findall(r"[a-z0-9]+", exp) if len(t) >= 2}
-    det_tokens = {t for t in re.findall(r"[a-z0-9]+", det) if len(t) >= 2}
-    return bool(exp_tokens & det_tokens)
+    exp_tokens = {t for t in exp_words if len(t) >= 2}
+    det_tokens = {t for t in det_words if len(t) >= 2}
+    if not exp_tokens or not det_tokens:
+        return False
+    # All non-trivial tokens of the shorter name must match (blocks 'Alex Shah' matching 'Alex Kumar')
+    return exp_tokens <= det_tokens or det_tokens <= exp_tokens
 
 
 class MessagingMixin:
@@ -125,9 +130,8 @@ class MessagingMixin:
             "him", "her", "them", "this person", "chat", "current", "active", "it", "", "you",
         )
 
-        if confirmed:
-            return self.confirm_whatsapp_send(expected_recipient=expected_recipient or ("" if is_pronoun_or_current else contact))
-
+        # Drafting NEVER implicitly sends (even when approved past taint via confirmed=True);
+        # sending happens exclusively through confirm_whatsapp_send().
         logger.info(f"📱 Navigating WhatsApp to draft message for '{contact}'...")
         self.open_application("WhatsApp")
         time.sleep(0.4)
