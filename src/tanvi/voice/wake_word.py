@@ -30,10 +30,10 @@ class WakeWordDetector:
             vad_threshold=0.1  # Lowered so it doesn't accidentally drop quiet wake words
         )
 
-    def listen_for_wake_word(self, silent=False, threshold_override=None):
+    def listen_for_wake_word(self, silent=False, threshold_override=None, abort_fn=None):
         """
-        Blocks and listens to the microphone until ANY wake word is detected.
-        Returns the name of the wake word that triggered it.
+        Blocks and listens to the microphone until ANY wake word is detected (or abort_fn returns True).
+        Returns the name of the wake word that triggered it, or None if aborted.
         """
         if not silent:
             logger.info("Listening for wake words... (Press Ctrl+C to stop)")
@@ -48,7 +48,7 @@ class WakeWordDetector:
         def audio_callback(indata, frames, time, status):
             nonlocal triggered_word
             
-            if self.stop_listening_flag:
+            if self.stop_listening_flag or (abort_fn and abort_fn()):
                 raise sd.CallbackStop()
                 
             if status:
@@ -79,7 +79,9 @@ class WakeWordDetector:
             ):
                 # Keep the main thread alive while the audio callback runs in the background
                 while triggered_word is None and not self.stop_listening_flag:
-                    sd.sleep(100)
+                    if abort_fn and abort_fn():
+                        break
+                    sd.sleep(50)
                     
             return triggered_word
             

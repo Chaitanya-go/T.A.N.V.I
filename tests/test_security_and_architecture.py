@@ -837,6 +837,35 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         self.assertEqual(res_limit["status"], "incomplete")
         self.assertIn("step limit", res_limit["speech"].lower())
 
+    def test_hybrid_activation_mode_triggers_wake_word_or_hotkey(self):
+        import numpy as np
+
+        orch = _make_orchestrator()
+        orch.activation_mode = "hybrid"
+        orch.wake_word = MagicMock()
+        orch.hotkey = MagicMock()
+        orch.hotkey.key_combination = "ctrl+alt"
+        orch.stt = MagicMock()
+        orch.tts = MagicMock()
+
+        # 1. Wake word wins in hybrid mode
+        orch.wake_word.listen_for_wake_word.return_value = "hey_tanvi"
+        orch.hotkey.is_pressed.return_value = False
+        orch.stt.listen_and_transcribe.return_value = "what time is it"
+        self.assertEqual(orch._capture_voice_turn(), "what time is it")
+        orch.wake_word.listen_for_wake_word.assert_called_once()
+        orch.stt.listen_and_transcribe.assert_called_once()
+
+        # 2. Hotkey aborts wake-word wait and captures push-to-talk
+        orch.wake_word.listen_for_wake_word.reset_mock()
+        orch.wake_word.listen_for_wake_word.return_value = None
+        orch.hotkey.is_pressed.return_value = True
+        orch.stt.record_push_to_talk.return_value = np.array([0.1, -0.1], dtype=np.float32)
+        orch.stt.transcribe.return_value = "open chrome"
+        self.assertEqual(orch._capture_voice_turn(), "open chrome")
+        orch.stt.record_push_to_talk.assert_called_once()
+        orch.stt.transcribe.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

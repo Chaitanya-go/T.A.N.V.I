@@ -939,31 +939,18 @@ class TanviOrchestrator:
     # Voice Event Loop (thin I/O wrapper around _run_turn_engine)
     # ------------------------------------------------------------------
 
-    def _capture_voice_turn(self) -> Optional[str]:
-        hud = getattr(self, "hud", None)
-        if self.activation_mode == "wake_word":
-            if hud:
-                hud.set_state("ready", "Waiting for wake word")
-            logger.info("\n[STATE: LISTENING] Waiting for wake word...")
-            ww_detected = self.wake_word.listen_for_wake_word()
-            if not ww_detected:
-                return None
-            greeting = random.choice(["Yes?", "I'm here.", "Listening.", "Go ahead."])
-            if hud:
-                hud.set_state("listening", f"Wake word: {ww_detected}")
-            self.tts.speak(greeting)
-            self.tts.wait_until_finished()
-            time.sleep(0.2)
-            if hud:
-                hud.set_state("transcribing", "Transcribing speech...")
-            return self.stt.listen_and_transcribe()
-
-        combo_name = self.hotkey.key_combination.upper()
+    def _capture_wake_word_speech(self, ww_detected: str, hud) -> str:
+        greeting = random.choice(["Yes?", "I'm here.", "Listening.", "Go ahead."])
         if hud:
-            hud.set_state("ready", f"Hold {combo_name}")
-        logger.info(f"\n[STATE: READY] Hold [{combo_name}] to talk (release to send)...")
-        if not self.hotkey.wait_for_press():
-            return None
+            hud.set_state("listening", f"Wake word: {ww_detected}")
+        self.tts.speak(greeting)
+        self.tts.wait_until_finished()
+        time.sleep(0.2)
+        if hud:
+            hud.set_state("transcribing", "Transcribing speech...")
+        return self.stt.listen_and_transcribe()
+
+    def _capture_push_to_talk_speech(self, combo_name: str, hud) -> str:
         self.hotkey.play_start_chime()
         if hasattr(self.stt, "mark_chime_played"):
             self.stt.mark_chime_played()
@@ -978,6 +965,37 @@ class TanviOrchestrator:
             hud.set_state("transcribing", "Transcribing speech...")
         logger.info("[STATE: TRANSCRIBING] Transcribing speech...")
         return self.stt.transcribe(audio)
+
+    def _capture_voice_turn(self) -> Optional[str]:
+        hud = getattr(self, "hud", None)
+        combo_name = self.hotkey.key_combination.upper()
+
+        if self.activation_mode == "hybrid" and self.wake_word:
+            if hud:
+                hud.set_state("ready", f"Wake word or {combo_name}")
+            logger.info(f"\n[STATE: LISTENING] Say wake word or hold [{combo_name}] to talk...")
+            ww_detected = self.wake_word.listen_for_wake_word(abort_fn=self.hotkey.is_pressed)
+            if ww_detected:
+                return self._capture_wake_word_speech(ww_detected, hud)
+            if self.hotkey.is_pressed():
+                return self._capture_push_to_talk_speech(combo_name, hud)
+            return None
+
+        if self.activation_mode == "wake_word" and self.wake_word:
+            if hud:
+                hud.set_state("ready", "Waiting for wake word")
+            logger.info("\n[STATE: LISTENING] Waiting for wake word...")
+            ww_detected = self.wake_word.listen_for_wake_word()
+            if not ww_detected:
+                return None
+            return self._capture_wake_word_speech(ww_detected, hud)
+
+        if hud:
+            hud.set_state("ready", f"Hold {combo_name}")
+        logger.info(f"\n[STATE: READY] Hold [{combo_name}] to talk (release to send)...")
+        if not self.hotkey.wait_for_press():
+            return None
+        return self._capture_push_to_talk_speech(combo_name, hud)
 
     def _capture_barge_in_prompt(self) -> Optional[str]:
         """Interrupts active TTS, captures push-to-talk speech, and returns a follow-up prompt (None to stop loop)."""
