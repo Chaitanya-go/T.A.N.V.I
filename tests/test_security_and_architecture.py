@@ -702,6 +702,10 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         self.assertIsNone(classify_confirmation("send it", "delete_file"))
         self.assertIsNone(classify_confirmation("run it", "delete_file"))
         self.assertIsNone(classify_confirmation("yes run it", "delete_file"))
+        self.assertIsNone(classify_confirmation("yes, save it", "delete_file"))
+        self.assertIsNone(classify_confirmation("send it", "close_app"))
+        self.assertIsNone(classify_confirmation("run it", "open_url"))
+        self.assertEqual(classify_confirmation("yes, create it", "create_doc"), "affirmative")
         self.assertEqual(classify_confirmation("send it", "whatsapp_draft"), "affirmative")
         self.assertEqual(classify_confirmation("run it", "run_command"), "affirmative")
 
