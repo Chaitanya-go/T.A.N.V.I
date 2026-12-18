@@ -26,8 +26,10 @@ from tanvi.knowledge.internet import WebSearcher
 from tanvi.knowledge.memory import MemoryManager
 from tanvi.perception.local_vision import LocalVisionEngine
 from tanvi.perception.vision import ScreenVision
+from tanvi.safety.gate import ActionGate
 from tanvi.safety.judge import SafetyJudge
 from tanvi.safety.policy import is_protected_path, normalize_hotkey
+from tanvi.safety.verdict import Decision, TurnContext
 from tanvi.ui.hud import TanviHUD
 from tanvi.utils.config import load_config
 from tanvi.utils.logger import get_logger
@@ -133,7 +135,8 @@ class TanviOrchestrator:
 
         # 8. HUD, Fail-Closed SafetyJudge, Double-Esc PanicMonitor & Hands
         self.hud = TanviHUD(enabled=self.config.hud_enabled, headless=headless_hud)
-        self.safety_judge = SafetyJudge(dry_run=self.config.dry_run)
+        self.action_gate = ActionGate(dry_run=self.config.dry_run)
+        self.safety_judge = SafetyJudge(gate=self.action_gate)
         self.panic_monitor = PanicMonitor(on_panic=self._on_panic)
 
         self._clear_pending_permission()
@@ -706,73 +709,74 @@ class TanviOrchestrator:
                     ),
                 }
 
-            # 2. Messaging Enter Safety Gate (canonical hotkey check — preserve modified Enter shortcuts!)
-            norm_hotkey = normalize_hotkey(call.param) if call.name == "hotkey" else ""
-            is_plain_enter = norm_hotkey == "enter"
-            is_modified_enter = norm_hotkey in ("ctrl+enter", "shift+enter", "alt+enter")
-            if (has_typed_in_turn or is_messaging_turn) and (is_plain_enter or is_modified_enter):
-                judge = getattr(self, "safety_judge", None)
-                if judge and judge.dry_run:
+            # 2. Centralized ActionGate check (includes Enter-after-typing messaging rules)
+            judge = getattr(self, "safety_judge", None)
+            gate = getattr(judge, "_gate", None) or getattr(self, "action_gate", None)
+            if gate:
+                ctx = TurnContext(
+                    user_text=user_text,
+                    tainted=became_tainted,
+                    has_typed=has_typed_in_turn,
+                    is_messaging_turn=is_messaging_turn,
+                    confirmed=False,
+                )
+                verdict = gate.check(call, ctx)
+                if verdict.decision is Decision.DRY_RUN:
                     if hud:
                         hud.set_state("dry_run", action_payload)
-                    return {"status": "done", "verified_speech": f"Dry-run preview: skipped '{norm_hotkey}'.", "has_typed": has_typed_in_turn}
-                if is_plain_enter:
-                    logger.info("🛡️ Messaging Safety Net: Intercepted plain Enter after typing. Holding for send confirmation.")
-                    result = {
-                        "success": False,
-                        "requires_permission": True,
-                        "action_type": "hotkey",
-                        "target": "send_message",
-                        "param": "enter",
-                        "message": "I've drafted that message in your chat. Please check the recipient on your screen—shall I hit send?",
-                    }
-                else:
-                    logger.info(f"🛡️ Shortcut Safety Net: Holding modified shortcut '{norm_hotkey}' (id={call.tool_call_id or 'none'}) without converting to Enter.")
-                    result = {
-                        "success": False,
-                        "requires_permission": True,
-                        "action_type": call.name,
-                        "target": norm_hotkey,
-                        "param": call.param,
-                        "call": call,
-                        "message": f"Safety check: Should I press the '{norm_hotkey}' shortcut?",
-                    }
-            else:
-                judge = getattr(self, "safety_judge", None)
-                if judge:
-                    verdict = judge.evaluate(
-                        call,
-                        user_text=user_text,
-                        confirmed=False,
-                        tainted=became_tainted,
+                        if verdict.call.name == "click":
+                            coords = re.findall(r"\d+", verdict.call.param)
+                            if len(coords) >= 2:
+                                hud.show_target_highlight(
+                                    int(coords[0]),
+                                    int(coords[1]),
+                                    label=f"DRY-RUN ({coords[0]}, {coords[1]})",
+                                    color="#f59e0b",
+                                )
+                    preview_msg = (
+                        verdict.reason
+                        if verdict.rule_id.startswith("messaging.")
+                        else f"Dry-run preview: {verdict.reason}"
                     )
-                    if verdict.get("dry_run_block"):
-                        if hud:
-                            hud.set_state("dry_run", action_payload)
-                            if verdict.get("action_type") == "click":
-                                coords = re.findall(r"\d+", verdict.get("param", ""))
-                                if len(coords) >= 2:
-                                    hud.show_target_highlight(
-                                        int(coords[0]),
-                                        int(coords[1]),
-                                        label=f"DRY-RUN ({coords[0]}, {coords[1]})",
-                                        color="#f59e0b",
-                                    )
-                        return {"status": "done", "verified_speech": f"Dry-run preview: {verdict['reason']}", "has_typed": has_typed_in_turn}
+                    return {"status": "done", "verified_speech": preview_msg, "has_typed": has_typed_in_turn}
 
-                    if verdict.get("requires_permission"):
-                        verdict_spec = GLOBAL_ACTION_REGISTRY.get(verdict["action_type"])
-                        canonical_act = verdict_spec.name if verdict_spec else verdict["action_type"]
-                        resolved_param = verdict["param"]
+                if verdict.decision is Decision.NEEDS_APPROVAL:
+                    if verdict.rule_id == "messaging.enter_after_type":
+                        perm_result = {
+                            "success": False,
+                            "requires_permission": True,
+                            "action_type": "hotkey",
+                            "target": "send_message",
+                            "param": "enter",
+                            "rule_id": verdict.rule_id,
+                            "message": verdict.reason,
+                        }
+                        hud_label = "send_message"
+                    elif verdict.rule_id == "messaging.modified_enter_after_type":
+                        norm_hk = normalize_hotkey(call.param)
+                        perm_result = {
+                            "success": False,
+                            "requires_permission": True,
+                            "action_type": call.name,
+                            "target": norm_hk,
+                            "param": call.param,
+                            "call": call,
+                            "rule_id": verdict.rule_id,
+                            "message": f"Safety check: {verdict.reason}",
+                        }
+                        hud_label = norm_hk
+                    else:
+                        canonical_act = verdict.call.name
+                        resolved_param = verdict.call.param
                         overwrite_note = ""
                         try:
                             if canonical_act == "create_word_report" and hasattr(self.hands, "_plan_word_report"):
-                                doc_path, title, content = self.hands._plan_word_report(verdict["param"])
+                                doc_path, title, content = self.hands._plan_word_report(resolved_param)
                                 resolved_param = f"{doc_path} | {title} | {content}"
                                 if os.path.exists(doc_path):
                                     overwrite_note = f" Note: '{os.path.basename(doc_path)}' already exists and will be overwritten."
                             elif canonical_act == "write_file" and hasattr(self.hands, "_resolve_target_write_path"):
-                                raw_p = (verdict["param"] or "").split("|", 1)[0].strip().strip('"').strip("'")
+                                raw_p = (resolved_param or "").split("|", 1)[0].strip().strip('"').strip("'")
                                 w_path = self.hands._resolve_target_write_path(raw_p)
                                 if os.path.exists(w_path):
                                     overwrite_note = f" Note: '{os.path.basename(w_path)}' already exists and will be overwritten."
@@ -783,23 +787,25 @@ class TanviOrchestrator:
                             "success": False,
                             "requires_permission": True,
                             "action_type": canonical_act,
-                            "target": verdict["param"] or action_payload,
+                            "target": verdict.call.param or action_payload,
                             "param": resolved_param,
                             "call": pending_call,
-                            "message": f"Safety check: {verdict['reason']}{overwrite_note} Should I proceed?",
+                            "rule_id": verdict.rule_id,
+                            "message": f"Safety check: {verdict.reason}{overwrite_note} Should I proceed?",
                         }
-                        self._set_pending_permission(
-                            perm_result,
-                            user_goal=user_text,
-                            remaining_actions=remaining_after,
-                            tainted=became_tainted,
-                        )
-                        if hud:
-                            hud.set_state("permission", verdict["param"] or verdict["action_type"])
-                        return {"status": "permission", "result": perm_result, "speech": perm_result["message"], "has_typed": has_typed_in_turn}
+                        hud_label = verdict.call.param or canonical_act
+                    self._set_pending_permission(
+                        perm_result,
+                        user_goal=user_text,
+                        remaining_actions=remaining_after,
+                        tainted=became_tainted,
+                    )
+                    if hud:
+                        hud.set_state("permission", hud_label)
+                    return {"status": "permission", "result": perm_result, "speech": perm_result["message"], "has_typed": has_typed_in_turn}
 
-                logger.info(f"🤖 AI triggered system action: action={call.name}, id={call.tool_call_id or 'none'}")
-                result = self.hands.execute_action(call, confirmed=False)
+            logger.info(f"🤖 AI triggered system action: action={call.name}, id={call.tool_call_id or 'none'}")
+            result = self.hands.execute_action(call, confirmed=False)
 
             if result.get("untrusted_content"):
                 became_tainted = True
