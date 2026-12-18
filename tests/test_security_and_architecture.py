@@ -686,14 +686,18 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
 
         parsed = parse_reply(
             "<ACTION>type_text: hello</ACTION><MEMORY>likes tea</MEMORY>Typed hello.",
-            native_calls=[{"name": "type_text", "args": {"param": "hello"}}],
+            native_calls=[{"name": "type_text", "args": {"param": "hello"}, "id": "call_1"}],
         )
-        self.assertEqual(parsed.actions, ["type: hello"])
+        self.assertEqual([a.as_legacy_string() for a in parsed.actions], ["type: hello"])
+        self.assertEqual(parsed.actions[0].raw_name, "type_text")
+        self.assertEqual(parsed.actions[0].source, "native")
+        self.assertEqual(parsed.actions[0].tool_call_id, "call_1")
         self.assertEqual(parsed.memories_to_save, [])
 
         # XML fallback still works when no native call was returned
         fallback = parse_reply("<ACTION>type_text: hello</ACTION>", native_calls=[])
-        self.assertEqual(fallback.actions, ["type_text: hello"])
+        self.assertEqual([a.as_legacy_string() for a in fallback.actions], ["type: hello"])
+        self.assertEqual(fallback.actions[0].source, "tag")
 
     def test_confirmation_idioms_respect_pending_action_type(self):
         from tanvi.agent.permissions import classify_confirmation

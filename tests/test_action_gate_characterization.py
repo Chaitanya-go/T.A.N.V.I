@@ -358,7 +358,6 @@ def test_executed_equals_approved_invariant():
 # 4. Alias canonicalization characterization (Phase 1 target)
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="SafetyJudge.evaluate returns raw alias 'create_doc' until Phase 1 ActionCall canonicalization.")
 def test_safety_judge_canonicalizes_create_doc_alias():
     verdict = SafetyJudge().evaluate("create_doc: Report | Body", tainted=True)
     assert verdict["action_type"] == "create_word_report"

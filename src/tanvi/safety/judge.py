@@ -12,8 +12,9 @@ Security guarantees:
 
 import os
 import re
-from typing import Any, Dict
+from typing import Any, Dict, Union
 
+from tanvi.actions.call import ActionCall, parse_action
 from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
 import tanvi.actions.controller  # noqa: F401 — ensure all @action specs are registered
 from tanvi.safety.policy import (
@@ -60,24 +61,20 @@ class SafetyJudge:
 
     def evaluate(
         self,
-        action_payload: str,
+        action_payload: Union[str, ActionCall],
         user_text: str = "",
         confirmed: bool = False,
         tainted: bool = False,
     ) -> Dict[str, Any]:
         """
-        Evaluates an action payload before DesktopController execution.
-        Returns: risk, requires_permission, dry_run_block, reason, action_type, param.
+        Evaluates an action payload (ActionCall or legacy 'name: param' string) before execution.
+        Returns: risk, requires_permission, dry_run_block, reason, action_type (canonical), param.
         """
-        raw = (action_payload or "").strip()
-        if ":" in raw:
-            action_type, param = [x.strip() for x in raw.split(":", 1)]
-        else:
-            action_type, param = raw, ""
-
-        act = action_type.lower()
+        call = action_payload if isinstance(action_payload, ActionCall) else parse_action(action_payload)
+        act = call.name
+        param = call.param
         param_lower = param.lower()
-        spec = GLOBAL_ACTION_REGISTRY.get(act)
+        spec = call.spec
 
         # 1. FAIL-CLOSED: Unknown/unregistered actions are NEVER allowed without confirmation
         if spec is None:

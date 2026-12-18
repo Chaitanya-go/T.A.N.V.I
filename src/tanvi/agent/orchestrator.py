@@ -14,6 +14,7 @@ import time
 from typing import Callable, List, Optional
 
 from tanvi.actions import DesktopController
+from tanvi.actions.call import ActionCall, parse_action
 from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
 from tanvi.agent.llm import LLMClient, build_builtin_orchestrator_tools
 from tanvi.agent.permissions import classify_confirmation
@@ -529,9 +530,13 @@ class TanviOrchestrator:
         last_verified_speech = None
         became_tainted = tainted
 
-        for idx, action_payload in enumerate(action_matches):
-            action_payload = action_payload.strip()
-            remaining_after = action_matches[idx + 1:]
+        for idx, raw_action in enumerate(action_matches):
+            call = raw_action if isinstance(raw_action, ActionCall) else parse_action(raw_action)
+            action_payload = call.as_legacy_string()
+            remaining_after = [
+                r.as_legacy_string() if isinstance(r, ActionCall) else r
+                for r in action_matches[idx + 1:]
+            ]
 
             panic_monitor = getattr(self, "panic_monitor", None)
             if panic_monitor and panic_monitor.abort_event.is_set():
@@ -542,7 +547,7 @@ class TanviOrchestrator:
                 hud.set_state("acting", action_payload)
 
             # 1. BLIND CLICK GUARD
-            if action_payload.lower().startswith("click:") and not current_image:
+            if call.name == "click" and not current_image:
                 logger.info("👁️ Blind click intercepted! Capturing desktop for visual grounding...")
                 return {
                     "status": "blind_click",
@@ -558,10 +563,8 @@ class TanviOrchestrator:
                 }
 
             # 2. Messaging Enter Safety Gate (works across multi-step loops and all hotkey spellings)
-            act_head, act_body = (
-                [x.strip() for x in action_payload.split(":", 1)] if ":" in action_payload else (action_payload, "")
-            )
-            act_head_lower = act_head.lower()
+            act_head_lower = call.raw_name
+            act_body = call.param
             is_enter_hotkey = act_head_lower in ("hotkey", "press_key", "key") and normalize_hotkey(act_body) in (
                 "enter", "ctrl+enter", "shift+enter", "alt+enter"
             )
@@ -584,7 +587,7 @@ class TanviOrchestrator:
                 judge = getattr(self, "safety_judge", None)
                 if judge:
                     verdict = judge.evaluate(
-                        action_payload,
+                        call,
                         user_text=user_text,
                         confirmed=False,
                         tainted=became_tainted,
@@ -829,7 +832,7 @@ class TanviOrchestrator:
             done_outcome = None
 
             if action_matches:
-                actions_trace.extend(action_matches)
+                actions_trace.extend(a.as_legacy_string() for a in action_matches)
                 outcome = self._execute_action_sequence(
                     action_matches,
                     effective_user_text,

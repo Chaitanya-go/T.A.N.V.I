@@ -6,12 +6,13 @@ import re
 from dataclasses import dataclass, field
 from typing import List, Optional
 
+from tanvi.actions.call import ActionCall, from_native_call, parse_action
 from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
 
 
 def split_native_tool_calls(tool_calls: List[dict], registry=GLOBAL_ACTION_REGISTRY):
-    """Returns (action_strings, search_query, screen_focus, memories_to_save, memories_to_forget, speed_val)."""
-    action_strings = []
+    """Returns (action_calls, search_query, screen_focus, memories_to_save, memories_to_forget, speed_val)."""
+    action_calls: List[ActionCall] = []
     search_query = None
     screen_focus = None
     memories_to_save = []
@@ -34,19 +35,10 @@ def split_native_tool_calls(tool_calls: List[dict], registry=GLOBAL_ACTION_REGIS
         elif name == "set_speech_speed":
             speed_val = str(args.get("value", "")).strip()
         else:
-            spec = registry.get(name)
-            if spec:
-                if spec.param_name:
-                    val = str(args.get(spec.param_name, args.get("param", "")) or "").strip()
-                    action_strings.append(f"{spec.name}: {val}" if val else spec.name)
-                else:
-                    action_strings.append(spec.name)
-            else:
-                # Preserve unknown tool name so fail-closed SafetyJudge blocks it cleanly!
-                param = str(args.get("param", next(iter(args.values()), "")) or "").strip()
-                action_strings.append(f"{name}: {param}" if param else name)
+            # Preserve unknown tool names as spec=None so fail-closed SafetyJudge blocks them
+            action_calls.append(from_native_call(tc, registry))
 
-    return action_strings, search_query, screen_focus, memories_to_save, memories_to_forget, speed_val
+    return action_calls, search_query, screen_focus, memories_to_save, memories_to_forget, speed_val
 
 
 _TAG_RE = {
@@ -59,7 +51,7 @@ _TAG_RE = {
 class ParsedReply:
     """Everything one LLM step asked for, from native tool calls and legacy XML tags combined."""
 
-    actions: List[str] = field(default_factory=list)
+    actions: List[ActionCall] = field(default_factory=list)
     search_query: Optional[str] = None
     screen_focus: Optional[str] = None
     speed: Optional[str] = None
@@ -86,7 +78,7 @@ def parse_reply(full_response: str, native_calls: List[dict], registry=GLOBAL_AC
             memories_to_forget=n_forget,
         )
     return ParsedReply(
-        actions=[a.strip() for a in _TAG_RE["ACTION"].findall(full_response)],
+        actions=[parse_action(a, source="tag", registry=registry) for a in _TAG_RE["ACTION"].findall(full_response)],
         search_query=_first("SEARCH", full_response),
         screen_focus=_first("SCREEN", full_response),
         speed=_first("SPEED", full_response),

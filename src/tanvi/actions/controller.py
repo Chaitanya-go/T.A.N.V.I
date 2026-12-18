@@ -54,23 +54,19 @@ class DesktopController(
 
         logger.info("Desktop Controller (Hands) online with UIA, Focus Shield, Local Vision & Recycle Bin Safety Net.")
 
-    def execute_action(self, action_string: str, confirmed: bool = False) -> dict:
+    def execute_action(self, action_string, confirmed: bool = False) -> dict:
         """
-        Routes an '<ACTION>type: parameter</ACTION>' or native tool invocation
+        Routes an ActionCall or legacy '<ACTION>type: parameter</ACTION>' string
         through GLOBAL_ACTION_REGISTRY to the matching domain handler.
         """
-        action_string = (action_string or "").strip()
-        if ":" in action_string:
-            action_type, param = action_string.split(":", 1)
-            action_type = action_type.strip().lower()
-            param = param.strip()
-        else:
-            action_type = action_string.strip().lower()
-            param = ""
+        from tanvi.actions.call import ActionCall, parse_action
 
+        call = action_string if isinstance(action_string, ActionCall) else parse_action(action_string)
+        action_type = call.name
+        param = call.param
         logger.info(f"🤖 Executing action: type='{action_type}', param='{param}', confirmed={confirmed}")
 
-        spec = GLOBAL_ACTION_REGISTRY.get(action_type)
+        spec = call.spec
         if not spec:
             return {"success": False, "message": f"Unknown action type '{action_type}'."}
 
