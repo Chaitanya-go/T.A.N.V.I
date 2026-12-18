@@ -876,3 +876,69 @@ def test_phase6_review_6_dry_run_strips_passive_and_combined_claims_keeping_fact
     assert "dry-run active: skipped action 'type'" in low
 
 
+# ---------------------------------------------------------------------------
+# Phase VI Closure Carry-Forwards (#1–#3)
+# ---------------------------------------------------------------------------
+
+def test_phase6_closure_1_tanvi_prefix_preserved_on_tanvi_reports(tmp_path):
+    from tanvi.actions.write_paths import resolve_target_write_path
+
+    with patch("tanvi.actions.write_paths.PROJECT_ROOT", tmp_path):
+        # Component boundary preserved: "TanviReports" MUST NOT be corrupted to "Reports"
+        out1 = resolve_target_write_path("TanviReports/notes.txt")
+        assert out1 == os.path.abspath(str(tmp_path / "TanviReports" / "notes.txt"))
+        # Complete "tanvi/" component still resolves to workspace root
+        out2 = resolve_target_write_path("tanvi/notes.txt")
+        assert out2 == os.path.abspath(str(tmp_path / "notes.txt"))
+
+
+def test_phase6_closure_2_atomic_publish_when_hardlinks_unavailable_leaves_no_partial(tmp_path):
+    from tanvi.actions.write_paths import atomic_write_new_file
+
+    target = tmp_path / "moved_atomic.txt"
+    with patch("tanvi.actions.write_paths.os.link", side_effect=PermissionError("hardlinks disabled")):
+        # 1. Atomic publish succeeds via MoveFileExW without overwriting
+        atomic_write_new_file(str(target), "FULL_CONTENT")
+        assert target.read_text(encoding="utf-8") == "FULL_CONTENT"
+
+        # 2. Existing destination raises FileExistsError without modifying or unlinking target
+        with pytest.raises(FileExistsError):
+            atomic_write_new_file(str(target), "SECOND_WRITE")
+        assert target.read_text(encoding="utf-8") == "FULL_CONTENT"
+
+    # 3. Simulated disk exhaustion during staging leaves zero partial files on disk
+    partial_target = tmp_path / "disk_full.txt"
+    with patch("tanvi.actions.write_paths.os.fdopen") as mock_fdopen:
+        fake_file = MagicMock()
+        fake_file.__enter__.return_value = fake_file
+        fake_file.write.side_effect = OSError("No space left on device")
+        mock_fdopen.side_effect = lambda fd, *a, **kw: (os.close(fd), fake_file)[1]
+        with pytest.raises(OSError):
+            atomic_write_new_file(str(partial_target), "SHOULD_NOT_LEAVE_PARTIAL")
+    assert not partial_target.exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["moved_atomic.txt"]
+
+
+def test_phase6_closure_3_dry_run_separates_factual_answers_from_entered_claims():
+    orch = _make_orchestrator(dry_run=True, hands=MagicMock())
+    orch.web_searcher.search.return_value = "Pune 28C"
+    orch.llm = MagicMock()
+    orch.llm.system_prompt = "sys"
+    orch.llm.history = [{"role": "system", "content": "sys"}]
+    orch.llm.last_tool_calls = []
+    orch.llm.chat_stream.side_effect = [
+        iter(["<ACTION>type: test</ACTION><SEARCH>weather Pune</SEARCH>"]),
+        iter(["Done! The text has been entered. Pune is 28 degrees Celsius."]),
+    ]
+    res = orch._run_turn_engine("type test and check Pune weather")
+    assert res["status"] == "complete"
+    low = res["speech"].lower()
+    assert "has been entered" not in low
+    assert "done!" not in low
+    assert "28 degrees celsius" in res["factual_answer"].lower()
+    assert "skipped action 'type'" in res["execution_summary"].lower()
+    assert "28 degrees celsius" in low
+    assert "skipped action 'type'" in low
+
+
+

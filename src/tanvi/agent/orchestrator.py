@@ -569,24 +569,25 @@ class TanviOrchestrator:
 
     @staticmethod
     def _filter_dry_run_contradictions(text: str) -> str:
-        """Strips active or passive execution-claim clauses during dry-run while preserving factual clauses."""
+        """Strips unverified execution-claim clauses during dry-run while preserving factual clauses."""
         clean = (text or "").strip()
         if not clean:
             return ""
         claim_re = re.compile(
             r"\b(?:"
-            r"i(?:'ve| have)?\s+(?:just\s+)?(?:typed|written|wrote|saved|created|deleted|opened|closed|clicked|pressed|sent|ran|run|executed|updated|changed|remembered|set)"
-            r"|(?:your|the)\s+(?:note|message|draft|text|file|report|document|memory|command|url|app)\s+(?:was|has\s+been|is(?:\s+now)?)\s+(?:typed|written|saved|created|deleted|opened|closed|clicked|pressed|sent|executed|updated)"
-            r"|successfully\s+(?:typed|wrote|saved|created|deleted|opened|closed|clicked|pressed|sent|executed|updated)"
+            r"i(?:'ve| have)?\s+(?:just\s+)?(?:typed|written|wrote|saved|created|deleted|opened|closed|clicked|pressed|sent|ran|run|executed|updated|changed|remembered|set|entered)"
+            r"|(?:your|the)\s+(?:note|message|draft|text|file|report|document|memory|command|url|app)\s+(?:was|has\s+been|is(?:\s+now)?)\s+(?:typed|written|saved|created|deleted|opened|closed|clicked|pressed|sent|executed|updated|entered)"
+            r"|successfully\s+(?:typed|wrote|saved|created|deleted|opened|closed|clicked|pressed|sent|executed|updated|entered)"
             r"|message\s+has\s+been\s+sent"
             r"|memory\s+(?:was\s+)?updated"
+            r"|done[!.]?$"
             r")\b",
             re.IGNORECASE,
         )
         clause_split_re = re.compile(r"\s*(?:,|;|\s+and\s+|\s+but\s+)\s*", re.IGNORECASE)
         kept_sentences = []
         for sent in re.split(r"(?<=[.!?])\s+", clean):
-            s = sent.strip()
+            s = re.sub(r"^(?:done|all\s+set)[!.,:\s]+", "", sent.strip(), flags=re.IGNORECASE).strip()
             if not s:
                 continue
             if not claim_re.search(s):
@@ -670,6 +671,8 @@ class TanviOrchestrator:
         cached_memory = self.memory.search_memory(effective_user_text)
         step_count = 0
         final_speech = ""
+        factual_answer = ""
+        execution_summary = ""
         actions_trace: List[str] = []
         turn_skipped_dry_ops: List[str] = []
         turn_had_observation = False
@@ -870,17 +873,24 @@ class TanviOrchestrator:
                     earlier_notice = f"Dry-run active: skipped {', '.join(earlier_ops)}." if earlier_ops else ""
                     preview_part = done_outcome.verified_speech or f"Dry-run active: skipped {', '.join(done_outcome.skipped_dry_ops)}."
                     raw_answer = clean_for_speech(full_response) if turn_had_observation else ""
-                    answer = self._filter_dry_run_contradictions(raw_answer) if raw_answer else ""
-                    final_speech = " ".join(p for p in (answer, preview_part, earlier_notice) if p).strip()
+                    factual_answer = self._filter_dry_run_contradictions(raw_answer) if raw_answer else ""
+                    execution_summary = " ".join(p for p in (preview_part, earlier_notice) if p).strip()
+                    final_speech = " ".join(p for p in (factual_answer, execution_summary) if p).strip()
                     if on_sentence and final_speech:
                         on_sentence(final_speech)
                 else:
-                    base_speech = done_outcome.verified_speech or (
-                        self._filter_dry_run_contradictions(clean_for_speech(full_response))
-                        if dry_skip_notice
-                        else clean_for_speech(full_response)
-                    )
-                    final_speech = f"{base_speech} {dry_skip_notice}".strip() if dry_skip_notice else base_speech
+                    raw_base = done_outcome.verified_speech or clean_for_speech(full_response)
+                    if dry_skip_notice:
+                        factual_answer = (
+                            self._filter_dry_run_contradictions(raw_base)
+                            if (turn_had_observation and not done_outcome.verified_speech)
+                            else (done_outcome.verified_speech or "")
+                        )
+                        execution_summary = dry_skip_notice
+                        final_speech = f"{factual_answer} {execution_summary}".strip()
+                    else:
+                        factual_answer = raw_base
+                        final_speech = raw_base
                     if on_sentence:
                         if done_outcome.verified_speech or dry_skip_notice:
                             on_sentence(final_speech)
@@ -891,14 +901,16 @@ class TanviOrchestrator:
 
             if dry_skip_notice:
                 raw_answer = clean_for_speech(full_response) if turn_had_observation else ""
-                answer = self._filter_dry_run_contradictions(raw_answer) if raw_answer else ""
-                final_speech = f"{answer} {dry_skip_notice}".strip() if answer else dry_skip_notice
+                factual_answer = self._filter_dry_run_contradictions(raw_answer) if raw_answer else ""
+                execution_summary = dry_skip_notice
+                final_speech = f"{factual_answer} {execution_summary}".strip() if factual_answer else execution_summary
                 if on_sentence and final_speech:
                     on_sentence(final_speech)
                 turn_status = "complete"
                 break
 
-            final_speech = clean_for_speech(full_response)
+            factual_answer = clean_for_speech(full_response)
+            final_speech = factual_answer
             if replaced_notes:
                 notice = f"Updated memory (replaced: {'; '.join(replaced_notes)})."
                 final_speech = f"{final_speech} {notice}".strip() if final_speech else notice
@@ -918,11 +930,20 @@ class TanviOrchestrator:
                 final_speech = "I reached my step limit before finishing that task."
             if turn_skipped_dry_ops:
                 dry_skip_notice = f"Dry-run active: skipped {', '.join(turn_skipped_dry_ops)}."
+                execution_summary = dry_skip_notice
                 if dry_skip_notice not in final_speech:
                     final_speech = f"{final_speech} {dry_skip_notice}".strip()
             if on_sentence and final_speech:
                 on_sentence(final_speech)
-        return {"status": turn_status, "speech": final_speech, "steps": step_count, "actions": actions_trace, "interrupted": interrupted_flag}
+        return {
+            "status": turn_status,
+            "speech": final_speech,
+            "factual_answer": factual_answer,
+            "execution_summary": execution_summary,
+            "steps": step_count,
+            "actions": actions_trace,
+            "interrupted": interrupted_flag,
+        }
 
     def process_text_turn(self, user_text: str, max_steps: int = 6) -> dict:
         """

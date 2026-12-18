@@ -5,6 +5,7 @@ Used identically by file/document execution handlers, ActionRunner overwrite che
 ActionGate destination inspection, and PendingApproval validation/rerouting.
 """
 
+import ctypes
 import difflib
 import os
 import re
@@ -14,6 +15,12 @@ from typing import Tuple, Union
 from tanvi.paths import PROJECT_ROOT
 
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
+_WORKSPACE_PREFIX_RE = re.compile(r"^(?:tanvi|t\.a\.n\.v\.i)(?:[/\\]+|$)", re.IGNORECASE)
+
+
+def _strip_workspace_prefix(path_text: str) -> str:
+    """Strips leading 'tanvi'/'t.a.n.v.i' ONLY when it is a complete path component."""
+    return _WORKSPACE_PREFIX_RE.sub("", path_text)
 
 
 def resolve_folder_path(folder_path: str, *, fuzzy: bool = True) -> str:
@@ -23,7 +30,7 @@ def resolve_folder_path(folder_path: str, *, fuzzy: bool = True) -> str:
 
     clean = folder_path.strip().strip('"').strip("'").replace("\\", "/")
     clean = re.sub(r"\bunderscore\b", "_", clean, flags=re.IGNORECASE).strip()
-    clean = re.sub(r"^(?:tanvi|t\.a\.n\.v\.i)[/\\]?", "", clean, flags=re.IGNORECASE)
+    clean = _strip_workspace_prefix(clean)
 
     if not clean or clean in (".", "workspace", "project", "tanvi"):
         return str(PROJECT_ROOT)
@@ -104,7 +111,7 @@ def resolve_folder_path(folder_path: str, *, fuzzy: bool = True) -> str:
 
 def resolve_target_write_path(raw_path: str) -> str:
     """Strictly resolves write destination paths without fuzzy/prefix folder matching."""
-    clean_path = re.sub(r"^(?:tanvi|t\.a\.n\.v\.i)[\\/]", "", (raw_path or "").strip().strip('"').strip("'"), flags=re.IGNORECASE)
+    clean_path = _strip_workspace_prefix((raw_path or "").strip().strip('"').strip("'"))
     clean_path = clean_path.replace("\\", "/")
 
     if _WIN_DRIVE_RE.match(clean_path) and not os.path.isabs(clean_path):
@@ -176,10 +183,27 @@ def allowed_write_destinations(action_name: str, orig_param: str) -> Tuple[str, 
     )
 
 
+def _atomic_move_noreplace(tmp_path: str, abs_path: str) -> bool:
+    """
+    Platform-specific atomic rename with no-overwrite semantics.
+    Returns True if moved atomically, False if unsupported on this platform;
+    raises FileExistsError if abs_path already exists.
+    """
+    if os.name == "nt":
+        ok = ctypes.windll.kernel32.MoveFileExW(tmp_path, abs_path, 0)
+        if ok:
+            return True
+        err = ctypes.GetLastError()
+        if err in (80, 183):  # ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS
+            raise FileExistsError(f"Destination already exists: {abs_path}")
+        raise OSError(err, f"MoveFileExW failed with error {err}")
+    return False
+
+
 def atomic_write_new_file(filepath: str, data: Union[bytes, str]) -> None:
     """
     Writes to an exclusively owned temp file first, then publishes atomically at filepath
-    without overwriting any existing file or unlinking the final destination on error.
+    without overwriting any existing file or leaving partial files on failure.
     """
     abs_path = os.path.abspath(filepath)
     parent_dir = os.path.dirname(abs_path)
@@ -198,13 +222,26 @@ def atomic_write_new_file(filepath: str, data: Union[bytes, str]) -> None:
         except OSError as link_err:
             if isinstance(link_err, FileExistsError):
                 raise
+            if _atomic_move_noreplace(tmp_path, abs_path):
+                return
             dest_fd = os.open(abs_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            if is_bytes:
-                with os.fdopen(dest_fd, "wb") as df:
-                    df.write(data)
-            else:
-                with os.fdopen(dest_fd, "w", encoding="utf-8") as df:
-                    df.write(data)
+            dest_wrote = False
+            try:
+                if is_bytes:
+                    with os.fdopen(dest_fd, "wb") as df:
+                        df.write(data)
+                        df.flush()
+                else:
+                    with os.fdopen(dest_fd, "w", encoding="utf-8") as df:
+                        df.write(data)
+                        df.flush()
+                dest_wrote = True
+            finally:
+                if not dest_wrote:
+                    try:
+                        os.unlink(abs_path)
+                    except OSError:
+                        pass
     finally:
         try:
             os.unlink(tmp_path)
