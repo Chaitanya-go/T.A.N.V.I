@@ -402,7 +402,7 @@ def test_overwrite_reroute_does_not_loop():
     dest = os.path.abspath(os.path.join(os.path.expanduser("~/Downloads"), "report.txt"))
     orch._set_pending_permission({"action_type": "write_file", "target": "C:/tmp/report.txt", "param": "C:/tmp/report.txt | body", "call": bound})
 
-    with patch("tanvi.agent.orchestrator.os.path.exists", return_value=True):
+    with patch("tanvi.agent.approval_flow.os.path.exists", return_value=True):
         assert orch._execute_pending_permission("yes, save it in downloads") is True
         assert orch.pending_permission is not None
         orch.hands.execute_action.assert_not_called()

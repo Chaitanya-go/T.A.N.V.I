@@ -289,6 +289,7 @@ def test_approval_flow_whatsapp_routes_through_confirm_whatsapp_send():
         "target": "send_message",
         "param": "enter",
         "expected_recipient": "Alex",
+        "expected_draft": "Hello",
         "message": "Shall I hit send?",
     }
     orch.hands.confirm_whatsapp_send.return_value = {"success": True, "message": "Sent!"}

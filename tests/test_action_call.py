@@ -485,7 +485,7 @@ def test_rerouting_to_existing_file_requires_fresh_overwrite_confirmation(
     })
     expected_dest = os.path.abspath(os.path.join(os.path.expanduser(f"~/{folder_name}"), filename))
 
-    with patch("tanvi.agent.orchestrator.os.path.exists", side_effect=lambda p: os.path.abspath(p) == expected_dest):
+    with patch("tanvi.agent.approval_flow.os.path.exists", side_effect=lambda p: os.path.abspath(p) == expected_dest):
         assert orch._execute_pending_permission(folder_phrase) is True
 
     orch.hands.execute_action.assert_not_called()
@@ -501,7 +501,7 @@ def test_rerouting_to_existing_file_requires_fresh_overwrite_confirmation(
         "param": orig_param,
         "call": bound,
     })
-    with patch("tanvi.agent.orchestrator.is_protected_path", return_value=True):
+    with patch("tanvi.agent.approval_flow.is_protected_path", return_value=True):
         assert orch._execute_pending_permission(folder_phrase) is True
     orch.hands.execute_action.assert_not_called()
     assert orch.pending_permission is None

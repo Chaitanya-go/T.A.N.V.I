@@ -57,7 +57,8 @@ def test_confirmed_true_execute_action_exists_only_in_safety_gate():
 def test_action_gate_execute_enforces_fingerprint_expiry_and_gate_rules():
     hands = MagicMock()
     hands.execute_action.return_value = {"success": True, "message": "Done."}
-    gate = ActionGate(dry_run=False, hands=hands)
+    store = ApprovalStore()
+    gate = ActionGate(dry_run=False, hands=hands, approval_store=store)
 
     call = from_native_call({"name": "open_url", "args": {"param": "https://example.com"}, "id": "u-1"})
 
@@ -67,8 +68,7 @@ def test_action_gate_execute_enforces_fingerprint_expiry_and_gate_rules():
     assert res_no_app["requires_permission"] is True
     hands.execute_action.assert_not_called()
 
-    # 2. Fingerprint mismatch -> denied, never executes
-    other_call = from_native_call({"name": "open_url", "args": {"param": "https://evil.com"}, "id": "u-1"})
+    # 2. PendingApproval BEFORE affirmative authorization -> denied, never executes
     approval = PendingApproval(
         call=call,
         reason="Approve?",
@@ -81,21 +81,42 @@ def test_action_gate_execute_enforces_fingerprint_expiry_and_gate_rules():
         raw_action_type="open_url",
         raw_param=call.param,
     )
-    res_mismatch = gate.execute(other_call, approval, now=105.0)
+    store.set(approval)
+    res_no_auth = gate.execute(call, approval, now=105.0)
+    assert res_no_auth["success"] is False
+    assert res_no_auth["denied"] is True
+    assert res_no_auth["rule_id"] == "fail_closed.missing_authorization"
+    hands.execute_action.assert_not_called()
+
+    # 3. Issue single-use authorization; fingerprint mismatch -> denied, never executes
+    taken, gen = store.take_with_generation()
+    auth = store.authorize(taken, call, expected_generation=gen, now=105.0)
+    assert auth is not None
+    other_call = from_native_call({"name": "open_url", "args": {"param": "https://evil.com"}, "id": "u-1"})
+    res_mismatch = gate.execute(other_call, taken, authorization=auth, now=105.0)
     assert res_mismatch["success"] is False
     assert res_mismatch["denied"] is True
     hands.execute_action.assert_not_called()
 
-    # 3. Expired approval -> blocked without execution
-    res_exp = gate.execute(call, approval, now=135.0)
+    # 4. Expired approval -> blocked without execution
+    res_exp = gate.execute(call, taken, authorization=auth, now=135.0)
     assert res_exp["success"] is False
     assert res_exp["expired"] is True
     hands.execute_action.assert_not_called()
 
-    # 4. Exact matching valid approval -> executes with confirmed=True once
-    res_ok = gate.execute(call, approval, now=110.0)
+    # 5. Re-authorize & execute once -> executes with confirmed=True once
+    store.set(approval)
+    taken2, gen2 = store.take_with_generation()
+    auth2 = store.authorize(taken2, call, expected_generation=gen2, now=105.0)
+    res_ok = gate.execute(call, taken2, authorization=auth2, now=110.0)
     assert res_ok["success"] is True
     hands.execute_action.assert_called_once_with(call, confirmed=True)
+
+    # 6. Replay of same approval + consumed authorization -> denied!
+    res_replay = gate.execute(call, taken2, authorization=auth2, now=111.0)
+    assert res_replay["success"] is False
+    assert res_replay["denied"] is True
+    assert hands.execute_action.call_count == 1
 
 
 def test_rerouted_write_speaks_saved_to_folder_instead():

@@ -54,7 +54,7 @@ class DesktopController(
 
         logger.info("Desktop Controller (Hands) online with UIA, Focus Shield, Local Vision & Recycle Bin Safety Net.")
 
-    def execute_action(self, action_string, confirmed: bool = False) -> dict:
+    def execute_action(self, action_string, confirmed: bool = False, allow_overwrite: bool = False) -> dict:
         """
         Routes an ActionCall or legacy '<ACTION>type: parameter</ACTION>' string
         through GLOBAL_ACTION_REGISTRY to the matching domain handler.
@@ -85,6 +85,8 @@ class DesktopController(
         kwargs = {}
         if "confirmed" in sig.parameters:
             kwargs["confirmed"] = confirmed
+        if "allow_overwrite" in sig.parameters:
+            kwargs["allow_overwrite"] = allow_overwrite
 
         if spec.param_name == "":
             return handler(**kwargs)

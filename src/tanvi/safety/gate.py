@@ -29,7 +29,7 @@ from tanvi.safety.verdict import Decision, TurnContext, Verdict
 from tanvi.utils.logger import get_logger
 
 if TYPE_CHECKING:
-    from tanvi.agent.approvals import PendingApproval
+    from tanvi.agent.approvals import ExecutionAuthorization, PendingApproval
 
 logger = get_logger("ActionGate")
 
@@ -67,9 +67,10 @@ def _match_high_risk_ui_keyword(text: str) -> Optional[str]:
 class ActionGate:
     """Single authoritative source of deterministic action safety rules and approval-bound dispatch."""
 
-    def __init__(self, dry_run: bool = False, hands=None):
+    def __init__(self, dry_run: bool = False, hands=None, approval_store=None):
         self.dry_run = bool(dry_run)
         self.hands = hands
+        self.approval_store = approval_store
 
     def set_dry_run(self, enabled: bool):
         self.dry_run = bool(enabled)
@@ -283,11 +284,26 @@ class ActionGate:
             call,
         )
 
+    @staticmethod
+    def _resolve_write_dest(call: ActionCall, target_hands) -> Optional[str]:
+        try:
+            if call.name == "create_word_report" and hasattr(target_hands, "_plan_word_report"):
+                doc_path, _, _ = target_hands._plan_word_report(call.param)
+                return os.path.abspath(doc_path)
+            if call.name == "write_file" and hasattr(target_hands, "_resolve_target_write_path"):
+                raw_p = (call.param or "").split("|", 1)[0].strip().strip('"').strip("'")
+                return os.path.abspath(target_hands._resolve_target_write_path(raw_p))
+        except Exception:
+            return None
+        return None
+
     def execute(
         self,
         call: ActionCall,
         approval: Optional["PendingApproval"] = None,
         *,
+        authorization: Optional["ExecutionAuthorization"] = None,
+        approval_store=None,
         hands=None,
         ctx: Optional[TurnContext] = None,
         now: Optional[float] = None,
@@ -297,9 +313,9 @@ class ActionGate:
         """
         Single authorized dispatch path for DesktopController.
         `confirmed=True` may ONLY be reached here with a matching, unexpired PendingApproval
-        whose ActionCall fingerprint matches `call.fingerprint()`.
+        AND a single-use ExecutionAuthorization issued after affirmative user confirmation.
         """
-        from tanvi.agent.approvals import PendingApproval
+        from tanvi.agent.approvals import ApprovalStore, ExecutionAuthorization, PendingApproval
 
         target_hands = hands if hands is not None else self.hands
         if target_hands is None:
@@ -389,6 +405,37 @@ class ActionGate:
         if approval.expired(post_now):
             return {"success": False, "expired": True, "rule_id": "approval.expired", "message": "That approval expired before execution, so I cancelled it."}
 
+        # Single-use authorization issued after affirmative confirmation must be present & unconsumed
+        if not isinstance(authorization, ExecutionAuthorization):
+            logger.warning(f"🛡️ ActionGate.execute rejected un-authorized approval replay/bypass for action={call.name}.")
+            return {"success": False, "denied": True, "rule_id": "fail_closed.missing_authorization", "message": "Missing affirmative execution authorization."}
+        auth_store = approval_store or self.approval_store or getattr(authorization, "_store", None)
+        if not isinstance(auth_store, ApprovalStore) or getattr(authorization, "_store", None) not in (None, auth_store):
+            logger.warning(f"🛡️ ActionGate.execute rejected unbound authorization for action={call.name}.")
+            return {"success": False, "denied": True, "rule_id": "fail_closed.missing_authorization", "message": "Execution authorization store is invalid or missing."}
+        auth_ok, auth_rule, auth_msg = auth_store.consume_authorization(authorization, approval, call, now=post_now)
+        if not auth_ok:
+            logger.warning(f"🛡️ ActionGate.execute blocked authorization failure ({auth_rule}) for action={call.name}.")
+            return {
+                "success": False,
+                "expired": auth_rule == "approval.expired",
+                "denied": auth_rule != "approval.expired",
+                "rule_id": auth_rule,
+                "message": auth_msg,
+            }
+
+        def _still_valid() -> bool:
+            if abort_check and abort_check():
+                return False
+            if self.dry_run:
+                return False
+            t_now = now_fn() if now_fn is not None else (time.monotonic() if now is None else now)
+            if approval.expired(t_now) or t_now > authorization.expires_at:
+                return False
+            if not auth_store.is_valid_generation(authorization.generation):
+                return False
+            return True
+
         if (
             approval.is_send_message
             and isinstance(approval.raw_action_type, str)
@@ -400,12 +447,27 @@ class ActionGate:
                 sig_params = inspect.signature(target_hands.confirm_whatsapp_send).parameters
             except Exception:
                 sig_params = {}
-            if approval.expected_draft and "expected_draft" in sig_params:
+            if "expected_draft" in sig_params:
                 send_kwargs["expected_draft"] = approval.expected_draft
             if approval.expected_hwnd is not None and "expected_hwnd" in sig_params:
                 send_kwargs["expected_hwnd"] = approval.expected_hwnd
             if approval.expected_control_name and "expected_control_name" in sig_params:
                 send_kwargs["expected_control_name"] = approval.expected_control_name
+            if "valid_check" in sig_params:
+                send_kwargs["valid_check"] = _still_valid
             return target_hands.confirm_whatsapp_send(**send_kwargs)
 
+        if call.name in ("write_file", "create_word_report"):
+            try:
+                exec_params = inspect.signature(target_hands.execute_action).parameters
+            except Exception:
+                exec_params = {}
+            if "allow_overwrite" in exec_params:
+                dest_path = self._resolve_write_dest(call, target_hands)
+                allow_overwrite = bool(
+                    approval.overwrite_confirmed_path
+                    and dest_path
+                    and os.path.abspath(approval.overwrite_confirmed_path) == dest_path
+                )
+                return target_hands.execute_action(call, confirmed=True, allow_overwrite=allow_overwrite)
         return target_hands.execute_action(call, confirmed=True)

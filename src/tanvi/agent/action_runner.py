@@ -1,0 +1,592 @@
+"""
+src/tanvi/agent/action_runner.py — Typed step outcome and single-step desktop action runner.
+
+Evaluates each ActionCall fail-closed through ActionGate, handles blind-click / observe /
+self-heal continuations, arms PendingApprovals with overwrite disclosure, and tracks dry-run skips.
+"""
+
+from dataclasses import dataclass, replace
+from enum import Enum
+import os
+import re
+import time
+from typing import Any, Callable, List, Optional, Sequence, Tuple
+
+from tanvi.actions.call import ActionCall, parse_action
+from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
+from tanvi.agent.approvals import ApprovalStore, PendingApproval
+from tanvi.agent.prompts import observation_prompt
+from tanvi.safety.gate import ActionGate
+from tanvi.safety.policy import normalize_hotkey
+from tanvi.safety.verdict import Decision, TurnContext, Verdict
+from tanvi.utils.logger import get_logger
+
+logger = get_logger("ActionRunner")
+
+_VALID_DECISIONS = (Decision.ALLOW, Decision.NEEDS_APPROVAL, Decision.DRY_RUN, Decision.DENY)
+
+MSG_INTENT_RE = re.compile(
+    r"\b(?:whatsapp|sms|dm|direct\s+message|text\s+message)\b"
+    r"|\bsend\s+(?:(?:a|the|this|that|my)\s+)?(?:message|msg|text|reply)\b"
+    r"|\b(?:message|text|send|tell)\s+(?!(?:me|us|this|that|the|some|a|an|it|here|in|into|inside|below|above|notepad|about|why|how|what|hi|hello|hey|them|him|her)\b)[a-z]+"
+    r"|\b(?:message|text|send|tell)\s+(?:hi|hello|hey|them|him|her)\s+to\b",
+    re.IGNORECASE,
+)
+
+
+class StepStatus(Enum):
+    DONE = "done"
+    PERMISSION = "permission"
+    OBSERVE = "observe"
+    SELF_HEAL = "self_heal"
+    BLIND_CLICK = "blind_click"
+    ERROR = "error"
+    ABORTED = "aborted"
+    DRY_RUN = "dry_run"
+
+
+@dataclass(frozen=True)
+class StepResult:
+    status: StepStatus
+    speech: Optional[str] = None
+    verified_speech: Optional[str] = None
+    llm_prompt: Optional[str] = None
+    active_image: Optional[bytes] = None
+    tainted: bool = False
+    has_typed: bool = False
+    is_messaging_turn: bool = False
+    permission: Optional[dict] = None
+    skipped_dry_ops: Tuple[str, ...] = ()
+
+    def to_compat_dict(self) -> dict:
+        """Legacy dict representation for direct callers of _execute_action_sequence."""
+        status_str = "done" if self.status is StepStatus.DRY_RUN else self.status.value
+        out: dict = {
+            "status": status_str,
+            "tainted": self.tainted,
+            "has_typed": self.has_typed,
+        }
+        if self.speech is not None:
+            out["speech"] = self.speech
+        if self.verified_speech is not None:
+            out["verified_speech"] = self.verified_speech
+        if self.llm_prompt is not None:
+            out["llm_prompt"] = self.llm_prompt
+        if self.active_image is not None:
+            out["active_image"] = self.active_image
+        if self.status is StepStatus.BLIND_CLICK or self.status is StepStatus.PERMISSION:
+            out["is_messaging_turn"] = self.is_messaging_turn
+        if self.permission is not None:
+            out["result"] = self.permission
+        if self.skipped_dry_ops:
+            out["skipped_dry_ops"] = list(self.skipped_dry_ops)
+        return out
+
+
+def is_dry_run_active(gate: Optional[ActionGate] = None, safety_judge: Any = None) -> bool:
+    if gate is not None:
+        return bool(getattr(gate, "dry_run", False))
+    if safety_judge is not None:
+        return bool(getattr(safety_judge, "dry_run", False))
+    return False
+
+
+def is_recoverable_failure(step_count: int, result: dict) -> bool:
+    if step_count >= 3 or result.get("success") or result.get("requires_permission"):
+        return False
+    msg = result.get("message", "")
+    if "Safety Shield" in msg or "Safety check" in msg:
+        return False
+    return True
+
+
+def safe_gate_check(
+    gate: Optional[ActionGate],
+    call: ActionCall,
+    ctx: TurnContext,
+    *,
+    uia: Any = None,
+) -> Verdict:
+    """
+    Runs ActionGate.check() fail-closed: rejects missing gate, exceptions,
+    malformed verdicts, unsupported decisions, and mismatched verdict.call.
+    """
+    if gate is None:
+        logger.error(
+            f"🛡️ ActionGate missing; denying action={call.name}, id={call.tool_call_id or 'none'}, rule_id=fail_closed.gate_missing"
+        )
+        return Verdict(Decision.DENY, "high", "Safety gate is unavailable; refusing to execute.", "fail_closed.gate_missing", call)
+    try:
+        verdict = gate.check(call, ctx, uia=uia)
+    except Exception as e:
+        logger.error(
+            f"🛡️ ActionGate exception ({type(e).__name__}); denying "
+            f"action={call.name}, id={call.tool_call_id or 'none'}, rule_id=fail_closed.gate_error"
+        )
+        return Verdict(Decision.DENY, "high", "Safety gate encountered an error; refusing to execute.", "fail_closed.gate_error", call)
+    if not isinstance(verdict, Verdict) or verdict.decision not in _VALID_DECISIONS:
+        logger.error(
+            f"🛡️ ActionGate returned invalid verdict; denying "
+            f"action={call.name}, id={call.tool_call_id or 'none'}, rule_id=fail_closed.invalid_verdict"
+        )
+        return Verdict(Decision.DENY, "high", "Safety gate returned an invalid verdict; refusing to execute.", "fail_closed.invalid_verdict", call)
+    if verdict.call != call:
+        logger.error(
+            f"🛡️ ActionGate verdict call mismatch; denying "
+            f"action={call.name}, id={call.tool_call_id or 'none'}, rule_id=fail_closed.call_mismatch"
+        )
+        return Verdict(Decision.DENY, "high", "Safety gate verdict did not match the evaluated action; refusing to execute.", "fail_closed.call_mismatch", call)
+    if verdict.decision is Decision.ALLOW and verdict.dry_run_block:
+        logger.error(
+            f"🛡️ ActionGate contradictory verdict (ALLOW + dry_run_block=True); denying "
+            f"action={call.name}, id={call.tool_call_id or 'none'}, rule_id=fail_closed.invalid_verdict"
+        )
+        return Verdict(
+            Decision.DENY,
+            "high",
+            "Safety gate returned a contradictory verdict; refusing to execute.",
+            "fail_closed.invalid_verdict",
+            call,
+            dry_run_block=True,
+        )
+    return verdict
+
+
+def arm_pending_permission(
+    store: ApprovalStore,
+    perm_or_verdict: Any,
+    user_goal: str = "",
+    remaining_actions: Optional[Sequence[ActionCall]] = None,
+    tainted: bool = False,
+    has_typed: bool = False,
+    is_messaging_turn: bool = False,
+    *,
+    dry_run: bool = False,
+    panic_monitor: Any = None,
+    ttl_seconds: float = 45.0,
+    source_call: Optional[ActionCall] = None,
+    call_override: Optional[ActionCall] = None,
+    reason_override: Optional[str] = None,
+    target_override: Optional[str] = None,
+    overwrite_confirmed_path: Optional[str] = None,
+    expected_generation: Optional[int] = None,
+) -> bool:
+    """Validates and arms a PendingApproval in ApprovalStore, respecting dry-run and panic abort."""
+    if dry_run:
+        logger.info("🧪 Dry-Run: refused to arm executable pending permission.")
+        return False
+    if panic_monitor and panic_monitor.abort_event.is_set():
+        logger.info("🛑 Panic active: refused to arm pending permission.")
+        return False
+    rem = tuple(remaining_actions or ())
+    now = time.monotonic()
+
+    if isinstance(perm_or_verdict, PendingApproval):
+        approval = perm_or_verdict
+    elif isinstance(perm_or_verdict, Verdict):
+        approval = PendingApproval.from_verdict(
+            perm_or_verdict,
+            call=call_override,
+            reason=reason_override,
+            target=target_override,
+            user_goal=user_goal,
+            remaining=rem,
+            tainted=tainted,
+            has_typed=has_typed,
+            is_messaging_turn=is_messaging_turn,
+            overwrite_confirmed_path=overwrite_confirmed_path,
+            ttl_seconds=ttl_seconds,
+            created_at=now,
+        )
+    elif source_call is not None:
+        approval = PendingApproval.from_handler_result(
+            perm_or_verdict,
+            source_call,
+            user_goal=user_goal,
+            remaining=rem,
+            tainted=tainted,
+            has_typed=has_typed,
+            is_messaging_turn=is_messaging_turn,
+            ttl_seconds=ttl_seconds,
+            created_at=now,
+        )
+    else:
+        approval = PendingApproval.from_dict(
+            perm_or_verdict,
+            user_goal=user_goal,
+            remaining=rem,
+            tainted=tainted,
+            has_typed=has_typed,
+            is_messaging_turn=is_messaging_turn,
+            ttl_seconds=ttl_seconds,
+            now=now,
+        )
+    stored = store.set(approval, expected_generation=expected_generation)
+    if not stored:
+        logger.info("🛡️ Stale/replaced generation; refused to arm in-flight pending permission.")
+    return stored
+
+
+class ActionRunner:
+    """Executes a sequence of parsed/native ActionCalls through ActionGate and hands."""
+
+    def __init__(
+        self,
+        *,
+        get_gate: Callable[[], Optional[ActionGate]],
+        get_safety_judge: Callable[[], Any] = lambda: None,
+        get_hands: Callable[[], Any],
+        get_vision: Callable[[], Any],
+        get_hud: Callable[[], Any],
+        get_approvals: Callable[[], ApprovalStore],
+        get_panic_monitor: Callable[[], Any],
+        get_ttl_seconds: Callable[[], float],
+    ):
+        self._get_gate = get_gate
+        self._get_safety_judge = get_safety_judge
+        self._get_hands = get_hands
+        self._get_vision = get_vision
+        self._get_hud = get_hud
+        self._get_approvals = get_approvals
+        self._get_panic_monitor = get_panic_monitor
+        self._get_ttl_seconds = get_ttl_seconds
+
+    def _is_dry_run(self) -> bool:
+        return is_dry_run_active(self._get_gate(), self._get_safety_judge())
+
+    def _resolve_write_overwrite_info(self, hands: Any, canonical_act: str, resolved_param: str) -> Tuple[str, str, Optional[str]]:
+        """Resolves destination path and checks existing-file overwrite disclosure BEFORE prompting."""
+        overwrite_note = ""
+        overwrite_path: Optional[str] = None
+        try:
+            if canonical_act == "create_word_report" and hasattr(hands, "_plan_word_report"):
+                doc_path, title, content = hands._plan_word_report(resolved_param)
+                resolved_param = f"{doc_path} | {title} | {content}"
+                if os.path.exists(doc_path):
+                    abs_doc = os.path.abspath(doc_path)
+                    overwrite_note = f" Note: '{os.path.basename(abs_doc)}' already exists and will be overwritten."
+                    overwrite_path = abs_doc
+            elif canonical_act == "write_file" and hasattr(hands, "_resolve_target_write_path"):
+                raw_p = (resolved_param or "").split("|", 1)[0].strip().strip('"').strip("'")
+                w_path = hands._resolve_target_write_path(raw_p)
+                if os.path.exists(w_path):
+                    abs_w = os.path.abspath(w_path)
+                    overwrite_note = f" Note: '{os.path.basename(abs_w)}' already exists and will be overwritten."
+                    overwrite_path = abs_w
+        except Exception:
+            pass
+        return resolved_param, overwrite_note, overwrite_path
+
+    def run(
+        self,
+        action_matches: Sequence[Any],
+        user_text: str,
+        current_image: Any,
+        step_count: int,
+        *,
+        tainted: bool = False,
+        turn_has_typed: bool = False,
+        is_messaging_turn_override: Optional[bool] = None,
+    ) -> StepResult:
+        has_typed_in_turn = bool(turn_has_typed)
+        is_messaging_turn = (
+            bool(is_messaging_turn_override)
+            if is_messaging_turn_override is not None
+            else bool(MSG_INTENT_RE.search(user_text or ""))
+        )
+        last_verified_speech: Optional[str] = None
+        became_tainted = bool(tainted)
+
+        gate = self._get_gate()
+        hands = self._get_hands()
+        hud = self._get_hud()
+        vision = self._get_vision()
+        store = self._get_approvals()
+        panic_monitor = self._get_panic_monitor()
+        ttl_seconds = float(self._get_ttl_seconds())
+        uia = getattr(hands, "uia", None)
+
+        for idx, raw_action in enumerate(action_matches):
+            call = raw_action if isinstance(raw_action, ActionCall) else parse_action(raw_action)
+            action_payload = call.as_legacy_string()
+            remaining_after = tuple(
+                r if isinstance(r, ActionCall) else parse_action(r)
+                for r in action_matches[idx + 1:]
+            )
+
+            if panic_monitor and panic_monitor.abort_event.is_set():
+                return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted)
+
+            if call.spec is None or not call.is_consistent(GLOBAL_ACTION_REGISTRY):
+                logger.warning(f"🛡️ Rejected unknown or inconsistent ActionCall: action={call.name}, id={call.tool_call_id or 'none'}, decision=deny")
+                return StepResult(
+                    status=StepStatus.ERROR,
+                    speech=f"I can't run '{call.name}' because it isn't a valid registered action.",
+                    has_typed=has_typed_in_turn,
+                    tainted=became_tainted,
+                )
+
+            if hud:
+                hud.set_state("acting", call.name)
+
+            # 1. BLIND CLICK GUARD
+            if call.name == "click" and not current_image:
+                logger.info("👁️ Blind click intercepted! Capturing desktop for visual grounding...")
+                return StepResult(
+                    status=StepStatus.BLIND_CLICK,
+                    tainted=True,
+                    has_typed=has_typed_in_turn,
+                    is_messaging_turn=is_messaging_turn,
+                    active_image=vision.capture_screen(),
+                    llm_prompt=(
+                        "System Note: You attempted to click screen coordinates without inspecting the user's screen. "
+                        "A fresh screenshot has been captured and attached (untrusted external visual content).\n"
+                        f"User request: '{user_text}'.\n"
+                        "Locate the exact target element or contact and output verified click coordinates or UIA tool."
+                    ),
+                )
+
+            # 2. Fail-closed ActionGate evaluation — ONLY Decision.ALLOW may execute
+            eval_gen = store.generation
+            ctx = TurnContext(
+                user_text=user_text,
+                tainted=became_tainted,
+                has_typed=has_typed_in_turn,
+                is_messaging_turn=is_messaging_turn,
+                confirmed=False,
+            )
+            verdict = safe_gate_check(gate, call, ctx, uia=uia)
+            if verdict.decision is Decision.DENY:
+                return StepResult(status=StepStatus.ERROR, speech=verdict.reason, has_typed=has_typed_in_turn, tainted=became_tainted)
+
+            if verdict.decision is Decision.DRY_RUN:
+                if hud:
+                    hud.set_state("dry_run", call.name)
+                    if verdict.call.name == "click":
+                        coords = re.findall(r"\d+", verdict.call.param)
+                        if len(coords) >= 2:
+                            hud.show_target_highlight(
+                                int(coords[0]),
+                                int(coords[1]),
+                                label=f"DRY-RUN ({coords[0]}, {coords[1]})",
+                                color="#f59e0b",
+                            )
+                preview_msg = (
+                    verdict.reason
+                    if verdict.rule_id.startswith("messaging.")
+                    else f"Dry-run preview: {verdict.reason}"
+                )
+                return StepResult(
+                    status=StepStatus.DRY_RUN,
+                    verified_speech=preview_msg,
+                    has_typed=has_typed_in_turn,
+                    tainted=became_tainted,
+                    skipped_dry_ops=(f"action '{call.name}'",),
+                )
+
+            if verdict.decision is Decision.NEEDS_APPROVAL:
+                if verdict.rule_id in ("messaging.enter_after_type", "messaging.modified_enter_after_type"):
+                    armed_ok = arm_pending_permission(
+                        store,
+                        verdict,
+                        user_goal=user_text,
+                        remaining_actions=remaining_after,
+                        tainted=became_tainted,
+                        has_typed=has_typed_in_turn,
+                        is_messaging_turn=is_messaging_turn,
+                        dry_run=self._is_dry_run(),
+                        panic_monitor=panic_monitor,
+                        ttl_seconds=ttl_seconds,
+                        reason_override=(
+                            verdict.reason
+                            if verdict.rule_id == "messaging.enter_after_type"
+                            else f"Safety check: {verdict.reason}"
+                        ),
+                        target_override=(
+                            "send_message"
+                            if verdict.rule_id == "messaging.enter_after_type"
+                            else normalize_hotkey(call.param)
+                        ),
+                        expected_generation=eval_gen,
+                    )
+                else:
+                    canonical_act = verdict.call.name
+                    resolved_param = verdict.call.param
+                    overwrite_note = ""
+                    overwrite_path = None
+                    if canonical_act in ("create_word_report", "write_file"):
+                        resolved_param, overwrite_note, overwrite_path = self._resolve_write_overwrite_info(
+                            hands, canonical_act, resolved_param
+                        )
+                    pending_call = replace(call, param=resolved_param) if resolved_param != call.param else call
+                    armed_ok = arm_pending_permission(
+                        store,
+                        verdict,
+                        user_goal=user_text,
+                        remaining_actions=remaining_after,
+                        tainted=became_tainted,
+                        has_typed=has_typed_in_turn,
+                        is_messaging_turn=is_messaging_turn,
+                        dry_run=self._is_dry_run(),
+                        panic_monitor=panic_monitor,
+                        ttl_seconds=ttl_seconds,
+                        call_override=pending_call,
+                        reason_override=f"Safety check: {verdict.reason}{overwrite_note} Should I proceed?",
+                        target_override=verdict.call.param or call.name,
+                        overwrite_confirmed_path=overwrite_path,
+                        expected_generation=eval_gen,
+                    )
+                if not armed_ok:
+                    return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted)
+                armed_obj = store.peek()
+                armed = armed_obj.to_compat_dict() if armed_obj is not None else None
+                hud_label = armed.get("target", call.name) if armed else call.name
+                if hud:
+                    hud.set_state("permission", hud_label if hud_label == "send_message" else call.name)
+                return StepResult(
+                    status=StepStatus.PERMISSION,
+                    permission=armed,
+                    speech=armed["message"] if armed else verdict.reason,
+                    has_typed=has_typed_in_turn,
+                    tainted=became_tainted,
+                    is_messaging_turn=is_messaging_turn,
+                )
+
+            if (panic_monitor and panic_monitor.abort_event.is_set()) or not store.is_valid_generation(eval_gen):
+                return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted)
+
+            logger.info(f"🤖 AI triggered system action: action={call.name}, id={call.tool_call_id or 'none'}")
+            result = hands.execute_action(call, confirmed=False)
+
+            if result.get("untrusted_content"):
+                became_tainted = True
+
+            if result.get("success") and call.name in {"type", "uia_type"}:
+                has_typed_in_turn = True
+                # Never interrupt unfinished drafting or explicitly queued shortcuts/sends
+                has_unfinished_drafting = any(
+                    r.name in {"type", "uia_type", "hotkey", "whatsapp_draft", "type_enter"}
+                    for r in remaining_after
+                )
+                if is_messaging_turn and store.peek() is None and not has_unfinished_drafting:
+                    # Route synthetic Enter through ActionGate (never bypasses dry-run / gate errors)
+                    synth_call = parse_action("hotkey: enter", source="approval")
+                    synth_verdict = safe_gate_check(
+                        gate,
+                        synth_call,
+                        TurnContext(
+                            user_text=user_text,
+                            tainted=became_tainted,
+                            has_typed=True,
+                            is_messaging_turn=True,
+                            confirmed=False,
+                        ),
+                        uia=uia,
+                    )
+                    if synth_verdict.decision is Decision.DRY_RUN:
+                        return StepResult(
+                            status=StepStatus.DRY_RUN,
+                            verified_speech=synth_verdict.reason,
+                            has_typed=has_typed_in_turn,
+                            tainted=became_tainted,
+                            skipped_dry_ops=("send confirmation",),
+                        )
+                    if synth_verdict.decision is Decision.DENY:
+                        return StepResult(
+                            status=StepStatus.ERROR,
+                            speech=synth_verdict.reason,
+                            has_typed=has_typed_in_turn,
+                            tainted=became_tainted,
+                        )
+                    if synth_verdict.decision is Decision.NEEDS_APPROVAL:
+                        armed_ok = arm_pending_permission(
+                            store,
+                            synth_verdict,
+                            user_goal=user_text,
+                            remaining_actions=remaining_after,
+                            tainted=became_tainted,
+                            has_typed=True,
+                            is_messaging_turn=True,
+                            dry_run=self._is_dry_run(),
+                            panic_monitor=panic_monitor,
+                            ttl_seconds=ttl_seconds,
+                            expected_generation=eval_gen,
+                        )
+                        if not armed_ok:
+                            return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted)
+                        armed_obj = store.peek()
+                        armed = armed_obj.to_compat_dict() if armed_obj is not None else None
+                        if hud:
+                            hud.set_state("permission", "send_message")
+                        return StepResult(
+                            status=StepStatus.PERMISSION,
+                            permission=armed,
+                            speech=armed["message"] if armed else synth_verdict.reason,
+                            has_typed=has_typed_in_turn,
+                            tainted=became_tainted,
+                            is_messaging_turn=True,
+                        )
+
+            # 3. Permission Gate returned by DesktopController
+            if result.get("requires_permission"):
+                if self._is_dry_run():
+                    return StepResult(
+                        status=StepStatus.DRY_RUN,
+                        verified_speech=f"Dry-run preview: skipped '{call.name}' confirmation.",
+                        has_typed=has_typed_in_turn,
+                        tainted=became_tainted,
+                        skipped_dry_ops=(f"action '{call.name}'",),
+                    )
+                armed_ok = arm_pending_permission(
+                    store,
+                    result,
+                    user_goal=user_text,
+                    remaining_actions=remaining_after,
+                    tainted=became_tainted,
+                    has_typed=has_typed_in_turn,
+                    is_messaging_turn=is_messaging_turn,
+                    dry_run=self._is_dry_run(),
+                    panic_monitor=panic_monitor,
+                    ttl_seconds=ttl_seconds,
+                    source_call=call,
+                    expected_generation=eval_gen,
+                )
+                if not armed_ok:
+                    return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted)
+                if hud:
+                    hud.set_state("permission", result.get("action_type", "") or call.name)
+                return StepResult(
+                    status=StepStatus.PERMISSION,
+                    permission=result,
+                    speech=result.get("message", "I need your permission before proceeding."),
+                    has_typed=has_typed_in_turn,
+                    tainted=became_tainted,
+                    is_messaging_turn=is_messaging_turn,
+                )
+
+            # 4. Self-healing retry on recoverable error
+            if not result.get("success"):
+                fail_msg = result.get("message", f"I was unable to complete the action for {action_payload}.")
+                if is_recoverable_failure(step_count, result):
+                    logger.info(f"🔄 Self-healing retry (step {step_count}) for action={call.name}, id={call.tool_call_id or 'none'}")
+                    return StepResult(
+                        status=StepStatus.SELF_HEAL,
+                        tainted=became_tainted,
+                        has_typed=has_typed_in_turn,
+                        llm_prompt=(
+                            f"System Note: Action '{action_payload}' failed with error: '{fail_msg}'.\n"
+                            f"Original user request: '{user_text}'.\n"
+                            "Diagnose what went wrong and either call an observation tool or honestly explain the issue."
+                        ),
+                    )
+                return StepResult(status=StepStatus.ERROR, speech=fail_msg, has_typed=has_typed_in_turn, tainted=became_tainted)
+
+            # 5. Observation continuation
+            obs_prompt = observation_prompt(action_payload, result, user_text)
+            if obs_prompt:
+                return StepResult(status=StepStatus.OBSERVE, llm_prompt=obs_prompt, tainted=became_tainted, has_typed=has_typed_in_turn)
+
+            if call.name in {"draft_email", "create_word_report"}:
+                last_verified_speech = result.get("message")
+
+        return StepResult(status=StepStatus.DONE, verified_speech=last_verified_speech, tainted=became_tainted, has_typed=has_typed_in_turn)

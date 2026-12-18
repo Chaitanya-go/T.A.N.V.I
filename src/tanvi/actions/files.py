@@ -544,8 +544,8 @@ class FilesMixin:
         description="Writes text or Word (.docx) content to a file under protected-path shield and confirmation.",
         param_description="'filepath | content'",
     )
-    def write_file(self, param: str, confirmed: bool = False) -> dict:
-        """Writes content to a file with Safety Shield protection and overwrite warning."""
+    def write_file(self, param: str, confirmed: bool = False, allow_overwrite: bool = False) -> dict:
+        """Writes content to a file with Safety Shield protection and race-safe overwrite checks."""
         parts = param.split("|", 1)
         raw_path = parts[0].strip().strip('"').strip("'")
         content = parts[1].strip() if len(parts) > 1 else ""
@@ -560,9 +560,13 @@ class FilesMixin:
                 "message": f"Safety Shield: I cannot overwrite protected project or system file '{file_basename}'.",
             }
 
-        exists_warning = " Note: this file already exists and will be overwritten." if os.path.exists(filepath) else ""
-        if not confirmed:
-            logger.info(f"🛡️ Permission Gate: Blocked write_file for '{filepath}'. Awaiting confirmation.")
+        exists_now = os.path.exists(filepath)
+        exists_warning = " Note: this file already exists and will be overwritten." if exists_now else ""
+        if not confirmed or (exists_now and not allow_overwrite):
+            if not confirmed:
+                logger.info(f"🛡️ Permission Gate: Blocked write_file (exists={exists_now}). Awaiting confirmation.")
+            else:
+                logger.info(f"🛡️ Overwrite Gate: Target appeared before write (basename={file_basename}); requesting overwrite approval.")
             return {
                 "success": False,
                 "requires_permission": True,
@@ -570,21 +574,50 @@ class FilesMixin:
                 "target": filepath,
                 "param": f"{filepath} | {content}",
                 "content": content,
-                "message": f"I need your permission before writing to '{file_basename}'.{exists_warning} Do you approve?",
+                "allow_overwrite": exists_now,
+                "allow_overwrite_path": os.path.abspath(filepath) if exists_now else None,
+                "message": (
+                    f"'{file_basename}' already exists and will be overwritten. Do you approve?"
+                    if (confirmed and exists_now)
+                    else f"I need your permission before writing to '{file_basename}'.{exists_warning} Do you approve?"
+                ),
             }
 
+        created_exclusive = False
         try:
             os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
+            if not allow_overwrite:
+                try:
+                    fd = os.open(filepath, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    os.close(fd)
+                    created_exclusive = True
+                except FileExistsError:
+                    return {
+                        "success": False,
+                        "requires_permission": True,
+                        "action_type": "write_file",
+                        "target": filepath,
+                        "param": f"{filepath} | {content}",
+                        "content": content,
+                        "allow_overwrite": True,
+                        "allow_overwrite_path": os.path.abspath(filepath),
+                        "message": f"'{file_basename}' now exists and will be overwritten. Do you approve?",
+                    }
             if filepath.lower().endswith(".docx"):
                 title = os.path.splitext(file_basename)[0].replace("_", " ")
                 self._save_docx(filepath, title, content)
             else:
                 with open(filepath, "w", encoding="utf-8") as f:
                     f.write(content)
-            logger.info(f"✍️ Wrote {len(content)} chars to: {filepath}")
+            logger.info(f"✍️ Wrote {len(content)} chars.")
             return {"success": True, "target": filepath, "message": f"Successfully created and wrote to '{file_basename}'."}
         except Exception as e:
-            logger.error(f"Error writing file '{filepath}': {e}")
+            if created_exclusive and os.path.exists(filepath):
+                try:
+                    os.unlink(filepath)
+                except OSError:
+                    pass
+            logger.error(f"Error writing file: {e}")
             return {"success": False, "message": f"Could not write file: {e}"}
 
     @action(

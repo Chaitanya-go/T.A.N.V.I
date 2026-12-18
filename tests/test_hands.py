@@ -210,6 +210,7 @@ class TestHandsModule(unittest.TestCase):
 
     def test_15_whatsapp_draft_safety(self):
         """Verify whatsapp_draft verifies recipient via UIA, drafts without blind-clicking, and requires confirmation."""
+        from types import SimpleNamespace
         from unittest.mock import MagicMock
         orig_open = self.hands.open_application
         orig_uia = self.hands.uia
@@ -222,10 +223,14 @@ class TestHandsModule(unittest.TestCase):
         mock_uia = MagicMock()
         mock_uia.is_available.return_value = True
         mock_uia.find_window_handle.return_value = 1234
+        draft_box_el = SimpleNamespace(
+            CurrentHasKeyboardFocus=True,
+            GetCurrentPattern=lambda _pid: SimpleNamespace(CurrentValue="Hey, are you free?"),
+        )
         mock_uia.find_first_control.return_value = {
             "name": "Type a message to Alex",
             "center": (900, 820),
-            "element": None,
+            "element": draft_box_el,
         }
         self.hands.uia = mock_uia
         try:
@@ -239,7 +244,10 @@ class TestHandsModule(unittest.TestCase):
             self.assertIn("drafted", res["message"])
 
             # Send happens ONLY via confirm_whatsapp_send after explicit send confirmation
-            res_conf = self.hands.confirm_whatsapp_send(expected_recipient="Alex")
+            res_conf = self.hands.confirm_whatsapp_send(
+                expected_recipient="Alex",
+                expected_draft="Hey, are you free?",
+            )
             self.assertTrue(res_conf["success"])
             self.assertIn("Sent", res_conf["message"])
         finally:

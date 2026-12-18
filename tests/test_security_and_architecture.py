@@ -265,7 +265,7 @@ class TestSecurityFixes(unittest.TestCase):
         hands._press_key.reset_mock()
         hands.get_active_window = lambda: {"success": True, "active_title": "Untitled - Notepad"}
         hands._bring_window_to_foreground = lambda t: 999
-        res_wrong_win = hands.confirm_whatsapp_send(expected_recipient="Alex")
+        res_wrong_win = hands.confirm_whatsapp_send(expected_recipient="Alex", expected_draft="Hello")
         self.assertFalse(res_wrong_win["success"])
         self.assertIn("not WhatsApp", res_wrong_win["message"])
         hands._press_key.assert_not_called()
@@ -274,7 +274,7 @@ class TestSecurityFixes(unittest.TestCase):
         hands._press_key.reset_mock()
         hands.get_active_window = lambda: {"success": True, "active_title": "WhatsApp"}
         mock_uia.is_available.return_value = False
-        res_no_uia = hands.confirm_whatsapp_send(expected_recipient="Alex")
+        res_no_uia = hands.confirm_whatsapp_send(expected_recipient="Alex", expected_draft="Hello")
         self.assertFalse(res_no_uia["success"])
         self.assertIn("UI Automation", res_no_uia["message"])
         hands._press_key.assert_not_called()
@@ -743,13 +743,18 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         hands.press_hotkey = MagicMock()
         hands._press_key = MagicMock()
         hands.type_text = MagicMock(return_value={"success": True, "message": "Typed"})
+        from types import SimpleNamespace
         hands.uia = MagicMock()
         hands.uia.is_available.return_value = True
         hands.uia.find_window_handle.return_value = 101
+        focused_el = SimpleNamespace(
+            CurrentHasKeyboardFocus=True,
+            GetCurrentPattern=lambda _pid: SimpleNamespace(CurrentValue="PDF summary"),
+        )
         hands.uia.find_first_control.return_value = {
             "name": "Type a message to Alex Shah",
             "center": (900, 820),
-            "element": None,
+            "element": focused_el,
         }
         orch.hands = hands
 

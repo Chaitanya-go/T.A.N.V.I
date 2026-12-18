@@ -2,8 +2,9 @@
 src/tanvi/agent/approvals.py — Immutable PendingApproval and thread-safe single-slot ApprovalStore.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import os
+import secrets
 import threading
 import time
 from typing import Any, Callable, Optional, Tuple
@@ -15,6 +16,46 @@ from tanvi.safety.verdict import Decision, Verdict
 from tanvi.utils.logger import get_logger
 
 logger = get_logger("ApprovalStore")
+
+
+def _decompose_write_param(action_name: str, param: str) -> Tuple[str, str, str]:
+    """Extracts (basename, title, content) using the same delimiter rules as write_file/create_word_report."""
+    raw = param or ""
+    if action_name == "write_file":
+        head, sep, tail = raw.partition("|")
+        b_name = os.path.basename(head.strip().strip('"').strip("'"))
+        content = tail.lstrip() if sep else ""
+        return b_name, "", content
+
+    stripped = raw.strip()
+    if "|" in stripped:
+        head, _, tail = stripped.partition("|")
+        head_clean = head.strip().strip('"').strip("'")
+        if head_clean.lower().endswith(".docx"):
+            b_name = os.path.basename(head_clean)
+            if "|" in tail:
+                t_part, _, body = tail.partition("|")
+                title = t_part.strip() or os.path.splitext(b_name)[0]
+                return b_name, title, body.strip()
+            return b_name, os.path.splitext(b_name)[0], tail.strip()
+        safe = "".join(c if c.isalnum() or c in " -_" else "_" for c in head_clean).strip()[:50] or "Report"
+        return f"{safe}.docx", head_clean or "Report", tail.strip()
+
+    title = stripped or "Report"
+    safe = "".join(c if c.isalnum() or c in " -_" else "_" for c in title).strip()[:50] or "Report"
+    return f"{safe}.docx", title, stripped
+
+
+def _validate_write_param_amendment(orig_call: ActionCall, new_call: ActionCall) -> None:
+    """Rejects write parameter overrides unless they only resolve/reroute the directory while keeping file/title/content identical."""
+    if new_call.param == orig_call.param:
+        return
+    if orig_call.name not in ("write_file", "create_word_report"):
+        raise ValueError("Parameter amendments are restricted to write destination resolution.")
+    orig_parts = _decompose_write_param(orig_call.name, orig_call.param)
+    new_parts = _decompose_write_param(orig_call.name, new_call.param)
+    if not orig_parts[0] or new_parts != orig_parts:
+        raise ValueError("Write approval amendment must preserve exact filename, title, and content.")
 
 
 def _extract_legacy_call(
@@ -84,23 +125,26 @@ class PendingApproval:
         return True
 
     def amend_destination(self, folder: str) -> "PendingApproval":
-        """Re-routes a write action strictly to Downloads or Desktop, keeping basename and content."""
+        """Re-routes a write action strictly to Downloads or Desktop, keeping basename, title, and content."""
         if self.call is None or self.call.name not in ("write_file", "create_word_report"):
             raise ValueError("Destination amendment is restricted to write_file and create_word_report.")
         if folder not in ("Downloads", "Desktop"):
             raise ValueError(f"Unsupported reroute folder: {folder!r}")
-        parts = self.call.param.split("|", 1)
-        b_name = os.path.basename(parts[0].strip().strip('"').strip("'"))
+        b_name, title, content = _decompose_write_param(self.call.name, self.call.param)
         if not b_name or b_name in (".", ".."):
             raise ValueError("Invalid filename for rerouted destination.")
-        content = parts[1].lstrip() if len(parts) > 1 else ""
         new_path = os.path.abspath(os.path.join(os.path.expanduser(f"~/{folder}"), b_name))
-        new_param = f"{new_path} | {content}"
+        new_param = (
+            f"{new_path} | {title} | {content}"
+            if self.call.name == "create_word_report"
+            else f"{new_path} | {content}"
+        )
         new_call = replace(self.call, param=new_param)
         return replace(
             self,
             call=new_call,
             target=new_path,
+            overwrite_confirmed_path=None,
             raw_action_type=new_call.name,
             raw_param=new_param,
         )
@@ -118,6 +162,7 @@ class PendingApproval:
         tainted: bool = False,
         has_typed: bool = False,
         is_messaging_turn: bool = False,
+        overwrite_confirmed_path: Optional[str] = None,
         ttl_seconds: float = 45.0,
         created_at: Optional[float] = None,
     ) -> "PendingApproval":
@@ -136,10 +181,11 @@ class PendingApproval:
                 or call.tool_call_id != verdict.call.tool_call_id
             ):
                 raise ValueError("Approved ActionCall override must preserve verdict action identity and tool_call_id.")
-            if call.param != verdict.call.param and verdict.call.name not in ("write_file", "create_word_report"):
-                raise ValueError("Parameter amendments are restricted to write destination resolution.")
+            _validate_write_param_amendment(verdict.call, call)
         resolved_call = call if call is not None else verdict.call
         is_send = verdict.rule_id == "messaging.enter_after_type"
+        if is_send and (resolved_call.name != "hotkey" or normalize_hotkey(resolved_call.param) != "enter"):
+            raise ValueError("messaging.enter_after_type verdict must bind to hotkey: enter.")
         return cls(
             call=resolved_call,
             reason=reason if reason is not None else verdict.reason,
@@ -152,6 +198,7 @@ class PendingApproval:
             kind="send_message" if is_send else "action",
             has_typed=bool(has_typed),
             is_messaging_turn=bool(is_messaging_turn),
+            overwrite_confirmed_path=os.path.abspath(overwrite_confirmed_path) if overwrite_confirmed_path else None,
             target="send_message" if is_send else (target if target is not None else (resolved_call.param or resolved_call.name)),
             raw_action_type="hotkey" if is_send else resolved_call.name,
             raw_param="enter" if is_send else resolved_call.param,
@@ -188,6 +235,7 @@ class PendingApproval:
                     bound = replace(call, param=raw_param)
                 else:
                     bound = call
+        overwrite_raw = result.get("overwrite_confirmed_path") or result.get("allow_overwrite_path")
         return cls(
             call=bound,
             reason=str(result.get("message") or "I need your permission before proceeding."),
@@ -204,7 +252,7 @@ class PendingApproval:
             expected_control_name=str(result.get("expected_control_name") or ""),
             has_typed=bool(has_typed),
             is_messaging_turn=bool(is_messaging_turn),
-            overwrite_confirmed_path=result.get("overwrite_confirmed_path"),
+            overwrite_confirmed_path=os.path.abspath(overwrite_raw) if overwrite_raw else None,
             target=str(result.get("target") or (bound.param if bound else "")),
             raw_action_type=raw_type,
             raw_param=raw_param,
@@ -266,7 +314,11 @@ class PendingApproval:
             expected_control_name=str(perm_dict.get("expected_control_name") or ""),
             has_typed=bool(has_typed),
             is_messaging_turn=bool(is_messaging_turn),
-            overwrite_confirmed_path=perm_dict.get("overwrite_confirmed_path"),
+            overwrite_confirmed_path=(
+                os.path.abspath(perm_dict.get("overwrite_confirmed_path") or perm_dict.get("allow_overwrite_path"))
+                if (perm_dict.get("overwrite_confirmed_path") or perm_dict.get("allow_overwrite_path"))
+                else None
+            ),
             target=str(perm_dict.get("target") or ""),
             raw_action_type=raw_act,
             raw_param=raw_param,
@@ -295,6 +347,17 @@ class PendingApproval:
         }
 
 
+@dataclass(frozen=True)
+class ExecutionAuthorization:
+    """Single-use token issued by ApprovalStore after affirmative user confirmation."""
+    token: str
+    generation: int
+    call_fingerprint: str
+    expires_at: float
+    rule_id: str
+    _store: Optional[Any] = field(default=None, repr=False, compare=False)
+
+
 class ApprovalStore:
     """Thread-safe single-slot holder for PendingApproval with monotonic invalidation generation."""
 
@@ -302,6 +365,7 @@ class ApprovalStore:
         self._lock = threading.Lock()
         self._current: Optional[PendingApproval] = None
         self._generation: int = 0
+        self._active_auth: Optional[ExecutionAuthorization] = None
 
     @property
     def generation(self) -> int:
@@ -320,7 +384,79 @@ class ApprovalStore:
                 return False
             self._generation += 1
             self._current = approval
+            self._active_auth = None
             return True
+
+    def authorize(
+        self,
+        approval: PendingApproval,
+        call: ActionCall,
+        *,
+        expected_generation: Optional[int] = None,
+        now: Optional[float] = None,
+    ) -> Optional[ExecutionAuthorization]:
+        """Issues a single-use ExecutionAuthorization bound to generation, fingerprint, and expiry."""
+        if not isinstance(approval, PendingApproval) or not isinstance(call, ActionCall):
+            return None
+        if not call.is_consistent(GLOBAL_ACTION_REGISTRY) or call.spec is None:
+            return None
+        if approval.call is not None:
+            if (
+                not isinstance(approval.call, ActionCall)
+                or approval.call.fingerprint() != call.fingerprint()
+                or approval.call.name != call.name
+                or approval.call.tool_call_id != call.tool_call_id
+            ):
+                return None
+        elif not (approval.is_send_message and call.name == "hotkey" and normalize_hotkey(call.param) == "enter"):
+            return None
+
+        with self._lock:
+            if expected_generation is not None and self._generation != expected_generation:
+                return None
+            cur_now = time.monotonic() if now is None else float(now)
+            if approval.expired(cur_now):
+                return None
+            auth = ExecutionAuthorization(
+                token=secrets.token_hex(16),
+                generation=self._generation,
+                call_fingerprint=call.fingerprint(),
+                expires_at=approval.created_at + approval.ttl_seconds,
+                rule_id=approval.rule_id,
+                _store=self,
+            )
+            self._active_auth = auth
+            return auth
+
+    def consume_authorization(
+        self,
+        auth: Optional[ExecutionAuthorization],
+        approval: PendingApproval,
+        call: ActionCall,
+        *,
+        now: Optional[float] = None,
+    ) -> Tuple[bool, str, str]:
+        """Atomically verifies and consumes a single-use ExecutionAuthorization before dispatch."""
+        if not isinstance(auth, ExecutionAuthorization):
+            return False, "fail_closed.missing_authorization", "Missing affirmative execution authorization."
+        if not isinstance(call, ActionCall) or not isinstance(approval, PendingApproval):
+            return False, "fail_closed.approval_mismatch", "Invalid approval or action call."
+
+        with self._lock:
+            active = self._active_auth
+            if active is None or active.token != auth.token:
+                return False, "fail_closed.authorization_replay", "That approval was already consumed or cleared."
+            if auth.generation != self._generation or active.generation != self._generation:
+                self._active_auth = None
+                return False, "fail_closed.stale_generation", "Approval was invalidated before execution."
+            if auth.call_fingerprint != call.fingerprint():
+                return False, "fail_closed.approval_mismatch", "Execution authorization does not match this action."
+            cur_now = time.monotonic() if now is None else float(now)
+            if approval.expired(cur_now) or cur_now > auth.expires_at:
+                self._active_auth = None
+                return False, "approval.expired", "That approval expired before execution, so I cancelled it."
+            self._active_auth = None
+            return True, "allow.authorized", ""
 
     def peek(self) -> Optional[PendingApproval]:
         with self._lock:
@@ -347,8 +483,9 @@ class ApprovalStore:
 
     def clear(self, reason: str = "") -> None:
         with self._lock:
-            had = self._current is not None
+            had = self._current is not None or self._active_auth is not None
             self._current = None
+            self._active_auth = None
             self._generation += 1
         if had and reason:
             logger.info(f"🛡️ Cleared pending approval: reason={reason}")
