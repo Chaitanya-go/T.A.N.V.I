@@ -628,7 +628,7 @@ class TanviOrchestrator:
             if result.get("untrusted_content"):
                 became_tainted = True
 
-            if act_head_lower in ("type", "type_text", "write_text", "input_text", "uia_type", "type_ui", "ui_type", "set_ui_text"):
+            if result.get("success") and act_head_lower in ("type", "type_text", "write_text", "input_text", "uia_type", "type_ui", "ui_type", "set_ui_text"):
                 has_typed_in_turn = True
                 if is_messaging_turn and not self.pending_permission:
                     self._set_pending_permission(
@@ -747,6 +747,7 @@ class TanviOrchestrator:
         final_speech = ""
         actions_trace: List[str] = []
         interrupted_flag = False
+        completed_cleanly = False
         use_native_tools = getattr(self, "native_tools_enabled", False) and self._llm_supports_tools_kwarg()
         tool_schemas = self._get_tool_schemas() if use_native_tools else None
 
@@ -843,6 +844,7 @@ class TanviOrchestrator:
                         logger.warning(f"⚠️ Action failed: '{final_speech}'")
                     if on_sentence and final_speech:
                         on_sentence(final_speech)
+                    completed_cleanly = True
                     break
 
                 final_speech = outcome.get("verified_speech") or clean_for_speech(full_response)
@@ -851,6 +853,7 @@ class TanviOrchestrator:
                         on_sentence(outcome["verified_speech"])
                     else:
                         speech.flush()
+                completed_cleanly = True
                 break
 
             if search_query:
@@ -907,10 +910,16 @@ class TanviOrchestrator:
                 elif saved_any_mem and not final_speech:
                     final_speech = "Got it, I'll remember that."
                     on_sentence(final_speech)
+            completed_cleanly = True
             break
 
         self._cleanup_history()
-        return {"status": "complete", "speech": final_speech, "steps": step_count, "actions": actions_trace, "interrupted": interrupted_flag}
+        status = "complete" if completed_cleanly else "incomplete"
+        if not completed_cleanly and not final_speech:
+            final_speech = "I reached my step limit before finishing that task."
+            if on_sentence:
+                on_sentence(final_speech)
+        return {"status": status, "speech": final_speech, "steps": step_count, "actions": actions_trace, "interrupted": interrupted_flag}
 
     def process_text_turn(self, user_text: str, max_steps: int = 6) -> dict:
         """

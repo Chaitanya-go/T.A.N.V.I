@@ -788,6 +788,55 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         orch.memory.forget_memory.assert_not_called()
         self.assertIsNone(orch.pending_permission)
 
+    def test_word_report_verifies_open_overwrite_and_orchestrator_checks_typing_and_step_limit(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            doc_path = os.path.join(tmpdir, "Summary.docx")
+            hands = DesktopController(uia=MagicMock(is_available=lambda: False))
+            hands.open_file = lambda p: {"success": False, "message": "Word missing"}
+
+            # 1. Word creation succeeds, open_file fails -> message must NOT falsely say "and opened it in Word"
+            res = hands.execute_action(f"create_word_report: {doc_path} | Summary | Body text")
+            self.assertTrue(res["success"])
+            self.assertFalse(res.get("opened"))
+            self.assertNotIn("opened it in Word", res["message"])
+            self.assertIn("couldn't open", res["message"].lower())
+
+            # 2. Existing Word file must ask permission before overwriting
+            res_dup = hands.execute_action(f"create_word_report: {doc_path} | Summary | New text", confirmed=False)
+            self.assertFalse(res_dup["success"])
+            self.assertTrue(res_dup.get("requires_permission"))
+
+        # 3. Failed type_text during messaging turn must NOT arm send_message permission
+        orch = _make_orchestrator()
+        orch.hands = MagicMock()
+        orch.hands.execute_action.return_value = {"success": False, "message": "Typing blocked"}
+        orch.llm = MagicMock()
+        orch.llm.system_prompt = "sys"
+        orch.llm.history = [{"role": "system", "content": "sys"}]
+        orch.llm.last_tool_calls = []
+        orch.llm.chat_stream.side_effect = [
+            iter(["<ACTION>type_text: hello</ACTION>"]),
+            iter(["Could not type."]),
+        ]
+        orch.process_text_turn("message Alex hello", max_steps=2)
+        self.assertIsNone(orch.pending_permission)
+
+        # 4. Hitting max_steps without finishing returns status='incomplete', not 'complete'
+        orch2 = _make_orchestrator()
+        orch2.web_searcher = MagicMock()
+        orch2.web_searcher.search.return_value = "snippet"
+        orch2.llm = MagicMock()
+        orch2.llm.system_prompt = "sys"
+        orch2.llm.history = [{"role": "system", "content": "sys"}]
+        orch2.llm.last_tool_calls = []
+        orch2.llm.chat_stream.side_effect = [
+            iter(["<SEARCH>q1</SEARCH>"]),
+            iter(["<SEARCH>q2</SEARCH>"]),
+        ]
+        res_limit = orch2.process_text_turn("keep searching", max_steps=2)
+        self.assertEqual(res_limit["status"], "incomplete")
+        self.assertIn("step limit", res_limit["speech"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()

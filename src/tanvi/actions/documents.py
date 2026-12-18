@@ -53,7 +53,7 @@ class DocumentsMixin:
         description="Creates a formatted Microsoft Word (.docx) report and opens it.",
         param_description="'topic_or_path | title | content' or 'title | content'",
     )
-    def create_word_report(self, param: str) -> dict:
+    def create_word_report(self, param: str, confirmed: bool = False) -> dict:
         """Creates a formatted Microsoft Word document (.docx) and opens it in Word."""
         parts = [p.strip() for p in param.split("|")]
         if len(parts) >= 3 and parts[0].lower().endswith(".docx"):
@@ -80,16 +80,35 @@ class DocumentsMixin:
                 "message": f"Safety Shield: Cannot overwrite protected path '{os.path.basename(doc_path)}'.",
             }
 
+        if os.path.exists(doc_path) and not confirmed:
+            return {
+                "success": False,
+                "requires_permission": True,
+                "action_type": "create_word_report",
+                "target": doc_path,
+                "param": f"{doc_path} | {title} | {content}",
+                "message": f"'{os.path.basename(doc_path)}' already exists and will be overwritten. Do you approve?",
+            }
+
         try:
             self._save_docx(doc_path, title, content)
             if not os.path.exists(doc_path) or os.path.getsize(doc_path) < 1000:
                 return {"success": False, "message": "Generated Word document failed size verification."}
 
             logger.info(f"📄 Created Word document: {doc_path} ({os.path.getsize(doc_path)} bytes)")
-            self.open_file(doc_path)
+            open_res = self.open_file(doc_path)
+            if isinstance(open_res, dict) and open_res.get("success") is False:
+                open_err = open_res.get("message", "Could not launch Word.")
+                return {
+                    "success": True,
+                    "target": doc_path,
+                    "opened": False,
+                    "message": f"Created '{os.path.basename(doc_path)}', but couldn't open it automatically: {open_err}",
+                }
             return {
                 "success": True,
                 "target": doc_path,
+                "opened": True,
                 "message": f"Created '{os.path.basename(doc_path)}' and opened it in Word.",
             }
         except Exception as e:
