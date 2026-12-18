@@ -29,7 +29,7 @@ from tanvi.perception.vision import ScreenVision
 from tanvi.safety.gate import ActionGate
 from tanvi.safety.judge import SafetyJudge
 from tanvi.safety.policy import is_protected_path, normalize_hotkey
-from tanvi.safety.verdict import Decision, TurnContext
+from tanvi.safety.verdict import Decision, TurnContext, Verdict
 from tanvi.ui.hud import TanviHUD
 from tanvi.utils.config import load_config
 from tanvi.utils.logger import get_logger
@@ -42,9 +42,12 @@ logger = get_logger("Orchestrator")
 _MSG_INTENT_RE = re.compile(
     r"\b(?:whatsapp|sms|dm|direct\s+message|text\s+message)\b"
     r"|\bsend\s+(?:(?:a|the|this|that|my)\s+)?(?:message|msg|text|reply)\b"
-    r"|\b(?:message|text|send|tell)\s+(?!(?:me|us|this|that|the|some|a|an|it|here|in|into|inside|below|above|notepad|about|why|how|what)\b)[a-z]+",
+    r"|\b(?:message|text|send|tell)\s+(?!(?:me|us|this|that|the|some|a|an|it|here|in|into|inside|below|above|notepad|about|why|how|what|hi|hello|hey|them|him|her)\b)[a-z]+"
+    r"|\b(?:message|text|send|tell)\s+(?:hi|hello|hey|them|him|her)\s+to\b",
     re.IGNORECASE,
 )
+
+_VALID_DECISIONS = (Decision.ALLOW, Decision.NEEDS_APPROVAL, Decision.DRY_RUN, Decision.DENY)
 
 
 class TanviOrchestrator:
@@ -163,6 +166,60 @@ class TanviOrchestrator:
         self.pending_user_goal = ""
         self.pending_remaining_actions = []
         self.pending_tainted = False
+        self.pending_has_typed = False
+        self.pending_is_messaging_turn = False
+
+    def _get_gate(self) -> Optional[ActionGate]:
+        """Returns the single authoritative ActionGate, or None if missing/disabled (fail closed)."""
+        if "action_gate" in self.__dict__ and self.action_gate is None:
+            return None
+        judge = getattr(self, "safety_judge", None)
+        judge_gate = getattr(judge, "_gate", None)
+        if isinstance(judge_gate, ActionGate):
+            return judge_gate
+        gate = getattr(self, "action_gate", None)
+        if isinstance(gate, ActionGate):
+            return gate
+        return None
+
+    def _is_dry_run(self) -> bool:
+        gate = self._get_gate()
+        if gate is not None:
+            return bool(gate.dry_run)
+        judge = getattr(self, "safety_judge", None)
+        return bool(getattr(judge, "dry_run", False))
+
+    def _safe_gate_check(self, call: ActionCall, ctx: TurnContext) -> Verdict:
+        """
+        Runs ActionGate.check() fail-closed: rejects missing gate, exceptions,
+        malformed verdicts, unsupported decisions, and mismatched verdict.call.
+        """
+        gate = self._get_gate()
+        if gate is None:
+            logger.error(f"🛡️ ActionGate missing; denying action={call.name}, id={call.tool_call_id or 'none'}, rule_id=fail_closed.gate_missing")
+            return Verdict(Decision.DENY, "high", "Safety gate is unavailable; refusing to execute.", "fail_closed.gate_missing", call)
+        uia = getattr(getattr(self, "hands", None), "uia", None)
+        try:
+            verdict = gate.check(call, ctx, uia=uia)
+        except Exception as e:
+            logger.error(
+                f"🛡️ ActionGate exception ({type(e).__name__}); denying "
+                f"action={call.name}, id={call.tool_call_id or 'none'}, rule_id=fail_closed.gate_error"
+            )
+            return Verdict(Decision.DENY, "high", "Safety gate encountered an error; refusing to execute.", "fail_closed.gate_error", call)
+        if not isinstance(verdict, Verdict) or verdict.decision not in _VALID_DECISIONS:
+            logger.error(
+                f"🛡️ ActionGate returned invalid verdict; denying "
+                f"action={call.name}, id={call.tool_call_id or 'none'}, rule_id=fail_closed.invalid_verdict"
+            )
+            return Verdict(Decision.DENY, "high", "Safety gate returned an invalid verdict; refusing to execute.", "fail_closed.invalid_verdict", call)
+        if verdict.call != call:
+            logger.error(
+                f"🛡️ ActionGate verdict call mismatch; denying "
+                f"action={call.name}, id={call.tool_call_id or 'none'}, rule_id=fail_closed.call_mismatch"
+            )
+            return Verdict(Decision.DENY, "high", "Safety gate verdict did not match the evaluated action; refusing to execute.", "fail_closed.call_mismatch", call)
+        return verdict
 
     def _on_panic(self):
         """Hardware Double-Esc panic handler: abort speech & active actions."""
@@ -214,13 +271,20 @@ class TanviOrchestrator:
         user_goal: str = "",
         remaining_actions: Optional[List[ActionCall]] = None,
         tainted: bool = False,
+        has_typed: bool = False,
+        is_messaging_turn: bool = False,
     ):
+        if self._is_dry_run():
+            logger.info("🧪 Dry-Run: refused to arm executable pending permission.")
+            return
         perm = dict(perm_dict)
         perm.setdefault("created_at", time.monotonic())
         self.pending_permission = perm
         self.pending_user_goal = user_goal
         self.pending_remaining_actions = list(remaining_actions or [])
         self.pending_tainted = bool(tainted)
+        self.pending_has_typed = bool(has_typed)
+        self.pending_is_messaging_turn = bool(is_messaging_turn)
 
     def _check_permission_response(self, text: str, pending_action_type: str = "") -> Optional[str]:
         return classify_confirmation(text, pending_action_type)
@@ -279,36 +343,55 @@ class TanviOrchestrator:
             user_goal = getattr(self, "pending_user_goal", "") or ""
             remaining = list(getattr(self, "pending_remaining_actions", []) or [])
             perm_tainted = bool(getattr(self, "pending_tainted", False))
+            perm_has_typed = bool(getattr(self, "pending_has_typed", False))
+            perm_is_messaging = bool(getattr(self, "pending_is_messaging_turn", False))
             self._clear_pending_permission()
             raw_act_type = perm.get("action_type")
             raw_param = perm.get("param", "")
-            judge = getattr(self, "safety_judge", None)
 
             if self._is_send_message_approval(perm):
                 act_type = raw_act_type.lower()
-                logger.info(f"🛡️ User GRANTED permission for {act_type} on 'send_message'")
-                if judge and judge.dry_run:
+                send_call = parse_action("hotkey: enter", source="approval")
+                send_verdict = self._safe_gate_check(
+                    send_call,
+                    TurnContext(
+                        user_text=user_goal or user_text,
+                        tainted=perm_tainted,
+                        has_typed=perm_has_typed,
+                        is_messaging_turn=perm_is_messaging,
+                        confirmed=True,
+                    ),
+                )
+                if send_verdict.decision is Decision.DRY_RUN:
                     hud = getattr(self, "hud", None)
                     if hud:
                         hud.set_state("dry_run", "send_message")
                     say("Dry-run active: previewed 'send_message' without mutating desktop.")
                     return True
+                if send_verdict.decision is not Decision.ALLOW:
+                    say(send_verdict.reason)
+                    return True
+
+                logger.info(f"🛡️ User GRANTED permission for {act_type} on 'send_message' (decision=granted)")
                 expected_recip = perm.get("expected_recipient", "")
                 expected_draft = perm.get("expected_draft", "")
+                expected_hwnd = perm.get("expected_hwnd")
+                expected_control_name = perm.get("expected_control_name", "")
                 if act_type == "whatsapp_draft" and hasattr(self.hands, "confirm_whatsapp_send"):
-                    if expected_draft:
-                        try:
-                            accepts_draft = "expected_draft" in inspect.signature(self.hands.confirm_whatsapp_send).parameters
-                        except Exception:
-                            accepts_draft = False
-                        if accepts_draft:
-                            res = self.hands.confirm_whatsapp_send(expected_recipient=expected_recip, expected_draft=expected_draft)
-                        else:
-                            res = self.hands.confirm_whatsapp_send(expected_recipient=expected_recip)
-                    else:
-                        res = self.hands.confirm_whatsapp_send(expected_recipient=expected_recip)
+                    send_kwargs = {"expected_recipient": expected_recip}
+                    try:
+                        sig_params = inspect.signature(self.hands.confirm_whatsapp_send).parameters
+                    except Exception:
+                        sig_params = {}
+                    if expected_draft and "expected_draft" in sig_params:
+                        send_kwargs["expected_draft"] = expected_draft
+                    if expected_hwnd is not None and "expected_hwnd" in sig_params:
+                        send_kwargs["expected_hwnd"] = expected_hwnd
+                    if expected_control_name and "expected_control_name" in sig_params:
+                        send_kwargs["expected_control_name"] = expected_control_name
+                    res = self.hands.confirm_whatsapp_send(**send_kwargs)
                 else:
-                    res = self.hands.execute_action(parse_action("hotkey: enter", source="approval"), confirmed=True)
+                    res = self.hands.execute_action(send_call, confirmed=True)
                 reply = res.get("message", "Sent! Message has been sent.")
                 say(reply)
                 return True
@@ -380,7 +463,13 @@ class TanviOrchestrator:
                         return True
                     new_param = f"{new_path} | {content}"
                     rerouted_call = replace(approved_call, param=new_param)
-                    if os.path.exists(new_path):
+                    if os.path.exists(new_path) and perm.get("overwrite_confirmed_path") != new_path:
+                        if self._is_dry_run():
+                            hud = getattr(self, "hud", None)
+                            if hud:
+                                hud.set_state("dry_run", b_name)
+                            say(f"Dry-run active: previewed overwrite of '{b_name}' in {reroute_folder} without mutating desktop.")
+                            return True
                         logger.info(
                             f"🛡️ Rerouted destination exists for {approved_call.name}; "
                             f"id={approved_call.tool_call_id or 'none'}, decision=reconfirm_overwrite"
@@ -392,6 +481,8 @@ class TanviOrchestrator:
                             "target": new_path,
                             "param": new_param,
                             "call": rerouted_call,
+                            "overwrite_confirmed_path": new_path,
+                            "rule_id": "overwrite.rerouted_destination",
                             "message": f"'{b_name}' already exists in {reroute_folder} and will be overwritten. Do you approve?",
                         }
                         self._set_pending_permission(
@@ -399,6 +490,8 @@ class TanviOrchestrator:
                             user_goal=user_goal or user_text,
                             remaining_actions=remaining,
                             tainted=perm_tainted,
+                            has_typed=perm_has_typed,
+                            is_messaging_turn=perm_is_messaging,
                         )
                         hud = getattr(self, "hud", None)
                         if hud:
@@ -408,16 +501,35 @@ class TanviOrchestrator:
                     approved_call = rerouted_call
                     logger.info(f"📂 Re-routed write action={approved_call.name} to {reroute_folder} (id={approved_call.tool_call_id or 'none'}).")
 
+            # Revalidate approved action through the authoritative ActionGate before execution
+            recheck = self._safe_gate_check(
+                approved_call,
+                TurnContext(
+                    user_text=user_goal or user_text,
+                    tainted=perm_tainted,
+                    has_typed=perm_has_typed,
+                    is_messaging_turn=perm_is_messaging,
+                    confirmed=True,
+                ),
+            )
+            if recheck.decision is Decision.DRY_RUN:
+                hud = getattr(self, "hud", None)
+                if hud:
+                    hud.set_state("dry_run", approved_call.name)
+                say(f"Dry-run active: previewed '{approved_call.name}' without mutating desktop.")
+                return True
+            if recheck.decision is not Decision.ALLOW:
+                logger.warning(
+                    f"🛡️ Revalidation blocked approved action: action={approved_call.name}, "
+                    f"rule_id={recheck.rule_id}, decision={recheck.decision.value}"
+                )
+                say(recheck.reason)
+                return True
+
             logger.info(
                 f"🛡️ User GRANTED permission: action={approved_call.name}, "
                 f"id={approved_call.tool_call_id or 'none'}, decision=granted"
             )
-            if judge and judge.dry_run and not approved_call.spec.read_only:
-                hud = getattr(self, "hud", None)
-                if hud:
-                    hud.set_state("dry_run", perm.get("target") or approved_call.name)
-                say(f"Dry-run active: previewed '{perm.get('target') or approved_call.name}' without mutating desktop.")
-                return True
 
             res = self.hands.execute_action(approved_call, confirmed=True)
             if res.get("requires_permission"):
@@ -426,10 +538,12 @@ class TanviOrchestrator:
                     user_goal=user_goal or user_text,
                     remaining_actions=remaining,
                     tainted=perm_tainted or bool(res.get("untrusted_content")),
+                    has_typed=perm_has_typed or (approved_call.name in {"type", "uia_type"}),
+                    is_messaging_turn=perm_is_messaging,
                 )
                 hud = getattr(self, "hud", None)
                 if hud:
-                    hud.set_state("permission", res.get("target") or res.get("action_type", ""))
+                    hud.set_state("permission", res.get("action_type", "") or approved_call.name)
                 say(res.get("message", "I need your permission before proceeding."))
                 return True
 
@@ -453,6 +567,8 @@ class TanviOrchestrator:
                     llm_prompt,
                     user_text=user_goal or user_text,
                     initial_tainted=True,
+                    initial_has_typed=perm_has_typed,
+                    initial_is_messaging_turn=perm_is_messaging,
                     max_steps=3,
                     on_sentence=say,
                     skip_permission_and_commands=True,
@@ -464,7 +580,8 @@ class TanviOrchestrator:
                     None,
                     1,
                     tainted=perm_tainted or bool(res.get("untrusted_content")),
-                    turn_has_typed=(approved_call.name in {"type", "uia_type"}),
+                    turn_has_typed=perm_has_typed or (approved_call.name in {"type", "uia_type"}),
+                    is_messaging_turn_override=perm_is_messaging,
                 )
                 cst = cont.get("status")
                 if cst == "permission":
@@ -475,6 +592,8 @@ class TanviOrchestrator:
                         user_text=user_goal or user_text,
                         initial_image=cont.get("active_image"),
                         initial_tainted=bool(cont.get("tainted", perm_tainted)),
+                        initial_has_typed=bool(cont.get("has_typed", perm_has_typed)),
+                        initial_is_messaging_turn=perm_is_messaging,
                         max_steps=3,
                         on_sentence=say,
                         skip_permission_and_commands=True,
@@ -574,7 +693,10 @@ class TanviOrchestrator:
         if self.llm.history and self.llm.history[0]["role"] == "system":
             self.llm.history[0]["content"] = full_system_context
 
-    def _apply_speed_change(self, val: str):
+    def _apply_speed_change(self, val: str) -> bool:
+        if self._is_dry_run():
+            logger.info("🧪 Dry-Run: skipped speech speed mutation.")
+            return False
         val = (val or "").strip().lower()
         new_speed = self.tts.speed
         if any(w in val for w in ("fast", "quick", "increase", "speed up", "faster")):
@@ -591,6 +713,7 @@ class TanviOrchestrator:
             except Exception:
                 pass
         self.tts.set_speed(new_speed)
+        return True
 
     def _record_native_tool_results(
         self,
@@ -600,6 +723,8 @@ class TanviOrchestrator:
         search_output: str = "",
         screen_output: str = "",
         screen_image: Optional[bytes] = None,
+        speed_skipped_dry_run: bool = False,
+        memory_skipped_dry_run: bool = False,
     ):
         """Records one structured response per native tool call in the step (matching Gemini's 1:1 count requirement)."""
         if not native_calls or not isinstance(self.llm, LLMClient):
@@ -609,7 +734,6 @@ class TanviOrchestrator:
         for tc in native_calls:
             name = tc.get("name") or "desktop_action"
             key = name.strip().lower()
-            args = tc.get("args") or {}
             tc_id = tc.get("id")
             if key == "web_search":
                 entry = {"name": name, "output": search_output or "Web search did not execute."}
@@ -619,11 +743,20 @@ class TanviOrchestrator:
                     entry["image_bytes"] = screen_image
                     image_attached = True
             elif key == "save_memory":
-                entry = {"name": name, "output": f"Saved memory: {args.get('fact', '')}".strip()}
+                entry = {
+                    "name": name,
+                    "output": "Dry-run active: skipped saving memory." if memory_skipped_dry_run else "Saved memory.",
+                }
             elif key == "forget_memory":
-                entry = {"name": name, "output": f"Processed forget_memory for: {args.get('query', '')}".strip()}
+                entry = {
+                    "name": name,
+                    "output": "Dry-run active: skipped forgetting memory." if memory_skipped_dry_run else "Processed forget_memory.",
+                }
             elif key == "set_speech_speed":
-                entry = {"name": name, "output": f"Speech speed updated to {self.tts.speed:.2f}x."}
+                entry = {
+                    "name": name,
+                    "output": "Dry-run active: skipped speech speed change." if speed_skipped_dry_run else f"Speech speed updated to {self.tts.speed:.2f}x.",
+                }
             else:
                 entry = {"name": name, "output": action_output or "Action did not execute."}
                 if screen_image and not image_attached:
@@ -635,23 +768,24 @@ class TanviOrchestrator:
         self.llm.record_tool_results(results)
 
     def _apply_memory_ops(self, reply: ParsedReply):
-        """Saves/forgets facts the LLM asked for. Returns (saved_any, replaced_notes)."""
-        judge = getattr(self, "safety_judge", None)
-        if judge and judge.dry_run:
+        """Saves/forgets facts the LLM asked for. Returns (saved_any, replaced_notes, skipped_dry_run)."""
+        if self._is_dry_run():
             if reply.memories_to_save or reply.memories_to_forget:
                 logger.info("🧪 Dry-Run: skipped memory save/forget mutations.")
-            return False, []
+                return False, [], True
+            return False, [], False
         saved_any, replaced_notes = False, []
         for fact in reply.memories_to_save:
-            logger.info(f"🧠 AI initiated memory save: '{fact}'")
+            logger.info(f"🧠 AI initiated memory save (len={len(fact)}).")
             res = self.memory.save_memory(fact)
             saved_any = True
             if isinstance(res, dict) and res.get("replaced"):
                 replaced_notes.extend(res["replaced"])
         for query in reply.memories_to_forget:
             if hasattr(self.memory, "forget_memory"):
+                logger.info(f"🧠 AI initiated memory forget (len={len(query)}).")
                 self.memory.forget_memory(query)
-        return saved_any, replaced_notes
+        return saved_any, replaced_notes, False
 
     def _execute_action_sequence(
         self,
@@ -661,11 +795,16 @@ class TanviOrchestrator:
         step_count: int,
         tainted: bool = False,
         turn_has_typed: bool = False,
+        is_messaging_turn_override: Optional[bool] = None,
     ) -> dict:
         # current_image: the screenshot the model saw this step (bytes), or True when it arrived
         # inside a native tool response. Only its truthiness matters (blind-click guard).
         has_typed_in_turn = bool(turn_has_typed)
-        is_messaging_turn = bool(_MSG_INTENT_RE.search(user_text or ""))
+        is_messaging_turn = (
+            bool(is_messaging_turn_override)
+            if is_messaging_turn_override is not None
+            else bool(_MSG_INTENT_RE.search(user_text or ""))
+        )
         last_verified_speech = None
         became_tainted = tainted
 
@@ -682,7 +821,7 @@ class TanviOrchestrator:
                 return {"status": "aborted", "speech": "Stopped immediately.", "has_typed": has_typed_in_turn}
 
             if call.spec is None or not call.is_consistent(GLOBAL_ACTION_REGISTRY):
-                logger.warning(f"🛡️ Rejected unknown or inconsistent ActionCall '{call.name}' before approval/execution.")
+                logger.warning(f"🛡️ Rejected unknown or inconsistent ActionCall: action={call.name}, id={call.tool_call_id or 'none'}, decision=deny")
                 return {
                     "status": "error",
                     "speech": f"I can't run '{call.name}' because it isn't a valid registered action.",
@@ -691,7 +830,7 @@ class TanviOrchestrator:
 
             hud = getattr(self, "hud", None)
             if hud:
-                hud.set_state("acting", action_payload)
+                hud.set_state("acting", call.name)
 
             # 1. BLIND CLICK GUARD
             if call.name == "click" and not current_image:
@@ -700,6 +839,7 @@ class TanviOrchestrator:
                     "status": "blind_click",
                     "tainted": True,
                     "has_typed": has_typed_in_turn,
+                    "is_messaging_turn": is_messaging_turn,
                     "active_image": self.vision.capture_screen(),
                     "llm_prompt": (
                         f"System Note: You attempted to click screen coordinates without inspecting the user's screen. "
@@ -709,100 +849,109 @@ class TanviOrchestrator:
                     ),
                 }
 
-            # 2. Centralized ActionGate check (includes Enter-after-typing messaging rules)
-            judge = getattr(self, "safety_judge", None)
-            gate = getattr(judge, "_gate", None) or getattr(self, "action_gate", None)
-            if gate:
-                ctx = TurnContext(
-                    user_text=user_text,
+            # 2. Fail-closed ActionGate evaluation — ONLY Decision.ALLOW may execute
+            ctx = TurnContext(
+                user_text=user_text,
+                tainted=became_tainted,
+                has_typed=has_typed_in_turn,
+                is_messaging_turn=is_messaging_turn,
+                confirmed=False,
+            )
+            verdict = self._safe_gate_check(call, ctx)
+            if verdict.decision is Decision.DENY:
+                return {"status": "error", "speech": verdict.reason, "has_typed": has_typed_in_turn, "tainted": became_tainted}
+
+            if verdict.decision is Decision.DRY_RUN:
+                if hud:
+                    hud.set_state("dry_run", call.name)
+                    if verdict.call.name == "click":
+                        coords = re.findall(r"\d+", verdict.call.param)
+                        if len(coords) >= 2:
+                            hud.show_target_highlight(
+                                int(coords[0]),
+                                int(coords[1]),
+                                label=f"DRY-RUN ({coords[0]}, {coords[1]})",
+                                color="#f59e0b",
+                            )
+                preview_msg = (
+                    verdict.reason
+                    if verdict.rule_id.startswith("messaging.")
+                    else f"Dry-run preview: {verdict.reason}"
+                )
+                return {"status": "done", "verified_speech": preview_msg, "has_typed": has_typed_in_turn, "tainted": became_tainted}
+
+            if verdict.decision is Decision.NEEDS_APPROVAL:
+                if verdict.rule_id == "messaging.enter_after_type":
+                    perm_result = {
+                        "success": False,
+                        "requires_permission": True,
+                        "action_type": "hotkey",
+                        "target": "send_message",
+                        "param": "enter",
+                        "rule_id": verdict.rule_id,
+                        "message": verdict.reason,
+                    }
+                    hud_label = "send_message"
+                elif verdict.rule_id == "messaging.modified_enter_after_type":
+                    norm_hk = normalize_hotkey(call.param)
+                    perm_result = {
+                        "success": False,
+                        "requires_permission": True,
+                        "action_type": call.name,
+                        "target": norm_hk,
+                        "param": call.param,
+                        "call": call,
+                        "rule_id": verdict.rule_id,
+                        "message": f"Safety check: {verdict.reason}",
+                    }
+                    hud_label = norm_hk
+                else:
+                    canonical_act = verdict.call.name
+                    resolved_param = verdict.call.param
+                    overwrite_note = ""
+                    try:
+                        if canonical_act == "create_word_report" and hasattr(self.hands, "_plan_word_report"):
+                            doc_path, title, content = self.hands._plan_word_report(resolved_param)
+                            resolved_param = f"{doc_path} | {title} | {content}"
+                            if os.path.exists(doc_path):
+                                overwrite_note = f" Note: '{os.path.basename(doc_path)}' already exists and will be overwritten."
+                        elif canonical_act == "write_file" and hasattr(self.hands, "_resolve_target_write_path"):
+                            raw_p = (resolved_param or "").split("|", 1)[0].strip().strip('"').strip("'")
+                            w_path = self.hands._resolve_target_write_path(raw_p)
+                            if os.path.exists(w_path):
+                                overwrite_note = f" Note: '{os.path.basename(w_path)}' already exists and will be overwritten."
+                    except Exception:
+                        pass
+                    pending_call = replace(call, param=resolved_param) if resolved_param != call.param else call
+                    perm_result = {
+                        "success": False,
+                        "requires_permission": True,
+                        "action_type": canonical_act,
+                        "target": verdict.call.param or call.name,
+                        "param": resolved_param,
+                        "call": pending_call,
+                        "rule_id": verdict.rule_id,
+                        "message": f"Safety check: {verdict.reason}{overwrite_note} Should I proceed?",
+                    }
+                    hud_label = canonical_act
+                self._set_pending_permission(
+                    perm_result,
+                    user_goal=user_text,
+                    remaining_actions=remaining_after,
                     tainted=became_tainted,
                     has_typed=has_typed_in_turn,
                     is_messaging_turn=is_messaging_turn,
-                    confirmed=False,
                 )
-                verdict = gate.check(call, ctx)
-                if verdict.decision is Decision.DRY_RUN:
-                    if hud:
-                        hud.set_state("dry_run", action_payload)
-                        if verdict.call.name == "click":
-                            coords = re.findall(r"\d+", verdict.call.param)
-                            if len(coords) >= 2:
-                                hud.show_target_highlight(
-                                    int(coords[0]),
-                                    int(coords[1]),
-                                    label=f"DRY-RUN ({coords[0]}, {coords[1]})",
-                                    color="#f59e0b",
-                                )
-                    preview_msg = (
-                        verdict.reason
-                        if verdict.rule_id.startswith("messaging.")
-                        else f"Dry-run preview: {verdict.reason}"
-                    )
-                    return {"status": "done", "verified_speech": preview_msg, "has_typed": has_typed_in_turn}
-
-                if verdict.decision is Decision.NEEDS_APPROVAL:
-                    if verdict.rule_id == "messaging.enter_after_type":
-                        perm_result = {
-                            "success": False,
-                            "requires_permission": True,
-                            "action_type": "hotkey",
-                            "target": "send_message",
-                            "param": "enter",
-                            "rule_id": verdict.rule_id,
-                            "message": verdict.reason,
-                        }
-                        hud_label = "send_message"
-                    elif verdict.rule_id == "messaging.modified_enter_after_type":
-                        norm_hk = normalize_hotkey(call.param)
-                        perm_result = {
-                            "success": False,
-                            "requires_permission": True,
-                            "action_type": call.name,
-                            "target": norm_hk,
-                            "param": call.param,
-                            "call": call,
-                            "rule_id": verdict.rule_id,
-                            "message": f"Safety check: {verdict.reason}",
-                        }
-                        hud_label = norm_hk
-                    else:
-                        canonical_act = verdict.call.name
-                        resolved_param = verdict.call.param
-                        overwrite_note = ""
-                        try:
-                            if canonical_act == "create_word_report" and hasattr(self.hands, "_plan_word_report"):
-                                doc_path, title, content = self.hands._plan_word_report(resolved_param)
-                                resolved_param = f"{doc_path} | {title} | {content}"
-                                if os.path.exists(doc_path):
-                                    overwrite_note = f" Note: '{os.path.basename(doc_path)}' already exists and will be overwritten."
-                            elif canonical_act == "write_file" and hasattr(self.hands, "_resolve_target_write_path"):
-                                raw_p = (resolved_param or "").split("|", 1)[0].strip().strip('"').strip("'")
-                                w_path = self.hands._resolve_target_write_path(raw_p)
-                                if os.path.exists(w_path):
-                                    overwrite_note = f" Note: '{os.path.basename(w_path)}' already exists and will be overwritten."
-                        except Exception:
-                            pass
-                        pending_call = replace(call, param=resolved_param) if resolved_param != call.param else call
-                        perm_result = {
-                            "success": False,
-                            "requires_permission": True,
-                            "action_type": canonical_act,
-                            "target": verdict.call.param or action_payload,
-                            "param": resolved_param,
-                            "call": pending_call,
-                            "rule_id": verdict.rule_id,
-                            "message": f"Safety check: {verdict.reason}{overwrite_note} Should I proceed?",
-                        }
-                        hud_label = verdict.call.param or canonical_act
-                    self._set_pending_permission(
-                        perm_result,
-                        user_goal=user_text,
-                        remaining_actions=remaining_after,
-                        tainted=became_tainted,
-                    )
-                    if hud:
-                        hud.set_state("permission", hud_label)
-                    return {"status": "permission", "result": perm_result, "speech": perm_result["message"], "has_typed": has_typed_in_turn}
+                if hud:
+                    hud.set_state("permission", hud_label)
+                return {
+                    "status": "permission",
+                    "result": perm_result,
+                    "speech": perm_result["message"],
+                    "has_typed": has_typed_in_turn,
+                    "tainted": became_tainted,
+                    "is_messaging_turn": is_messaging_turn,
+                }
 
             logger.info(f"🤖 AI triggered system action: action={call.name}, id={call.tool_call_id or 'none'}")
             result = self.hands.execute_action(call, confirmed=False)
@@ -812,45 +961,89 @@ class TanviOrchestrator:
 
             if result.get("success") and call.name in {"type", "uia_type"}:
                 has_typed_in_turn = True
-                if is_messaging_turn and not self.pending_permission:
-                    send_perm = {
-                        "success": False,
-                        "requires_permission": True,
-                        "action_type": "hotkey",
-                        "target": "send_message",
-                        "param": "enter",
-                        "message": "I've drafted that message in your chat. Please check the recipient on your screen—shall I hit send?",
-                    }
-                    self._set_pending_permission(
-                        send_perm,
-                        user_goal=user_text,
-                        remaining_actions=remaining_after,
-                        tainted=became_tainted,
+                next_is_explicit_hotkey = bool(remaining_after) and remaining_after[0].name == "hotkey"
+                if is_messaging_turn and not self.pending_permission and not next_is_explicit_hotkey:
+                    # Route synthetic Enter through ActionGate (never bypasses dry-run / gate errors)
+                    synth_call = parse_action("hotkey: enter", source="approval")
+                    synth_verdict = self._safe_gate_check(
+                        synth_call,
+                        TurnContext(
+                            user_text=user_text,
+                            tainted=became_tainted,
+                            has_typed=True,
+                            is_messaging_turn=True,
+                            confirmed=False,
+                        ),
                     )
-                    if hud:
-                        hud.set_state("permission", "send_message")
-                    return {
-                        "status": "permission",
-                        "result": send_perm,
-                        "speech": send_perm["message"],
-                        "has_typed": has_typed_in_turn,
-                    }
+                    if synth_verdict.decision is Decision.DRY_RUN:
+                        return {
+                            "status": "done",
+                            "verified_speech": synth_verdict.reason,
+                            "has_typed": has_typed_in_turn,
+                            "tainted": became_tainted,
+                        }
+                    if synth_verdict.decision is Decision.DENY:
+                        return {
+                            "status": "error",
+                            "speech": synth_verdict.reason,
+                            "has_typed": has_typed_in_turn,
+                            "tainted": became_tainted,
+                        }
+                    if synth_verdict.decision is Decision.NEEDS_APPROVAL:
+                        send_perm = {
+                            "success": False,
+                            "requires_permission": True,
+                            "action_type": "hotkey",
+                            "target": "send_message",
+                            "param": "enter",
+                            "rule_id": synth_verdict.rule_id,
+                            "message": synth_verdict.reason,
+                        }
+                        self._set_pending_permission(
+                            send_perm,
+                            user_goal=user_text,
+                            remaining_actions=remaining_after,
+                            tainted=became_tainted,
+                            has_typed=True,
+                            is_messaging_turn=True,
+                        )
+                        if hud:
+                            hud.set_state("permission", "send_message")
+                        return {
+                            "status": "permission",
+                            "result": send_perm,
+                            "speech": send_perm["message"],
+                            "has_typed": has_typed_in_turn,
+                            "tainted": became_tainted,
+                            "is_messaging_turn": True,
+                        }
 
             # 3. Permission Gate returned by DesktopController
             if result.get("requires_permission"):
+                if self._is_dry_run():
+                    return {
+                        "status": "done",
+                        "verified_speech": f"Dry-run preview: skipped '{call.name}' confirmation.",
+                        "has_typed": has_typed_in_turn,
+                        "tainted": became_tainted,
+                    }
                 self._set_pending_permission(
                     self._bind_pending_call(result, call),
                     user_goal=user_text,
                     remaining_actions=remaining_after,
                     tainted=became_tainted,
+                    has_typed=has_typed_in_turn,
+                    is_messaging_turn=is_messaging_turn,
                 )
                 if hud:
-                    hud.set_state("permission", result.get("target") or result.get("action_type", ""))
+                    hud.set_state("permission", result.get("action_type", "") or call.name)
                 return {
                     "status": "permission",
                     "result": result,
                     "speech": result.get("message", "I need your permission before proceeding."),
                     "has_typed": has_typed_in_turn,
+                    "tainted": became_tainted,
+                    "is_messaging_turn": is_messaging_turn,
                 }
 
             # 4. Self-healing retry on recoverable error
@@ -898,6 +1091,8 @@ class TanviOrchestrator:
         user_text: Optional[str] = None,
         initial_image=None,
         initial_tainted: bool = False,
+        initial_has_typed: bool = False,
+        initial_is_messaging_turn: Optional[bool] = None,
         max_steps: int = 6,
         on_sentence: Optional[Callable[[str], None]] = None,
         on_code_notice: Optional[Callable[[str], None]] = None,
@@ -914,6 +1109,14 @@ class TanviOrchestrator:
                 panic_monitor.clear()
 
             if self._execute_pending_permission(effective_user_text, speak_fn=on_sentence):
+                if self.pending_permission is not None:
+                    return {
+                        "status": "awaiting_approval",
+                        "speech": self.pending_permission.get("message", "I need your permission before proceeding."),
+                        "steps": 0,
+                        "actions": [],
+                        "interrupted": False,
+                    }
                 return {"status": "permission_handled", "speech": "", "steps": 0, "actions": [], "interrupted": False}
 
             cmd_reply = self._handle_runtime_command(effective_user_text)
@@ -934,7 +1137,12 @@ class TanviOrchestrator:
         # True when the previous step's screenshot reached the model inside a native tool response
         # (not as active_image), so the blind-click guard knows the model has actually seen the screen.
         screenshot_via_tool = False
-        turn_has_typed = False
+        turn_has_typed = bool(initial_has_typed)
+        turn_is_messaging = (
+            bool(initial_is_messaging_turn)
+            if initial_is_messaging_turn is not None
+            else bool(_MSG_INTENT_RE.search(effective_user_text or ""))
+        )
         cached_memory = self.memory.search_memory(effective_user_text)
         step_count = 0
         final_speech = ""
@@ -993,9 +1201,10 @@ class TanviOrchestrator:
             search_query = reply.search_query
             screen_focus = reply.screen_focus
 
+            speed_skipped_dry_run = False
             if reply.speed:
-                self._apply_speed_change(reply.speed)
-            saved_any_mem, replaced_notes = self._apply_memory_ops(reply)
+                speed_skipped_dry_run = not self._apply_speed_change(reply.speed)
+            saved_any_mem, replaced_notes, mem_skipped_dry_run = self._apply_memory_ops(reply)
 
             action_obs = ""
             search_obs = ""
@@ -1013,6 +1222,7 @@ class TanviOrchestrator:
                     step_count,
                     tainted=tainted,
                     turn_has_typed=turn_has_typed,
+                    is_messaging_turn_override=turn_is_messaging,
                 )
                 tainted = outcome.get("tainted", tainted)
                 turn_has_typed = outcome.get("has_typed", turn_has_typed)
@@ -1025,7 +1235,7 @@ class TanviOrchestrator:
                 if st in ("permission", "error"):
                     final_speech = outcome["speech"]
                     if st == "error":
-                        logger.warning(f"⚠️ Action failed: '{final_speech}'")
+                        logger.warning("⚠️ Action step failed.")
                     if on_sentence and final_speech:
                         on_sentence(final_speech)
                     turn_status = "awaiting_approval" if st == "permission" else "failed"
@@ -1041,7 +1251,7 @@ class TanviOrchestrator:
                     action_obs = outcome.get("verified_speech") or "Action completed."
 
             if search_query:
-                logger.info(f"🔍 AI initiated web search: '{search_query}'")
+                logger.info(f"🔍 AI initiated web search (len={len(search_query)}).")
                 if on_before_blocking_tool:
                     on_before_blocking_tool("Let me check the web for that.")
                 web_results = self.web_searcher.search(search_query)[:4000]
@@ -1054,7 +1264,7 @@ class TanviOrchestrator:
                 needs_continue = True
 
             if screen_focus and captured_screen is None:
-                logger.info(f"👁️ AI requested screen inspection: '{screen_focus}'")
+                logger.info(f"👁️ AI requested screen inspection (len={len(screen_focus)}).")
                 if hud:
                     hud.set_state("vision", screen_focus)
                 if on_before_blocking_tool:
@@ -1075,6 +1285,8 @@ class TanviOrchestrator:
                         search_output=search_obs,
                         screen_output=screen_obs,
                         screen_image=captured_screen,
+                        speed_skipped_dry_run=speed_skipped_dry_run,
+                        memory_skipped_dry_run=mem_skipped_dry_run,
                     )
                     screenshot_via_tool = captured_screen is not None
                     llm_prompt = None

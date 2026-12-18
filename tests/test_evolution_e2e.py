@@ -24,6 +24,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 from tanvi.actions import DesktopController
 from tanvi.voice.stt import SpeechToText
 from tanvi.agent.orchestrator import TanviOrchestrator
+from tanvi.safety.gate import ActionGate
+from tanvi.safety.judge import SafetyJudge
 
 
 def _make_headless_orchestrator(hands=None, llm_responses=None):
@@ -31,6 +33,8 @@ def _make_headless_orchestrator(hands=None, llm_responses=None):
     orch = TanviOrchestrator.__new__(TanviOrchestrator)
     orch.pending_permission = None
     orch.pending_user_goal = ""
+    orch.action_gate = ActionGate(dry_run=False)
+    orch.safety_judge = SafetyJudge(gate=orch.action_gate)
     orch.hands = hands or DesktopController()
 
     orch.tts = MagicMock()

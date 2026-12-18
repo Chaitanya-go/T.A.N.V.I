@@ -22,9 +22,9 @@ from tanvi.safety.verdict import Decision, TurnContext, Verdict
 @pytest.mark.parametrize(
     "payload,ctx,dry_run,expected_decision,expected_rule_id,expected_dry_run_block",
     [
-        # Fail-closed unknown
-        ("totally_unknown_action: arg", TurnContext(), False, Decision.NEEDS_APPROVAL, "fail_closed.unknown", False),
-        ("totally_unknown_action: arg", TurnContext(confirmed=True), False, Decision.ALLOW, "fail_closed.unknown_confirmed", False),
+        # Fail-closed unknown (ALWAYS DENY, even when confirmed)
+        ("totally_unknown_action: arg", TurnContext(), False, Decision.DENY, "fail_closed.unknown", False),
+        ("totally_unknown_action: arg", TurnContext(confirmed=True), False, Decision.DENY, "fail_closed.unknown", False),
         # Pure read-only low-risk observation
         ("list_files: Downloads", TurnContext(tainted=True), True, Decision.ALLOW, "allow.read_only", False),
         # Messaging Enter rule moved out of orchestrator
@@ -61,7 +61,7 @@ def test_action_gate_rule_ids_and_decisions(
 def test_action_gate_inconsistent_call_fails_closed():
     spoofed = ActionCall(name="type", param="secret", raw_name="type", spec=None, source="native", tool_call_id="bad-1")
     verdict = ActionGate(dry_run=True).check(spoofed, TurnContext(confirmed=True))
-    assert verdict.decision is Decision.NEEDS_APPROVAL
+    assert verdict.decision is Decision.DENY
     assert verdict.rule_id == "fail_closed.inconsistent"
     assert verdict.risk == "high"
     assert verdict.dry_run_block is True

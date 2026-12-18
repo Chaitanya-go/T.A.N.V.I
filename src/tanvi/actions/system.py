@@ -187,7 +187,7 @@ class SystemMixin:
         name="cancel_timer",
         aliases=["stop_timer"],
         risk="low",
-        read_only=True,
+        read_only=False,
         description="Cancels all active background timers.",
         param_name="",
         param_required=False,

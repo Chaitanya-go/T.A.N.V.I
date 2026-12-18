@@ -1,8 +1,12 @@
 """
 src/tanvi/safety/gate.py — Single rule-tagged safety gate (ActionGate) returning typed Verdicts.
 
-Every non-ALLOW verdict carries a stable `rule_id` and logs only redacted metadata
-(rule_id, action name, correlation ID, decision, risk — never raw parameters).
+Security guarantees:
+  - Unknown, malformed, unregistered, and inconsistent actions ALWAYS return Decision.DENY (even if confirmed).
+  - Under dry_run=True, EVERY non-read-only action (including confirmed) returns Decision.DRY_RUN
+    while preserving the triggering rule_id.
+  - Every non-ALLOW verdict logs only redacted metadata (rule_id, action name, correlation ID,
+    decision, risk — never raw parameters or message content).
 """
 
 import os
@@ -34,7 +38,7 @@ SELF_GATED_CONFIRMATION_ACTIONS = {
 TAINT_SENSITIVE_ACTIONS = {
     "whatsapp_draft", "whatsapp_open", "draft_email", "type_enter",
     "write_file", "create_word_report", "delete_file", "run_command",
-    "open_file", "open_url", "search", "close_app", "open_app",
+    "open_file", "open_url", "search", "play_youtube", "close_app", "open_app",
 }
 # High-risk click/invoke target keywords
 HIGH_RISK_UI_KEYWORDS = {
@@ -44,9 +48,19 @@ HIGH_RISK_UI_KEYWORDS = {
     "shutdown", "restart", "reset pc", "uninstall",
 }
 
+_REF_ID_RE = re.compile(r"^@?e\d+$", re.IGNORECASE)
+
+
+def _match_high_risk_ui_keyword(text: str) -> Optional[str]:
+    low = (text or "").lower()
+    for kw in sorted(HIGH_RISK_UI_KEYWORDS, key=len, reverse=True):
+        if re.search(rf"\b{re.escape(kw)}\b", low):
+            return kw
+    return None
+
 
 class ActionGate:
-    """Single source of truth for deterministic action safety rules."""
+    """Single authoritative source of deterministic action safety rules."""
 
     def __init__(self, dry_run: bool = False):
         self.dry_run = bool(dry_run)
@@ -79,10 +93,16 @@ class ActionGate:
             )
         return verdict
 
+    def _gate_decision(self, default_decision: Decision = Decision.NEEDS_APPROVAL):
+        if self.dry_run:
+            return Decision.DRY_RUN, True
+        return default_decision, False
+
     def check(
         self,
         action_payload: Union[str, ActionCall],
         ctx: Optional[TurnContext] = None,
+        uia=None,
     ) -> Verdict:
         """Evaluates an ActionCall (or legacy string) against all safety rules in order."""
         call = action_payload if isinstance(action_payload, ActionCall) else parse_action(action_payload)
@@ -94,34 +114,26 @@ class ActionGate:
         confirmed = context.confirmed
         tainted = context.tainted
 
-        # 0. FAIL-CLOSED: Malformed or internally inconsistent ActionCall is NEVER allowed (even if confirmed)
+        # 0. FAIL-CLOSED: Malformed or internally inconsistent ActionCall is ALWAYS DENIED (even if confirmed)
         if not call.is_consistent(GLOBAL_ACTION_REGISTRY):
             return self._verdict(
-                Decision.NEEDS_APPROVAL,
+                Decision.DENY,
                 "high",
-                f"Malformed or inconsistent action call '{act}' is blocked by fail-closed policy.",
+                f"Malformed or inconsistent action call '{act}' is denied by fail-closed policy.",
                 "fail_closed.inconsistent",
                 call,
                 dry_run_block=self.dry_run,
             )
 
-        # 1. FAIL-CLOSED: Unknown/unregistered actions are NEVER allowed without confirmation
+        # 1. FAIL-CLOSED: Unknown/unregistered actions are ALWAYS DENIED (even if confirmed)
         if spec is None:
-            if not confirmed:
-                return self._verdict(
-                    Decision.NEEDS_APPROVAL,
-                    "high",
-                    f"Unregistered action '{act}' is blocked by fail-closed policy.",
-                    "fail_closed.unknown",
-                    call,
-                    dry_run_block=self.dry_run,
-                )
             return self._verdict(
-                Decision.ALLOW,
+                Decision.DENY,
                 "high",
-                f"Unregistered action '{act}' explicitly confirmed.",
-                "fail_closed.unknown_confirmed",
+                f"Unregistered action '{act}' is denied by fail-closed policy.",
+                "fail_closed.unknown",
                 call,
+                dry_run_block=self.dry_run,
             )
 
         canonical = spec.name
@@ -136,139 +148,129 @@ class ActionGate:
                 call,
             )
 
-        # 3. Enter-after-typing / messaging turn shortcut safety rule (moved from orchestrator)
+        # 3. Resolve cached @eN UIA references BEFORE risk evaluation
+        resolved_ui_target = ""
+        if canonical in ("uia_click", "uia_type"):
+            parts = [p.strip() for p in param.split("|")]
+            if canonical == "uia_click":
+                target_token = parts[1] if len(parts) >= 2 else parts[0]
+            else:
+                target_token = parts[1] if len(parts) >= 3 else parts[0]
+            if _REF_ID_RE.match(target_token) and uia is not None and uia.is_available():
+                ref_ctrl = uia.get_control_by_ref(target_token)
+                if not isinstance(ref_ctrl, dict):
+                    return self._verdict(
+                        Decision.DENY,
+                        "high",
+                        f"UI element reference '{target_token}' is stale or missing.",
+                        "uia.stale_ref",
+                        call,
+                        dry_run_block=self.dry_run,
+                    )
+                resolved_ui_target = str(ref_ctrl.get("name") or "")
+
+        # 4. Determine the highest-priority triggering safety rule (preserving rule_id in dry-run)
+        risk = spec.risk
+        if canonical == "desktop" and param_lower in ("sleep", "suspend", "sleep_pc"):
+            risk = "high"
+
+        triggered_rule: Optional[str] = None
+        triggered_reason: str = ""
+        triggered_risk: str = risk
+
+        # 4a. Enter-after-typing / messaging turn shortcut rules
         if not confirmed and canonical == "hotkey" and (context.has_typed or context.is_messaging_turn):
             norm_hotkey = normalize_hotkey(param)
             if norm_hotkey == "enter":
-                if self.dry_run:
-                    return self._verdict(
-                        Decision.DRY_RUN,
-                        "high",
-                        "Dry-run preview: skipped sending message.",
-                        "messaging.enter_after_type",
-                        call,
-                        dry_run_block=True,
-                    )
-                return self._verdict(
-                    Decision.NEEDS_APPROVAL,
-                    "high",
-                    "I've drafted that message in your chat. Please check the recipient on your screen—shall I hit send?",
-                    "messaging.enter_after_type",
-                    call,
+                triggered_rule = "messaging.enter_after_type"
+                triggered_reason = (
+                    "Dry-run preview: skipped sending message."
+                    if self.dry_run
+                    else "I've drafted that message in your chat. Please check the recipient on your screen—shall I hit send?"
                 )
-            if norm_hotkey in ("ctrl+enter", "shift+enter", "alt+enter"):
-                if self.dry_run:
-                    return self._verdict(
-                        Decision.DRY_RUN,
-                        "high",
-                        f"Dry-run preview: skipped '{norm_hotkey}'.",
-                        "messaging.modified_enter_after_type",
-                        call,
-                        dry_run_block=True,
-                    )
-                return self._verdict(
-                    Decision.NEEDS_APPROVAL,
-                    "high",
-                    f"Should I press the '{norm_hotkey}' shortcut?",
-                    "messaging.modified_enter_after_type",
-                    call,
+                triggered_risk = "high"
+            elif norm_hotkey in ("ctrl+enter", "shift+enter", "alt+enter"):
+                triggered_rule = "messaging.modified_enter_after_type"
+                triggered_reason = (
+                    f"Dry-run preview: skipped '{norm_hotkey}'."
+                    if self.dry_run
+                    else f"Should I press the '{norm_hotkey}' shortcut?"
                 )
+                triggered_risk = "high"
 
-        # 4. Dangerous launcher / executable / hotkey escalation checks
-        if not confirmed:
+        # 4b. Dangerous launcher / executable / hotkey escalation checks
+        if triggered_rule is None and not confirmed:
             if canonical == "open_app":
                 app_part, arg_part = (
                     [x.strip() for x in param.split("|", 1)] if "|" in param else (param, None)
                 )
                 if looks_like_shell_launch(app_part, arg_part):
-                    return self._verdict(
-                        Decision.NEEDS_APPROVAL,
-                        "high",
-                        f"Launching shell or parameterized command '{param}' requires confirmation.",
-                        "launch.shell_or_args",
-                        call,
-                        dry_run_block=self.dry_run,
-                    )
+                    triggered_rule = "launch.shell_or_args"
+                    triggered_reason = f"Launching shell or parameterized command '{canonical}' requires confirmation."
+                    triggered_risk = "high"
 
             elif canonical == "open_file":
                 target_part = param.split("|", 1)[0].strip() if "|" in param else param
                 ext = os.path.splitext(target_part.strip().strip('"').strip("'"))[1].lower()
                 if ext in DANGEROUS_FILE_EXTENSIONS or (ext and ext not in SAFE_DOCUMENT_EXTENSIONS):
-                    return self._verdict(
-                        Decision.NEEDS_APPROVAL,
-                        "high",
-                        f"Opening executable, script, or macro file '{target_part}' requires confirmation.",
-                        "file.dangerous_extension",
-                        call,
-                        dry_run_block=self.dry_run,
-                    )
+                    triggered_rule = "file.dangerous_extension"
+                    triggered_reason = f"Opening executable, script, or macro file ({ext or 'unknown'}) requires confirmation."
+                    triggered_risk = "high"
 
             elif canonical == "hotkey":
                 norm = normalize_hotkey(param)
                 if norm in DANGEROUS_HOTKEYS:
-                    return self._verdict(
-                        Decision.NEEDS_APPROVAL,
-                        "high",
-                        f"Dangerous shortcut '{norm}' requires explicit confirmation.",
-                        "hotkey.dangerous",
-                        call,
-                        dry_run_block=self.dry_run,
-                    )
+                    triggered_rule = "hotkey.dangerous"
+                    triggered_reason = f"Dangerous shortcut '{norm}' requires explicit confirmation."
+                    triggered_risk = "high"
 
-        # 5. Check UI clicks for dangerous financial or destructive targets
-        if canonical in ("click", "uia_click", "grounded_click"):
-            target_part = param_lower.split("|")[-1].strip()
-            for kw in HIGH_RISK_UI_KEYWORDS:
-                if re.search(rf"\b{re.escape(kw)}\b", target_part):
-                    if not confirmed:
-                        return self._verdict(
-                            Decision.NEEDS_APPROVAL,
-                            "high",
-                            f"Target UI element '{target_part}' looks irreversible/high-risk ('{kw}').",
-                            "ui.high_risk_target",
-                            call,
-                            dry_run_block=self.dry_run,
-                        )
+        # 4c. High-risk UI click/type targets (literal text or resolved @eN control name)
+        if triggered_rule is None and not confirmed and canonical in ("click", "uia_click", "grounded_click", "uia_type"):
+            target_part = param_lower.split("|")[-1].strip() if canonical != "uia_type" else ""
+            matched_kw = _match_high_risk_ui_keyword(resolved_ui_target) or _match_high_risk_ui_keyword(target_part)
+            if matched_kw:
+                triggered_rule = "ui.high_risk_target"
+                triggered_reason = f"Target UI element looks irreversible/high-risk ('{matched_kw}')."
+                triggered_risk = "high"
 
-        # 6. Compute explicit risk from ActionSpec and enforce spec.requires_confirmation
-        risk = spec.risk
-        if canonical == "desktop" and param_lower in ("sleep", "suspend", "sleep_pc"):
-            risk = "high"
+        # 4d. Spec-level requires_confirmation (non-self-gated)
+        if (
+            triggered_rule is None
+            and spec.requires_confirmation
+            and canonical not in SELF_GATED_CONFIRMATION_ACTIONS
+            and not confirmed
+        ):
+            triggered_rule = "spec.requires_confirmation"
+            triggered_reason = f"Action '{canonical}' requires explicit user confirmation."
+            triggered_risk = "high"
 
-        if spec.requires_confirmation and canonical not in SELF_GATED_CONFIRMATION_ACTIONS and not confirmed:
-            return self._verdict(
-                Decision.NEEDS_APPROVAL,
-                "high",
-                f"Action '{canonical}' requires explicit user confirmation.",
-                "spec.requires_confirmation",
-                call,
-                dry_run_block=self.dry_run,
-            )
-
-        # 7. Scoped taint check: under untrusted content, require confirmation ONLY for
-        # irreversible / external / launch / exfiltrating actions (not local click/scroll/type)
+        # 4e. Scoped taint check
         is_taint_sensitive = (canonical in TAINT_SENSITIVE_ACTIONS) or (
             canonical == "desktop" and param_lower in ("sleep", "suspend", "sleep_pc")
         )
-        if tainted and is_taint_sensitive and not confirmed:
-            return self._verdict(
-                Decision.NEEDS_APPROVAL,
-                "high",
-                f"Untrusted external content entered this turn; '{canonical}' ({param or 'no args'}) requires your confirmation.",
-                "taint.sensitive",
-                call,
-                dry_run_block=self.dry_run,
-            )
+        if triggered_rule is None and tainted and is_taint_sensitive and not confirmed:
+            triggered_rule = "taint.sensitive"
+            triggered_reason = f"Untrusted external content entered this turn; '{canonical}' requires your confirmation."
+            triggered_risk = "high"
 
-        # 8. Dry-Run intercepts any non-read-only action unless confirmed
-        if self.dry_run and not spec.read_only and not confirmed:
+        # 5. Dry-run ALWAYS blocks EVERY non-read-only action (including confirmed), preserving rule_id
+        if self.dry_run and not spec.read_only:
             return self._verdict(
                 Decision.DRY_RUN,
-                risk,
-                f"Dry-Run active: previewed '{canonical}: {param}' without mutating desktop.",
-                "dry_run.preview",
+                triggered_risk,
+                triggered_reason or f"Dry-Run active: previewed '{canonical}' without mutating desktop.",
+                triggered_rule or "dry_run.preview",
                 call,
                 dry_run_block=True,
+            )
+
+        if triggered_rule is not None:
+            return self._verdict(
+                Decision.NEEDS_APPROVAL,
+                triggered_risk,
+                triggered_reason,
+                triggered_rule,
+                call,
             )
 
         return self._verdict(

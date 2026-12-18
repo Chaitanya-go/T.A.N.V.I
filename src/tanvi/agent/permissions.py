@@ -34,6 +34,16 @@ def classify_confirmation(text: str, pending_action_type: str = "") -> Optional[
     }
     if words[0] in interrogative_openers and not (len(words) == 2 and words[0] == "do" and words[1] == "it"):
         return None
+    # Reject questions even after introductory words (e.g. "yes, can you delete it", "ok should I send it")
+    # without rejecting imperative "do it" / "don't do it"
+    if re.search(
+        r"\b(?:(?:can|could|would|should|will|shall|does|did|is|are|was|were)\s+(?:you|i|we|they|it|that|this)|do\s+(?:you|i|we|they))\b",
+        clean_no_apos,
+    ):
+        return None
+    # Reject conflicting destination modifiers in one utterance
+    if "download" in clean_lower and "desktop" in clean_lower:
+        return None
 
     act_key = (pending_action_type or "").strip().lower()
     spec = GLOBAL_ACTION_REGISTRY.get(act_key) if act_key else None

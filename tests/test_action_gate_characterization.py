@@ -19,6 +19,7 @@ from tanvi.actions.call import ActionCall
 from tanvi.actions.registry import ActionSpec, GLOBAL_ACTION_REGISTRY
 from tanvi.agent.orchestrator import TanviOrchestrator
 from tanvi.safety.judge import SafetyJudge
+from tanvi.safety.verdict import Decision
 
 
 def _make_orchestrator(dry_run: bool = False, ttl_seconds: float = 45.0) -> TanviOrchestrator:
@@ -48,8 +49,8 @@ def _make_orchestrator(dry_run: bool = False, ttl_seconds: float = 45.0) -> Tanv
 @pytest.mark.parametrize(
     "payload,confirmed,tainted,dry_run,expected_risk,expected_perm,expected_dry_run",
     [
-        # Fail-closed unknown actions
-        ("totally_unknown_action: arg", False, False, False, "high", True, False),
+        # Fail-closed unknown actions (ALWAYS denied, even when confirmed)
+        ("totally_unknown_action: arg", False, False, False, "high", False, False),
         ("totally_unknown_action: arg", True, False, False, "high", False, False),
         # Read-only low-risk observations stay unrestricted under taint and dry-run
         ("list_files: Downloads", False, True, True, "low", False, False),
@@ -100,6 +101,9 @@ def test_safety_judge_evaluate_branches(
     assert verdict["risk"] == expected_risk
     assert verdict["requires_permission"] is expected_perm
     assert verdict["dry_run_block"] is expected_dry_run
+    if payload.startswith("totally_unknown_action"):
+        assert verdict.decision is Decision.DENY
+        assert verdict["denied"] is True
 
 
 def test_safety_judge_enforces_non_self_gated_requires_confirmation():
@@ -269,7 +273,8 @@ def test_approval_flow_read_file_followup_stays_tainted():
         with patch("tanvi.actions.apps.webbrowser.open") as browser:
             t2 = orch.process_text_turn("yes, read it")
             browser.assert_not_called()
-        assert t2["status"] == "permission_handled"
+        assert t2["status"] == "awaiting_approval"
+        assert t2["speech"]
         assert orch.pending_permission is not None
         assert orch.pending_permission["action_type"] == "open_url"
 

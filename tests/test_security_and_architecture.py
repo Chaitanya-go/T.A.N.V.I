@@ -124,10 +124,14 @@ class TestSecurityFixes(unittest.TestCase):
             self.assertTrue(res_hk.get("requires_permission"))
 
     def test_safety_judge_is_fail_closed_for_unknown_actions(self):
+        from tanvi.safety.verdict import Decision
+
         judge = SafetyJudge()
         verdict = judge.evaluate("unknown_dangerous_tool: drop tables")
         self.assertEqual(verdict["risk"], "high")
-        self.assertTrue(verdict["requires_permission"])
+        self.assertIs(verdict.decision, Decision.DENY)
+        self.assertTrue(verdict["denied"])
+        self.assertFalse(verdict["requires_permission"])
 
     def test_untrusted_content_taint_and_post_read_file_gate(self):
         orch = _make_orchestrator()
@@ -797,12 +801,17 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         orch.llm.history = [{"role": "system", "content": "sys"}]
         orch.llm.last_tool_calls = []
 
-        # 1. Confirming pending send_message under dry_run must NOT press Enter or call confirm_whatsapp_send
+        # 1. Confirming pre-existing pending send_message after enabling dry_run must NOT press Enter or call confirm_whatsapp_send
+        orch.safety_judge.set_dry_run(False)
         orch._set_pending_permission({"action_type": "whatsapp_draft", "target": "send_message", "param": "enter"})
+        orch.safety_judge.set_dry_run(True)
         handled = orch._execute_pending_permission("yes, send it")
         self.assertTrue(handled)
         orch.hands.confirm_whatsapp_send.assert_not_called()
         orch.hands.execute_action.assert_not_called()
+        # Dry-run also refuses to arm new executable approvals
+        orch._set_pending_permission({"action_type": "whatsapp_draft", "target": "send_message", "param": "enter"})
+        self.assertIsNone(orch.pending_permission)
 
         # 2. Messaging Enter hotkey + memory save/forget under dry_run must NOT mutate memory or arm send
         orch.llm.chat_stream.side_effect = [

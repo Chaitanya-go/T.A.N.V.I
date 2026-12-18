@@ -91,11 +91,18 @@ class MessagingMixin:
         except Exception:
             return None
 
-    def confirm_whatsapp_send(self, expected_recipient: str = "", expected_draft: str = "") -> dict:
+    def confirm_whatsapp_send(
+        self,
+        expected_recipient: str = "",
+        expected_draft: str = "",
+        expected_hwnd: Optional[int] = None,
+        expected_control_name: str = "",
+    ) -> dict:
         """
         Brings WhatsApp back to the foreground, strictly requires WhatsApp to be the
-        active foreground window, and verifies exact UIA recipient, input focus, and
-        unchanged draft content immediately before pressing Enter to send.
+        active foreground window, and verifies bound window handle, control name, exact
+        UIA recipient, input focus, and unchanged nonempty draft content immediately
+        before pressing Enter to send.
         """
         self._bring_window_to_foreground("WhatsApp")
         time.sleep(0.15)
@@ -113,11 +120,24 @@ class MessagingMixin:
                 "message": "Safety check: Windows UI Automation is unavailable to verify the active WhatsApp recipient before sending. Refusing to send.",
             }
 
+        if expected_hwnd is not None:
+            current_hwnd = self.uia.find_window_handle("WhatsApp")
+            if current_hwnd != expected_hwnd:
+                return {
+                    "success": False,
+                    "message": "Safety check: WhatsApp window handle changed before sending. Refusing to send.",
+                }
+
         msg_ctrl, detected_recipient, msg_el = self._inspect_whatsapp_chat_box()
         if not msg_ctrl:
             return {
                 "success": False,
                 "message": "Safety check: Could not verify the WhatsApp message input box before sending. Cancelled.",
+            }
+        if expected_control_name and (msg_ctrl.get("name") or "") != expected_control_name:
+            return {
+                "success": False,
+                "message": "Safety check: WhatsApp message input control changed before sending. Refusing to send.",
             }
         if expected_recipient and not _recipients_match(expected_recipient, detected_recipient):
             return {
@@ -143,18 +163,28 @@ class MessagingMixin:
             }
         time.sleep(0.08)
 
-        # Re-verify foreground window, recipient, input focus, and draft right before Enter
+        # Re-verify foreground window, handle, control, recipient, input focus, and draft right before Enter
         win_after = self.get_active_window()
         if "whatsapp" not in (win_after.get("active_title") or "").lower():
             return {
                 "success": False,
                 "message": "Safety check: WhatsApp lost foreground focus before sending. Refusing to send.",
             }
+        if expected_hwnd is not None and self.uia.find_window_handle("WhatsApp") != expected_hwnd:
+            return {
+                "success": False,
+                "message": "Safety check: WhatsApp window handle changed before sending. Refusing to send.",
+            }
         msg_ctrl_after, detected_after, msg_el_after = self._inspect_whatsapp_chat_box()
         if not msg_ctrl_after:
             return {
                 "success": False,
                 "message": "Safety check: Lost WhatsApp message input box before sending. Refusing to send.",
+            }
+        if expected_control_name and (msg_ctrl_after.get("name") or "") != expected_control_name:
+            return {
+                "success": False,
+                "message": "Safety check: WhatsApp message input control changed before sending. Refusing to send.",
             }
         target_recip = expected_recipient or detected_recipient
         if not _recipients_match(target_recip, detected_after):
@@ -172,7 +202,7 @@ class MessagingMixin:
                 }
             if expected_draft:
                 live_text = self._read_element_text(check_el)
-                if live_text is None or _normalize_draft(live_text) != _normalize_draft(expected_draft):
+                if not live_text or not _normalize_draft(live_text) or _normalize_draft(live_text) != _normalize_draft(expected_draft):
                     return {
                         "success": False,
                         "message": "Safety check: WhatsApp draft changed or could not be verified before sending. Refusing to send.",
@@ -276,6 +306,7 @@ class MessagingMixin:
 
         target_label = contact if (contact and not is_pronoun_or_current) else (detected_recipient or "recipient")
         expected_recip = detected_recipient or (contact if not is_pronoun_or_current else "")
+        wa_hwnd = self.uia.find_window_handle("WhatsApp") if (self.uia and self.uia.is_available()) else None
         recipient_note = f" (chat box reports: '{detected_recipient}')" if detected_recipient else ""
         return {
             "success": False,
@@ -285,6 +316,8 @@ class MessagingMixin:
             "param": "enter",
             "expected_recipient": expected_recip,
             "expected_draft": message,
+            "expected_hwnd": wa_hwnd,
+            "expected_control_name": msg_ctrl.get("name", ""),
             "draft_verified": verified_draft,
             "detected_recipient": detected_recipient,
             "message": f"I've opened {target_label}'s chat{recipient_note} and drafted that message for you. Please check your screen—shall I hit send?",

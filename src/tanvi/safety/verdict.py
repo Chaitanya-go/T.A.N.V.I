@@ -13,6 +13,7 @@ class Decision(Enum):
     ALLOW = "allow"
     NEEDS_APPROVAL = "needs_approval"
     DRY_RUN = "dry_run"
+    DENY = "deny"
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,7 @@ class Verdict:
             "risk": self.risk,
             "requires_permission": self.decision is Decision.NEEDS_APPROVAL,
             "dry_run_block": self.dry_run_block or (self.decision is Decision.DRY_RUN),
+            "denied": self.decision is Decision.DENY,
             "reason": self.reason,
             "rule_id": self.rule_id,
             "action_type": self.call.name,

@@ -195,9 +195,13 @@ def test_inconsistent_action_call_specs_are_rejected():
     spoofed = ActionCall(name="type", param="hello", raw_name="type", spec=None, source="native")
     assert not spoofed.is_consistent(GLOBAL_ACTION_REGISTRY)
 
+    from tanvi.safety.verdict import Decision
+
     judge = SafetyJudge(dry_run=True)
     verdict = judge.evaluate(spoofed, confirmed=True)
-    assert verdict["requires_permission"] is True
+    assert verdict.decision is Decision.DENY
+    assert verdict["denied"] is True
+    assert verdict.rule_id == "fail_closed.inconsistent"
     assert verdict["risk"] == "high"
     assert verdict["dry_run_block"] is True
 
