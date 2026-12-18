@@ -202,10 +202,11 @@ class TestHandsModule(unittest.TestCase):
         self.assertEqual(res_draft["target"], "send_message")
         self.assertIn("drafted", res_draft["message"])
 
-        # Confirmed execution
+        # Even when confirmed past taint, type_enter MUST still draft first and require separate send confirmation
         res_sent = self.hands.execute_action("type_enter: Hey WhatsApp Bro", confirmed=True)
-        self.assertTrue(res_sent["success"])
-        self.assertEqual(res_sent["message"], "Message sent.")
+        self.assertFalse(res_sent["success"])
+        self.assertTrue(res_sent["requires_permission"])
+        self.assertEqual(res_sent["target"], "send_message")
 
     def test_15_whatsapp_draft_safety(self):
         """Verify whatsapp_draft verifies recipient via UIA, drafts without blind-clicking, and requires confirmation."""

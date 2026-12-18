@@ -27,7 +27,7 @@ from tanvi.knowledge.memory import MemoryManager
 from tanvi.perception.local_vision import LocalVisionEngine
 from tanvi.perception.vision import ScreenVision
 from tanvi.safety.judge import SafetyJudge
-from tanvi.safety.policy import normalize_hotkey
+from tanvi.safety.policy import is_protected_path, normalize_hotkey
 from tanvi.ui.hud import TanviHUD
 from tanvi.utils.config import load_config
 from tanvi.utils.logger import get_logger
@@ -36,6 +36,13 @@ from tanvi.voice.stt import SpeechToText
 from tanvi.voice.tts import TextToSpeech
 
 logger = get_logger("Orchestrator")
+
+_MSG_INTENT_RE = re.compile(
+    r"\b(?:whatsapp|sms|dm|direct\s+message|text\s+message)\b"
+    r"|\bsend\s+(?:(?:a|the|this|that|my)\s+)?(?:message|msg|text|reply)\b"
+    r"|\b(?:message|text|send|tell)\s+(?!(?:me|us|this|that|the|some|a|an|it|here|in|into|inside|below|above|notepad|about|why|how|what)\b)[a-z]+",
+    re.IGNORECASE,
+)
 
 
 class TanviOrchestrator:
@@ -284,8 +291,19 @@ class TanviOrchestrator:
                     say("Dry-run active: previewed 'send_message' without mutating desktop.")
                     return True
                 expected_recip = perm.get("expected_recipient", "")
+                expected_draft = perm.get("expected_draft", "")
                 if act_type == "whatsapp_draft" and hasattr(self.hands, "confirm_whatsapp_send"):
-                    res = self.hands.confirm_whatsapp_send(expected_recipient=expected_recip)
+                    if expected_draft:
+                        try:
+                            accepts_draft = "expected_draft" in inspect.signature(self.hands.confirm_whatsapp_send).parameters
+                        except Exception:
+                            accepts_draft = False
+                        if accepts_draft:
+                            res = self.hands.confirm_whatsapp_send(expected_recipient=expected_recip, expected_draft=expected_draft)
+                        else:
+                            res = self.hands.confirm_whatsapp_send(expected_recipient=expected_recip)
+                    else:
+                        res = self.hands.confirm_whatsapp_send(expected_recipient=expected_recip)
                 else:
                     res = self.hands.execute_action(parse_action("hotkey: enter", source="approval"), confirmed=True)
                 reply = res.get("message", "Sent! Message has been sent.")
@@ -293,7 +311,10 @@ class TanviOrchestrator:
                 return True
 
             if not isinstance(raw_act_type, str) or not isinstance(raw_param, str):
-                logger.warning(f"🛡️ Rejected malformed approval metadata: action_type={raw_act_type!r}, param={raw_param!r}")
+                logger.warning(
+                    f"🛡️ Rejected malformed approval metadata: "
+                    f"action_type_type={type(raw_act_type).__name__}, param_type={type(raw_param).__name__}, decision=rejected_malformed"
+                )
                 say("I couldn't execute that action because it isn't a valid registered command.")
                 return True
             act_type = raw_act_type.lower()
@@ -307,9 +328,11 @@ class TanviOrchestrator:
                     or act_type != bound_call.name
                     or raw_param != bound_call.param
                 ):
+                    call_name = bound_call.name if isinstance(bound_call, ActionCall) else type(bound_call).__name__
+                    call_id = (bound_call.tool_call_id or "none") if isinstance(bound_call, ActionCall) else "none"
                     logger.warning(
-                        f"🛡️ Rejected mismatched or invalid approved ActionCall: "
-                        f"action_type={act_type!r}, param={raw_param!r}, call={bound_call!r}"
+                        f"🛡️ Rejected mismatched or invalid approval: "
+                        f"action={act_type}, call_name={call_name}, id={call_id}, decision=rejected_mismatch"
                     )
                     say("I couldn't execute that action because the approval details didn't match.")
                     return True
@@ -317,7 +340,7 @@ class TanviOrchestrator:
             else:
                 spec = GLOBAL_ACTION_REGISTRY.get(act_type) if is_valid_action_name(act_type) else None
                 if spec is None:
-                    logger.warning(f"🛡️ Rejected malformed or unregistered legacy approval: action_type={raw_act_type!r}")
+                    logger.warning("🛡️ Rejected malformed or unregistered legacy approval: decision=rejected_invalid")
                     say("I couldn't execute that action because it isn't a valid registered command.")
                     return True
                 approved_call = ActionCall(
@@ -328,30 +351,64 @@ class TanviOrchestrator:
                     source="approval",
                 )
                 if not approved_call.is_consistent(GLOBAL_ACTION_REGISTRY):
-                    logger.warning(f"🛡️ Rejected inconsistent legacy approved ActionCall: {approved_call!r}")
+                    logger.warning(
+                        f"🛡️ Rejected inconsistent legacy approval: action={approved_call.name}, decision=rejected_inconsistent"
+                    )
                     say("I couldn't execute that action because it isn't a valid registered command.")
                     return True
 
             # Restrict "downloads"/"desktop" folder re-routing strictly to write actions
             clean_lower = user_text.lower()
             if approved_call.name in ("write_file", "create_word_report"):
-                param = approved_call.param
-                if "download" in clean_lower:
+                reroute_folder = "Downloads" if "download" in clean_lower else ("Desktop" if "desktop" in clean_lower else None)
+                if reroute_folder:
+                    param = approved_call.param
                     parts = param.split("|", 1)
-                    b_name = os.path.basename(parts[0].strip())
+                    b_name = os.path.basename(parts[0].strip().strip('"').strip("'"))
+                    if not b_name or b_name in (".", ".."):
+                        logger.warning(f"🛡️ Rejected invalid reroute filename for {approved_call.name}; decision=rejected_path")
+                        say("I couldn't determine a valid filename for that destination.")
+                        return True
                     content = parts[1] if len(parts) > 1 else ""
-                    new_path = os.path.join(os.path.expanduser("~/Downloads"), b_name)
-                    approved_call = replace(approved_call, param=f"{new_path} | {content}")
-                    logger.info(f"📂 Re-routed write target to Downloads: {new_path}")
-                elif "desktop" in clean_lower:
-                    parts = param.split("|", 1)
-                    b_name = os.path.basename(parts[0].strip())
-                    content = parts[1] if len(parts) > 1 else ""
-                    new_path = os.path.join(os.path.expanduser("~/Desktop"), b_name)
-                    approved_call = replace(approved_call, param=f"{new_path} | {content}")
-                    logger.info(f"📂 Re-routed write target to Desktop: {new_path}")
+                    new_path = os.path.abspath(os.path.join(os.path.expanduser(f"~/{reroute_folder}"), b_name))
+                    if is_protected_path(new_path):
+                        logger.warning(f"🛡️ Safety Shield blocked rerouted write for {approved_call.name}; decision=blocked_protected")
+                        say(f"Safety Shield: I cannot write to protected file '{b_name}'.")
+                        return True
+                    new_param = f"{new_path} | {content}"
+                    rerouted_call = replace(approved_call, param=new_param)
+                    if os.path.exists(new_path):
+                        logger.info(
+                            f"🛡️ Rerouted destination exists for {approved_call.name}; "
+                            f"id={approved_call.tool_call_id or 'none'}, decision=reconfirm_overwrite"
+                        )
+                        overwrite_perm = {
+                            "success": False,
+                            "requires_permission": True,
+                            "action_type": rerouted_call.name,
+                            "target": new_path,
+                            "param": new_param,
+                            "call": rerouted_call,
+                            "message": f"'{b_name}' already exists in {reroute_folder} and will be overwritten. Do you approve?",
+                        }
+                        self._set_pending_permission(
+                            overwrite_perm,
+                            user_goal=user_goal or user_text,
+                            remaining_actions=remaining,
+                            tainted=perm_tainted,
+                        )
+                        hud = getattr(self, "hud", None)
+                        if hud:
+                            hud.set_state("permission", b_name)
+                        say(overwrite_perm["message"])
+                        return True
+                    approved_call = rerouted_call
+                    logger.info(f"📂 Re-routed write action={approved_call.name} to {reroute_folder} (id={approved_call.tool_call_id or 'none'}).")
 
-            logger.info(f"🛡️ User GRANTED permission for {approved_call.name} on '{perm.get('target')}'")
+            logger.info(
+                f"🛡️ User GRANTED permission: action={approved_call.name}, "
+                f"id={approved_call.tool_call_id or 'none'}, decision=granted"
+            )
             if judge and judge.dry_run and not approved_call.spec.read_only:
                 hud = getattr(self, "hud", None)
                 if hud:
@@ -427,7 +484,8 @@ class TanviOrchestrator:
         elif resp_type == "negative":
             perm = self.pending_permission
             self._clear_pending_permission()
-            logger.info(f"🛡️ User DENIED permission for {perm.get('action_type')} on '{perm.get('target')}'")
+            denied_act = perm.get("action_type") if isinstance(perm.get("action_type"), str) else "unknown"
+            logger.info(f"🛡️ User DENIED permission: action={denied_act}, decision=denied")
             if self._is_send_message_approval(perm):
                 say("Understood, message cancelled. I haven't sent it.")
             else:
@@ -604,7 +662,7 @@ class TanviOrchestrator:
         # current_image: the screenshot the model saw this step (bytes), or True when it arrived
         # inside a native tool response. Only its truthiness matters (blind-click guard).
         has_typed_in_turn = bool(turn_has_typed)
-        is_messaging_turn = bool(re.search(r"\b(?:send|message|text|tell|whatsapp)\b", user_text, re.IGNORECASE))
+        is_messaging_turn = bool(_MSG_INTENT_RE.search(user_text or ""))
         last_verified_speech = None
         became_tainted = tainted
 
@@ -648,25 +706,37 @@ class TanviOrchestrator:
                     ),
                 }
 
-            # 2. Messaging Enter Safety Gate (canonical hotkey check)
-            is_enter_hotkey = call.name == "hotkey" and normalize_hotkey(call.param) in (
-                "enter", "ctrl+enter", "shift+enter", "alt+enter"
-            )
-            if (has_typed_in_turn or is_messaging_turn) and is_enter_hotkey:
+            # 2. Messaging Enter Safety Gate (canonical hotkey check — preserve modified Enter shortcuts!)
+            norm_hotkey = normalize_hotkey(call.param) if call.name == "hotkey" else ""
+            is_plain_enter = norm_hotkey == "enter"
+            is_modified_enter = norm_hotkey in ("ctrl+enter", "shift+enter", "alt+enter")
+            if (has_typed_in_turn or is_messaging_turn) and (is_plain_enter or is_modified_enter):
                 judge = getattr(self, "safety_judge", None)
                 if judge and judge.dry_run:
                     if hud:
                         hud.set_state("dry_run", action_payload)
-                    return {"status": "done", "verified_speech": "Dry-run preview: skipped sending message.", "has_typed": has_typed_in_turn}
-                logger.info("🛡️ Messaging Safety Net: Intercepted immediate Enter after typing. Holding for confirmation.")
-                result = {
-                    "success": False,
-                    "requires_permission": True,
-                    "action_type": "hotkey",
-                    "target": "send_message",
-                    "param": "enter",
-                    "message": "I've drafted that message in your chat. Please check the recipient on your screen—shall I hit send?",
-                }
+                    return {"status": "done", "verified_speech": f"Dry-run preview: skipped '{norm_hotkey}'.", "has_typed": has_typed_in_turn}
+                if is_plain_enter:
+                    logger.info("🛡️ Messaging Safety Net: Intercepted plain Enter after typing. Holding for send confirmation.")
+                    result = {
+                        "success": False,
+                        "requires_permission": True,
+                        "action_type": "hotkey",
+                        "target": "send_message",
+                        "param": "enter",
+                        "message": "I've drafted that message in your chat. Please check the recipient on your screen—shall I hit send?",
+                    }
+                else:
+                    logger.info(f"🛡️ Shortcut Safety Net: Holding modified shortcut '{norm_hotkey}' (id={call.tool_call_id or 'none'}) without converting to Enter.")
+                    result = {
+                        "success": False,
+                        "requires_permission": True,
+                        "action_type": call.name,
+                        "target": norm_hotkey,
+                        "param": call.param,
+                        "call": call,
+                        "message": f"Safety check: Should I press the '{norm_hotkey}' shortcut?",
+                    }
             else:
                 judge = getattr(self, "safety_judge", None)
                 if judge:
@@ -728,7 +798,7 @@ class TanviOrchestrator:
                             hud.set_state("permission", verdict["param"] or verdict["action_type"])
                         return {"status": "permission", "result": perm_result, "speech": perm_result["message"], "has_typed": has_typed_in_turn}
 
-                logger.info(f"🤖 AI triggered system action: '{action_payload}'")
+                logger.info(f"🤖 AI triggered system action: action={call.name}, id={call.tool_call_id or 'none'}")
                 result = self.hands.execute_action(call, confirmed=False)
 
             if result.get("untrusted_content"):
@@ -737,17 +807,28 @@ class TanviOrchestrator:
             if result.get("success") and call.name in {"type", "uia_type"}:
                 has_typed_in_turn = True
                 if is_messaging_turn and not self.pending_permission:
+                    send_perm = {
+                        "success": False,
+                        "requires_permission": True,
+                        "action_type": "hotkey",
+                        "target": "send_message",
+                        "param": "enter",
+                        "message": "I've drafted that message in your chat. Please check the recipient on your screen—shall I hit send?",
+                    }
                     self._set_pending_permission(
-                        {
-                            "success": False,
-                            "requires_permission": True,
-                            "action_type": "hotkey",
-                            "target": "send_message",
-                            "param": "enter",
-                            "message": "I've drafted that message in your chat. Please check the recipient on your screen—shall I hit send?",
-                        },
+                        send_perm,
                         user_goal=user_text,
+                        remaining_actions=remaining_after,
+                        tainted=became_tainted,
                     )
+                    if hud:
+                        hud.set_state("permission", "send_message")
+                    return {
+                        "status": "permission",
+                        "result": send_perm,
+                        "speech": send_perm["message"],
+                        "has_typed": has_typed_in_turn,
+                    }
 
             # 3. Permission Gate returned by DesktopController
             if result.get("requires_permission"):
@@ -770,7 +851,7 @@ class TanviOrchestrator:
             if not result.get("success"):
                 fail_msg = result.get("message", f"I was unable to complete the action for {action_payload}.")
                 if self._is_recoverable_failure(step_count, result):
-                    logger.info(f"🔄 Self-healing retry (step {step_count}) for '{action_payload}': {fail_msg}")
+                    logger.info(f"🔄 Self-healing retry (step {step_count}) for action={call.name}, id={call.tool_call_id or 'none'}")
                     return {
                         "status": "self_heal",
                         "tainted": became_tainted,

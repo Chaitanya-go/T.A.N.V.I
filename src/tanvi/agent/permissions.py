@@ -17,11 +17,22 @@ def classify_confirmation(text: str, pending_action_type: str = "") -> Optional[
     verb ('yes delete it', 'no don't send it'); rejects cross-action verbs, questions, and fresh commands.
     """
     clean_lower = (text or "").lower().strip()
+    if "?" in clean_lower:
+        return None
     clean_no_apos = clean_lower.replace("'", "")
-    words = re.findall(r"\b[a-z]+\b", clean_no_apos)
+    # Preserve numbers and Unicode tokens instead of silently discarding them
+    words = re.findall(r"\b\w+\b", clean_no_apos)
     word_set = set(words)
 
     if not words:
+        return None
+
+    interrogative_openers = {
+        "can", "could", "would", "should", "will", "shall",
+        "do", "does", "did", "is", "are", "was", "were",
+        "have", "has", "may", "might",
+    }
+    if words[0] in interrogative_openers and not (len(words) == 2 and words[0] == "do" and words[1] == "it"):
         return None
 
     act_key = (pending_action_type or "").strip().lower()
@@ -59,7 +70,8 @@ def classify_confirmation(text: str, pending_action_type: str = "") -> Optional[
         "weather", "time", "news", "tell", "open", "search", "read",
         "delete", "click", "explain", "check", "find", "remind", "draft",
         "type", "write", "look", "change", "instead", "edit", "update",
-        "replace", "put", "play",
+        "replace", "put", "play", "maybe", "probably", "perhaps", "possibly",
+        "unsure", "later",
     } - pending_verbs
 
     pure_affirmatives = {

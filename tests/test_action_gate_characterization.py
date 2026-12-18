@@ -321,7 +321,7 @@ def test_approval_flow_downloads_and_desktop_reroute(phrase, folder_name):
     orch.process_text_turn(phrase)
     called_payload = orch.hands.execute_action.call_args_list[1][0][0]
     assert isinstance(called_payload, ActionCall)
-    expected_dir = os.path.expanduser(f"~/{folder_name}")
+    expected_dir = os.path.abspath(os.path.expanduser(f"~/{folder_name}"))
     assert expected_dir in called_payload.param
     assert "note.txt" in called_payload.param
     assert "body" in called_payload.param
@@ -402,5 +402,5 @@ def test_create_doc_alias_approval_and_reroute_passes_with_current_fixes():
         assert call.kwargs["confirmed"] is True
         assert isinstance(call.args[0], ActionCall)
         assert call.args[0].name == "create_word_report"
-        dest = os.path.join(os.path.expanduser("~/Downloads"), "AliasDoc.docx")
+        dest = os.path.abspath(os.path.join(os.path.expanduser("~/Downloads"), "AliasDoc.docx"))
         assert [p.strip() for p in call.args[0].param.split("|", 2)] == [dest, "AliasDoc", "Summary body"]

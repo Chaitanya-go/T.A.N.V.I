@@ -373,3 +373,277 @@ def test_queued_action_call_identity_preserved_through_resumed_execution():
     assert second_call.args[0] is queued_obj
     assert second_call.args[0].tool_call_id == "call-2"
     assert second_call.kwargs["confirmed"] is False
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 Strict Review regressions (0bd0dfd findings 1-7)
+# ---------------------------------------------------------------------------
+
+def test_tainted_type_enter_drafts_first_before_separate_send_confirmation():
+    orch = _make_orchestrator()
+    hands = DesktopController(uia=MagicMock(is_available=lambda: False))
+    hands.type_text = MagicMock(return_value={"success": True, "message": "Typed"})
+    hands.press_hotkey = MagicMock(return_value={"success": True, "message": "Pressed"})
+    orch.hands = hands
+    orch.vision.is_visual_request = lambda _: True
+    orch.vision.capture_screen = lambda: b"IMG"
+    orch.llm = MagicMock()
+    orch.llm.system_prompt = "sys"
+    orch.llm.history = [{"role": "system", "content": "sys"}]
+    orch.llm.last_tool_calls = [{"name": "type_enter", "args": {"param": "Hello Bob"}, "id": "te-1"}]
+    orch.llm.chat_stream.return_value = iter([])
+
+    t1 = orch.process_text_turn("look at screen and send Hello Bob")
+    assert t1["status"] == "awaiting_approval"
+    hands.type_text.assert_not_called()
+    hands.press_hotkey.assert_not_called()
+
+    # Approving draft permission MUST type the message and request a SEPARATE send confirmation
+    assert orch._execute_pending_permission("yes") is True
+    hands.type_text.assert_called_once_with("Hello Bob", press_enter=False)
+    hands.press_hotkey.assert_not_called()
+    assert orch.pending_permission is not None
+    assert orch._is_send_message_approval(orch.pending_permission)
+
+    # Separate second confirmation presses Enter once
+    assert orch._execute_pending_permission("yes, send it") is True
+    hands.press_hotkey.assert_called_once_with("enter")
+
+
+@pytest.mark.parametrize(
+    "utterance,pending_action",
+    [
+        ("Can you delete it?", "delete_file"),
+        ("Can you send it?", "whatsapp_draft"),
+        ("Could you run it?", "run_command"),
+        ("Should I send it?", "whatsapp_draft"),
+        ("Can you delete it", "delete_file"),
+        ("Could you send it", "whatsapp_draft"),
+        ("yes delete 2", "delete_file"),
+        ("yes delete 2 files", "delete_file"),
+        ("yes maybe", "delete_file"),
+        ("yes शायद", "delete_file"),
+        ("do you send it", "whatsapp_draft"),
+    ],
+)
+def test_interrogative_and_ambiguous_confirmations_are_rejected(utterance, pending_action):
+    from tanvi.agent.permissions import classify_confirmation
+
+    assert classify_confirmation(utterance, pending_action) is None
+
+
+def test_ordinary_typing_text_in_notepad_arms_no_hidden_send_and_messaging_awaits_approval():
+    orch = _make_orchestrator()
+    orch.hands = MagicMock()
+    orch.hands.execute_action.return_value = {"success": True, "message": "Typed."}
+    orch.llm = MagicMock()
+    orch.llm.system_prompt = "sys"
+    orch.llm.history = [{"role": "system", "content": "sys"}]
+    orch.llm.last_tool_calls = [{"name": "type", "args": {"param": "hello"}, "id": "t-1"}]
+    orch.llm.chat_stream.side_effect = [iter([]), iter(["Typed it."]), iter(["Okay."])]
+
+    t1 = orch.process_text_turn("Type this text in Notepad")
+    assert t1["status"] == "complete"
+    assert orch.pending_permission is None
+    assert orch._execute_pending_permission("yes") is False
+
+    # Explicit messaging turn that types MUST return awaiting_approval (never complete with hidden pending)
+    orch.hands.execute_action.reset_mock()
+    orch.llm.last_tool_calls = [{"name": "type", "args": {"param": "hey"}, "id": "t-2"}]
+    orch.llm.chat_stream.side_effect = [iter([])]
+    t2 = orch.process_text_turn("WhatsApp Alex and type hey")
+    assert t2["status"] == "awaiting_approval"
+    assert orch.pending_permission is not None
+    assert orch._is_send_message_approval(orch.pending_permission)
+
+
+@pytest.mark.parametrize(
+    "action_name,orig_param,folder_phrase,folder_name,filename",
+    [
+        ("write_file", "C:/tmp/report.txt | body", "yes, save it in downloads", "Downloads", "report.txt"),
+        ("write_file", "C:/tmp/report.txt | body", "yes, save it on desktop", "Desktop", "report.txt"),
+        ("create_word_report", "C:/tmp/report.docx | Title | body", "yes, save it in downloads", "Downloads", "report.docx"),
+        ("create_word_report", "C:/tmp/report.docx | Title | body", "yes, save it on desktop", "Desktop", "report.docx"),
+    ],
+)
+def test_rerouting_to_existing_file_requires_fresh_overwrite_confirmation(
+    action_name, orig_param, folder_phrase, folder_name, filename
+):
+    orch = _make_orchestrator()
+    orch.hands = MagicMock()
+    orch.hands.execute_action.return_value = {"success": True, "message": "Written."}
+    bound = parse_action(f"{action_name}: {orig_param}")
+    orch._set_pending_permission({
+        "action_type": action_name,
+        "target": orig_param.split("|", 1)[0].strip(),
+        "param": orig_param,
+        "call": bound,
+    })
+    expected_dest = os.path.abspath(os.path.join(os.path.expanduser(f"~/{folder_name}"), filename))
+
+    with patch("tanvi.agent.orchestrator.os.path.exists", side_effect=lambda p: os.path.abspath(p) == expected_dest):
+        assert orch._execute_pending_permission(folder_phrase) is True
+
+    orch.hands.execute_action.assert_not_called()
+    assert orch.pending_permission is not None
+    assert orch.pending_permission["target"] == expected_dest
+    assert "overwritten" in orch.pending_permission["message"].lower()
+
+    # Protected destination check also blocks rerouting
+    orch.hands.execute_action.reset_mock()
+    orch._set_pending_permission({
+        "action_type": action_name,
+        "target": orig_param.split("|", 1)[0].strip(),
+        "param": orig_param,
+        "call": bound,
+    })
+    with patch("tanvi.agent.orchestrator.is_protected_path", return_value=True):
+        assert orch._execute_pending_permission(folder_phrase) is True
+    orch.hands.execute_action.assert_not_called()
+    assert orch.pending_permission is None
+
+
+def test_whatsapp_strict_recipient_click_focus_and_draft_verification():
+    from tanvi.actions.common import VK_RETURN
+    from tanvi.actions.messaging import _recipients_match
+
+    assert not _recipients_match("Alex Smith", "Alex Smith Family")
+    assert not _recipients_match("Alex", "Alex Kumar")
+    assert _recipients_match("Alex Smith", "alex smith")
+
+    def _make_hands(el=None, click_res=None, inspect_seq=None):
+        hands = DesktopController(uia=MagicMock())
+        hands.uia.is_available.return_value = True
+        hands.open_application = lambda _: {"success": True}
+        hands._bring_window_to_foreground = lambda _: 101
+        hands.get_active_window = lambda: {"success": True, "active_title": "WhatsApp"}
+        hands.click_screen = MagicMock(return_value=click_res if click_res is not None else {"success": True})
+        hands._press_key = MagicMock()
+        if inspect_seq is not None:
+            hands._inspect_whatsapp_chat_box = MagicMock(side_effect=inspect_seq)
+        else:
+            hands._inspect_whatsapp_chat_box = MagicMock(
+                return_value=({"name": "Type a message to Alex Smith", "center": (900, 820)}, "Alex Smith", el)
+            )
+        return hands
+
+    # 1. Failed click aborts without pressing Enter
+    h_click_fail = _make_hands(click_res={"success": False, "message": "Click failed"})
+    res1 = h_click_fail.confirm_whatsapp_send(expected_recipient="Alex Smith")
+    assert res1["success"] is False
+    h_click_fail._press_key.assert_not_called()
+
+    # 2. Recipient changed between initial check and post-click check
+    h_changed = _make_hands(inspect_seq=[
+        ({"name": "Type a message to Alex Smith", "center": (900, 820)}, "Alex Smith", None),
+        ({"name": "Type a message to Alex Smith Family", "center": (900, 820)}, "Alex Smith Family", None),
+    ])
+    res2 = h_changed.confirm_whatsapp_send(expected_recipient="Alex Smith")
+    assert res2["success"] is False
+    h_changed._press_key.assert_not_called()
+
+    # 3. Missing keyboard focus aborts without pressing Enter
+    unfocused_el = SimpleNamespace(CurrentHasKeyboardFocus=False, GetCurrentPattern=lambda _: None)
+    h_unfocused = _make_hands(el=unfocused_el)
+    res3 = h_unfocused.confirm_whatsapp_send(expected_recipient="Alex Smith")
+    assert res3["success"] is False
+    h_unfocused._press_key.assert_not_called()
+
+    # 4. Changed draft text aborts without pressing Enter
+    vp = SimpleNamespace(CurrentValue="Completely different draft")
+    changed_el = SimpleNamespace(CurrentHasKeyboardFocus=True, GetCurrentPattern=lambda _: vp)
+    h_draft = _make_hands(el=changed_el)
+    res4 = h_draft.confirm_whatsapp_send(expected_recipient="Alex Smith", expected_draft="Exact message")
+    assert res4["success"] is False
+    h_draft._press_key.assert_not_called()
+
+    # 5. Matching recipient + focus + unchanged draft sends exactly once
+    vp_ok = SimpleNamespace(CurrentValue="Exact message")
+    ok_el = SimpleNamespace(CurrentHasKeyboardFocus=True, GetCurrentPattern=lambda _: vp_ok)
+    h_ok = _make_hands(el=ok_el)
+    res5 = h_ok.confirm_whatsapp_send(expected_recipient="Alex Smith", expected_draft="Exact message")
+    assert res5["success"] is True
+    assert [c.args[0] for c in h_ok._press_key.call_args_list] == [VK_RETURN]
+
+
+@pytest.mark.parametrize("combo", ["shift+enter", "ctrl+enter", "alt+enter"])
+def test_modified_enter_shortcuts_preserve_identity_and_tool_id(combo):
+    orch = _make_orchestrator()
+    orch.hands = MagicMock()
+    orch.hands.execute_action.return_value = {"success": True, "message": "Pressed."}
+    orch.llm = MagicMock()
+    orch.llm.system_prompt = "sys"
+    orch.llm.history = [{"role": "system", "content": "sys"}]
+    orch.llm.last_tool_calls = [{"name": "hotkey", "args": {"param": combo}, "id": f"hk-{combo}"}]
+    orch.llm.chat_stream.return_value = iter([])
+
+    t1 = orch.process_text_turn(f"WhatsApp Alex and press {combo}")
+    assert t1["status"] == "awaiting_approval"
+    assert not orch._is_send_message_approval(orch.pending_permission)
+    pending_call = orch.pending_permission["call"]
+    assert isinstance(pending_call, ActionCall)
+    assert pending_call.name == "hotkey"
+    assert pending_call.param == combo
+    assert pending_call.tool_call_id == f"hk-{combo}"
+
+    t2 = orch.process_text_turn("yes")
+    assert t2["status"] == "permission_handled"
+    orch.hands.execute_action.assert_called_once()
+    ran = orch.hands.execute_action.call_args.args[0]
+    assert ran is pending_call
+    assert ran.param == combo
+    assert ran.tool_call_id == f"hk-{combo}"
+
+
+def test_sensitive_payloads_are_redacted_from_logs(caplog):
+    import logging
+
+    secret = "TOP_SECRET_OTP_987654"
+    orch = _make_orchestrator()
+    hands = DesktopController(uia=MagicMock())
+    hands.open_application = lambda _: {"success": True}
+    hands._bring_window_to_foreground = lambda _: 101
+    hands.get_active_window = lambda: {"success": True, "active_title": "WhatsApp"}
+    hands.click_screen = MagicMock(return_value={"success": True})
+    hands.press_hotkey = MagicMock()
+    hands._press_key = MagicMock()
+    hands.type_text = MagicMock(return_value={"success": True, "message": "Typed"})
+    hands.uia.is_available.return_value = True
+    hands.uia.find_window_handle.return_value = 101
+    hands.uia.find_first_control.return_value = {
+        "name": "Type a message to Alice",
+        "center": (900, 820),
+        "element": None,
+    }
+    orch.hands = hands
+
+    with caplog.at_level(logging.INFO):
+        # Controller execution log
+        hands.execute_action(from_native_call({"name": "type", "args": {"param": secret}, "id": "log-1"}))
+        # Messaging draft log
+        hands.whatsapp_draft(f"Alice | {secret}", confirmed=False)
+        # Orchestrator mismatch rejection log
+        orch._set_pending_permission({
+            "action_type": "write_file",
+            "target": secret,
+            "param": secret,
+            "call": from_native_call({"name": "write_file", "args": {"param": "other.txt | safe"}, "id": "log-2"}),
+        })
+        orch._execute_pending_permission("yes")
+        # Orchestrator granted log
+        ok_call = from_native_call({"name": "type", "args": {"param": secret}, "id": "log-3"})
+        orch._set_pending_permission({
+            "action_type": "type",
+            "target": secret,
+            "param": secret,
+            "call": ok_call,
+        })
+        orch._execute_pending_permission("yes")
+
+    combined = "\n".join(r.getMessage() for r in caplog.records)
+    assert secret not in combined
+    assert "log-1" in combined
+    assert "log-2" in combined
+    assert "log-3" in combined
+    assert "decision=rejected_mismatch" in combined
+    assert "decision=granted" in combined

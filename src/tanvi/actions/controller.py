@@ -64,7 +64,10 @@ class DesktopController(
         call = action_string if isinstance(action_string, ActionCall) else parse_action(action_string)
         action_type = call.name
         param = call.param
-        logger.info(f"🤖 Executing action: type='{action_type}', param='{param}', confirmed={confirmed}")
+        logger.info(
+            f"🤖 Executing action: type='{action_type}', id='{call.tool_call_id or 'none'}', "
+            f"confirmed={confirmed}, param_len={len(param)}"
+        )
 
         if not call.is_consistent(self.registry):
             logger.warning(f"Rejected inconsistent/malformed ActionCall '{action_type}'.")

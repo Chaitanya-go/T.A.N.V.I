@@ -725,8 +725,9 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         self.assertFalse(_recipients_match("Alex Shah", "Unknown recipient"))
         self.assertFalse(_recipients_match("Alex Shah", ""))
         self.assertTrue(_recipients_match("राम", "राम"))
-        self.assertTrue(_recipients_match("Chaitanya Joshi", "Joshi Chaitanya"))
-        self.assertTrue(_recipients_match("Alex", "Alex Kumar"))
+        self.assertFalse(_recipients_match("Chaitanya Joshi", "Joshi Chaitanya"))
+        self.assertFalse(_recipients_match("Alex", "Alex Kumar"))
+        self.assertFalse(_recipients_match("Alex Smith", "Alex Smith Family"))
 
         # 2. Tainted approval of whatsapp_draft must DRAFT first and then require explicit send confirmation
         orch = _make_orchestrator()

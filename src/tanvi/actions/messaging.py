@@ -10,6 +10,7 @@ Hardened against:
 import re
 import subprocess
 import time
+from typing import Optional
 import urllib.parse
 import webbrowser
 
@@ -26,7 +27,7 @@ def _tokenize_name(name: str) -> list:
 
 
 def _recipients_match(expected: str, detected: str) -> bool:
-    """Unicode-aware whole-token recipient matching (never substring inside another word)."""
+    """Exact Unicode-aware normalized recipient matching (rejects partial, subset, and ambiguous matches)."""
     exp_tokens = _tokenize_name(expected)
     det_tokens = _tokenize_name(detected)
     exp_clean = " ".join(exp_tokens)
@@ -35,12 +36,11 @@ def _recipients_match(expected: str, detected: str) -> bool:
         return False
     if exp_clean in _UNKNOWN_RECIPIENTS or det_clean in _UNKNOWN_RECIPIENTS:
         return False
-    if exp_tokens == det_tokens:
-        return True
-    exp_set = set(exp_tokens)
-    det_set = set(det_tokens)
-    # Every whole word of the requested contact must appear as a whole word in the detected name (blocks 'Ann' matching 'Joanne' and 'Alex Shah' matching 'Alex Kumar')
-    return exp_set <= det_set or (len(det_set) >= 2 and det_set <= exp_set)
+    return exp_clean == det_clean
+
+
+def _normalize_draft(text: str) -> str:
+    return " ".join((text or "").split()).casefold()
 
 
 class MessagingMixin:
@@ -67,11 +67,35 @@ class MessagingMixin:
             detected_recipient = cname.split("to ", 1)[-1].strip()
         return msg_ctrl, detected_recipient, msg_ctrl.get("element")
 
-    def confirm_whatsapp_send(self, expected_recipient: str = "") -> dict:
+    def _read_element_text(self, el) -> Optional[str]:
+        """Reads full text from a UIA edit element via ValuePattern or child text nodes."""
+        if el is None or not self.uia:
+            return None
+        try:
+            vp = getattr(el, "GetCurrentPattern", lambda _: None)(10002)
+            if vp is not None:
+                val = getattr(vp, "CurrentValue", None)
+                if isinstance(val, str):
+                    return val
+        except Exception:
+            pass
+        try:
+            cond_true = self.uia.uia.CreateTrueCondition()
+            sub_nodes = el.FindAll(4, cond_true)
+            parts = []
+            for i in range(min(sub_nodes.Length, 25)):
+                s_name = sub_nodes.GetElement(i).CurrentName
+                if isinstance(s_name, str) and s_name:
+                    parts.append(s_name)
+            return " ".join(parts)
+        except Exception:
+            return None
+
+    def confirm_whatsapp_send(self, expected_recipient: str = "", expected_draft: str = "") -> dict:
         """
         Brings WhatsApp back to the foreground, strictly requires WhatsApp to be the
-        active foreground window, and requires UIA verification of the active chat
-        recipient before pressing Enter to send.
+        active foreground window, and verifies exact UIA recipient, input focus, and
+        unchanged draft content immediately before pressing Enter to send.
         """
         self._bring_window_to_foreground("WhatsApp")
         time.sleep(0.15)
@@ -89,7 +113,7 @@ class MessagingMixin:
                 "message": "Safety check: Windows UI Automation is unavailable to verify the active WhatsApp recipient before sending. Refusing to send.",
             }
 
-        msg_ctrl, detected_recipient, _ = self._inspect_whatsapp_chat_box()
+        msg_ctrl, detected_recipient, msg_el = self._inspect_whatsapp_chat_box()
         if not msg_ctrl:
             return {
                 "success": False,
@@ -100,10 +124,59 @@ class MessagingMixin:
                 "success": False,
                 "message": f"Safety check: Expected '{expected_recipient}' on WhatsApp, but chat reports '{detected_recipient or 'unknown recipient'}'. Refusing to send.",
             }
+        if not expected_recipient and not _recipients_match(detected_recipient, detected_recipient):
+            return {
+                "success": False,
+                "message": "Safety check: Could not verify the active WhatsApp recipient before sending. Refusing to send.",
+            }
         cx, cy = msg_ctrl.get("center", (0, 0))
-        if cx and cy:
-            self.click_screen(f"raw: {cx}, {cy}")
-            time.sleep(0.08)
+        if not (cx and cy):
+            return {
+                "success": False,
+                "message": "Safety check: Could not focus WhatsApp's message input box (missing coordinates). Refusing to send.",
+            }
+        click_res = self.click_screen(f"raw: {cx}, {cy}")
+        if isinstance(click_res, dict) and not click_res.get("success", True):
+            return {
+                "success": False,
+                "message": "Safety check: Failed to focus WhatsApp's message input box. Refusing to send.",
+            }
+        time.sleep(0.08)
+
+        # Re-verify foreground window, recipient, input focus, and draft right before Enter
+        win_after = self.get_active_window()
+        if "whatsapp" not in (win_after.get("active_title") or "").lower():
+            return {
+                "success": False,
+                "message": "Safety check: WhatsApp lost foreground focus before sending. Refusing to send.",
+            }
+        msg_ctrl_after, detected_after, msg_el_after = self._inspect_whatsapp_chat_box()
+        if not msg_ctrl_after:
+            return {
+                "success": False,
+                "message": "Safety check: Lost WhatsApp message input box before sending. Refusing to send.",
+            }
+        target_recip = expected_recipient or detected_recipient
+        if not _recipients_match(target_recip, detected_after):
+            return {
+                "success": False,
+                "message": "Safety check: WhatsApp chat recipient changed before sending. Refusing to send.",
+            }
+        check_el = msg_el_after if msg_el_after is not None else msg_el
+        if check_el is not None:
+            has_focus = getattr(check_el, "CurrentHasKeyboardFocus", None)
+            if isinstance(has_focus, bool) and not has_focus:
+                return {
+                    "success": False,
+                    "message": "Safety check: WhatsApp message input box does not have keyboard focus. Refusing to send.",
+                }
+            if expected_draft:
+                live_text = self._read_element_text(check_el)
+                if live_text is None or _normalize_draft(live_text) != _normalize_draft(expected_draft):
+                    return {
+                        "success": False,
+                        "message": "Safety check: WhatsApp draft changed or could not be verified before sending. Refusing to send.",
+                    }
 
         self._press_key(VK_RETURN)
         logger.info("⌨️ Confirmed verified send in WhatsApp: pressed Enter.")
@@ -140,7 +213,7 @@ class MessagingMixin:
 
         # Drafting NEVER implicitly sends (even when approved past taint via confirmed=True);
         # sending happens exclusively through confirm_whatsapp_send().
-        logger.info(f"📱 Navigating WhatsApp to draft message for '{contact}'...")
+        logger.info(f"📱 Navigating WhatsApp to draft message (recipient_provided={bool(contact)})...")
         self.open_application("WhatsApp")
         time.sleep(0.4)
         self._bring_window_to_foreground("WhatsApp")
@@ -169,14 +242,17 @@ class MessagingMixin:
             }
 
         if contact and not is_pronoun_or_current and not _recipients_match(contact, detected_recipient):
-            logger.warning(f"🛡️ Recipient mismatch: requested '{contact}', UIA detected '{detected_recipient or 'unknown'}'.")
+            logger.warning("🛡️ WhatsApp recipient mismatch; cancelled without drafting.")
             return {
                 "success": False,
                 "message": f"Safety check: You asked for '{contact}', but WhatsApp reports '{detected_recipient or 'unknown recipient'}'. Cancelled without drafting.",
             }
 
         cx, cy = msg_ctrl.get("center", (0, 0))
-        self.click_screen(f"raw: {cx}, {cy}")
+        click_res = self.click_screen(f"raw: {cx}, {cy}")
+        if isinstance(click_res, dict) and not click_res.get("success", True):
+            logger.warning("🛡️ WhatsApp input box click failed; cancelled without drafting.")
+            return {"success": False, "message": "Could not focus WhatsApp's message input box safely."}
         time.sleep(0.2)
 
         verified_draft = False
@@ -184,21 +260,13 @@ class MessagingMixin:
             type_res = self.type_text(message, press_enter=False)
             if isinstance(type_res, dict) and not type_res.get("success", True):
                 err = type_res.get("message", "Could not type message into WhatsApp.")
-                logger.warning(f"🛡️ WhatsApp draft typing failed: {err}")
+                logger.warning("🛡️ WhatsApp draft typing failed; cancelled before requesting send.")
                 return {"success": False, "message": f"Could not draft WhatsApp message: {err}"}
-            logger.info(f"✍️ Drafted message in WhatsApp: '{message}'")
+            logger.info(f"✍️ Drafted message in WhatsApp (len={len(message)}).")
             if message_edit_el is not None and self.uia:
-                try:
-                    cond_true = self.uia.uia.CreateTrueCondition()
-                    sub_nodes = message_edit_el.FindAll(4, cond_true)
-                    msg_snippet = message[:20].lower()
-                    for i in range(min(sub_nodes.Length, 10)):
-                        s_name = (sub_nodes.GetElement(i).CurrentName or "").lower()
-                        if msg_snippet in s_name:
-                            verified_draft = True
-                            break
-                except Exception:
-                    pass
+                live_text = self._read_element_text(message_edit_el)
+                if live_text is not None and _normalize_draft(live_text) == _normalize_draft(message):
+                    verified_draft = True
                 if not verified_draft:
                     logger.warning("🛡️ WhatsApp draft verification failed; refusing to ask to send.")
                     return {
@@ -216,6 +284,7 @@ class MessagingMixin:
             "target": "send_message",
             "param": "enter",
             "expected_recipient": expected_recip,
+            "expected_draft": message,
             "draft_verified": verified_draft,
             "detected_recipient": detected_recipient,
             "message": f"I've opened {target_label}'s chat{recipient_note} and drafted that message for you. Please check your screen—shall I hit send?",
@@ -235,7 +304,7 @@ class MessagingMixin:
         if not contact:
             return self.open_application("WhatsApp")
 
-        logger.info(f"📱 Opening WhatsApp chat for '{contact}'...")
+        logger.info("📱 Opening WhatsApp chat...")
         self.open_application("WhatsApp")
         time.sleep(0.4)
         self._bring_window_to_foreground("WhatsApp")
@@ -304,7 +373,7 @@ class MessagingMixin:
             open_titles = " | ".join(win_state.get("open_windows", []))
             verified = any(k in (active_title + " " + open_titles).lower() for k in ["gmail", "compose", "chrome", "brave", "edge"])
 
-            logger.info(f"📧 Launched Gmail Compose for '{recipient}' in {used_client} (verified={verified}, active='{active_title}').")
+            logger.info(f"📧 Launched Gmail Compose in {used_client} (verified={verified}).")
             return {
                 "success": True,
                 "verified": verified,
@@ -326,19 +395,17 @@ class MessagingMixin:
         param_description="Text message to draft and confirm before sending",
     )
     def type_enter_safe(self, param: str, confirmed: bool = False) -> dict:
-        if not confirmed:
-            type_res = self.type_text(param, press_enter=False)
-            if not type_res.get("success"):
-                return type_res
-            logger.info(f"🛡️ Messaging Safety Net: Drafted '{param[:40]}' without sending. Awaiting confirmation.")
-            return {
-                "success": False,
-                "requires_permission": True,
-                "action_type": "hotkey",
-                "target": "send_message",
-                "param": "enter",
-                "message": "I've drafted that message in your chat. Please check the recipient on your screen—shall I hit send?",
-            }
-        self._press_key(VK_RETURN)
-        logger.info("⌨️ Confirmed message send: pressed Enter.")
-        return {"success": True, "message": "Message sent."}
+        # Always draft and verify typing first — permission to draft (e.g. past taint)
+        # NEVER implicitly presses Enter; sending requires a separate send confirmation.
+        type_res = self.type_text(param, press_enter=False)
+        if not isinstance(type_res, dict) or not type_res.get("success"):
+            return type_res if isinstance(type_res, dict) else {"success": False, "message": "Could not draft message text."}
+        logger.info(f"🛡️ Messaging Safety Net: Drafted message (len={len(param)}) without sending. Awaiting confirmation.")
+        return {
+            "success": False,
+            "requires_permission": True,
+            "action_type": "hotkey",
+            "target": "send_message",
+            "param": "enter",
+            "message": "I've drafted that message in your chat. Please check the recipient on your screen—shall I hit send?",
+        }
