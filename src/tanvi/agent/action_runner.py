@@ -255,33 +255,46 @@ class ActionRunner:
     def _is_dry_run(self) -> bool:
         return is_dry_run_active(self._get_gate(), self._get_safety_judge())
 
-    def _resolve_write_overwrite_info(self, hands: Any, canonical_act: str, resolved_param: str) -> Tuple[str, str, Optional[str]]:
-        """Resolves destination path and checks existing-file overwrite disclosure BEFORE prompting."""
+    def _resolve_write_overwrite_info(self, hands: Any, canonical_act: str, resolved_param: str) -> Tuple[str, str, Optional[str], Optional[str]]:
+        """Resolves and binds absolute destination path BEFORE prompting for approval."""
         overwrite_note = ""
         overwrite_path: Optional[str] = None
+        bound_target: Optional[str] = None
         if canonical_act == "create_word_report":
+            planned = None
             if hasattr(hands, "_plan_word_report"):
-                doc_path, title, content = hands._plan_word_report(resolved_param)
-            else:
-                doc_path, title, content = plan_write_action(canonical_act, resolved_param)
-            resolved_param = f"{doc_path} | {title} | {content}"
+                cand = hands._plan_word_report(resolved_param)
+                if isinstance(cand, tuple) and len(cand) == 3 and isinstance(cand[0], (str, os.PathLike)):
+                    planned = cand
+            if planned is None:
+                planned = plan_write_action(canonical_act, resolved_param)
+            doc_path, title, content = planned
             abs_doc = os.path.abspath(doc_path)
+            resolved_param = f"{abs_doc} | {title} | {content}"
+            bound_target = abs_doc
             if os.path.exists(abs_doc):
                 overwrite_note = f" Note: '{os.path.basename(abs_doc)}' already exists and will be overwritten."
                 overwrite_path = abs_doc
         elif canonical_act == "write_file":
-            raw_p = (resolved_param or "").partition("|")[0].strip().strip('"').strip("'")
+            head, sep, tail = (resolved_param or "").partition("|")
+            raw_p = head.strip().strip('"').strip("'")
             if not raw_p:
                 raise ValueError("Missing destination filename for write_file.")
+            content = tail.strip() if sep else ""
+            w_path = None
             if hasattr(hands, "_resolve_target_write_path"):
-                w_path = hands._resolve_target_write_path(raw_p)
-            else:
-                w_path, _, _ = plan_write_action(canonical_act, resolved_param)
+                cand_p = hands._resolve_target_write_path(raw_p)
+                if isinstance(cand_p, (str, os.PathLike)):
+                    w_path = cand_p
+            if w_path is None:
+                w_path, _, content = plan_write_action(canonical_act, resolved_param)
             abs_w = os.path.abspath(w_path)
+            resolved_param = f"{abs_w} | {content}"
+            bound_target = abs_w
             if os.path.exists(abs_w):
                 overwrite_note = f" Note: '{os.path.basename(abs_w)}' already exists and will be overwritten."
                 overwrite_path = abs_w
-        return resolved_param, overwrite_note, overwrite_path
+        return resolved_param, overwrite_note, overwrite_path, bound_target
 
     def run(
         self,
@@ -426,8 +439,9 @@ class ActionRunner:
                         resolved_param = verdict.call.param
                         overwrite_note = ""
                         overwrite_path = None
+                        bound_target = None
                         if canonical_act in ("create_word_report", "write_file"):
-                            resolved_param, overwrite_note, overwrite_path = self._resolve_write_overwrite_info(
+                            resolved_param, overwrite_note, overwrite_path, bound_target = self._resolve_write_overwrite_info(
                                 hands, canonical_act, resolved_param
                             )
                         pending_call = replace(call, param=resolved_param) if resolved_param != call.param else call
@@ -444,7 +458,7 @@ class ActionRunner:
                             ttl_seconds=ttl_seconds,
                             call_override=pending_call,
                             reason_override=f"Safety check: {verdict.reason}{overwrite_note} Should I proceed?",
-                            target_override=verdict.call.param or call.name,
+                            target_override=bound_target or verdict.call.param or call.name,
                             overwrite_confirmed_path=overwrite_path,
                             expected_generation=eval_gen,
                         )

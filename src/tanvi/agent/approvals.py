@@ -412,13 +412,13 @@ class ApprovalStore:
         approval: PendingApproval,
         call: ActionCall,
         *,
-        confirmed: bool = True,
+        confirmed: bool = False,
         expected_generation: Optional[int] = None,
         source_approval: Optional[PendingApproval] = None,
         now: Optional[float] = None,
     ) -> Optional[ExecutionAuthorization]:
-        """Issues a non-reissuable single-use ExecutionAuthorization bound to the taken slot and metadata digest."""
-        if not confirmed:
+        """Issues a non-reissuable single-use ExecutionAuthorization requiring explicit confirmed=True."""
+        if confirmed is not True:
             return None
         if not isinstance(approval, PendingApproval) or not isinstance(call, ActionCall):
             return None
@@ -490,8 +490,18 @@ class ApprovalStore:
         approval_digest = approval.digest()
         with self._lock:
             active = self._active_auth
-            if active is None or active.token != auth.token:
+            if active is None:
                 return False, "fail_closed.authorization_replay", "That approval was already consumed or cleared."
+            if (
+                auth.token != active.token
+                or auth.generation != active.generation
+                or auth.call_fingerprint != active.call_fingerprint
+                or auth.approval_digest != active.approval_digest
+                or auth.expires_at != active.expires_at
+                or auth.rule_id != active.rule_id
+                or auth._store is not self
+            ):
+                return False, "fail_closed.authorization_tampered", "Execution authorization does not match issued record."
             if auth.generation != self._generation or active.generation != self._generation:
                 self._active_auth = None
                 self._slot_digest = None
@@ -540,8 +550,10 @@ class ApprovalStore:
             self._slot_digest = new_cur.digest() if new_cur is not None else None
             return self._current
 
-    def clear(self, reason: str = "") -> None:
+    def clear(self, reason: str = "", *, expected_generation: Optional[int] = None) -> bool:
         with self._lock:
+            if expected_generation is not None and self._generation != expected_generation:
+                return False
             had = self._current is not None or self._active_auth is not None
             self._current = None
             self._active_auth = None
@@ -551,3 +563,4 @@ class ApprovalStore:
             self._generation += 1
         if had and reason:
             logger.info(f"🛡️ Cleared pending approval: reason={reason}")
+        return True

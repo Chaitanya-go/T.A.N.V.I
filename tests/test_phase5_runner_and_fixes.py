@@ -92,7 +92,7 @@ def test_whatsapp_send_cancels_before_enter_on_abort_conditions(trigger):
     )
     store.set(approval)
     taken, gen = store.take_with_generation()
-    auth = store.authorize(taken, send_call, expected_generation=gen, now=now_box[0])
+    auth = store.authorize(taken, send_call, confirmed=True, expected_generation=gen, now=now_box[0])
     assert auth is not None
 
     call_n = [0]
@@ -205,7 +205,7 @@ def test_approval_replay_and_post_clear_rejected_by_action_gate():
 
     # 2. Clearing ApprovalStore invalidates issued ExecutionAuthorization
     taken, gen = store.take_with_generation()
-    auth = store.authorize(taken, call, expected_generation=gen, now=101.0)
+    auth = store.authorize(taken, call, confirmed=True, expected_generation=gen, now=101.0)
     assert isinstance(auth, ExecutionAuthorization)
     store.clear("panic")
     res_cleared = gate.execute(call, taken, authorization=auth, now=102.0)
@@ -474,20 +474,21 @@ def test_phase5_review_2_authorization_non_reissuable_and_binds_metadata():
     )
     store.set(wa_approval)
 
-    # 1. Pre-confirmation authorize MUST be rejected (not yet taken/confirmed)
-    assert store.authorize(wa_approval, send_call, expected_generation=store.generation, now=101.0) is None
-    # 2. confirmed=False MUST be rejected
+    # 1. Pre-confirmation authorize MUST be rejected (even with confirmed=True)
+    assert store.authorize(wa_approval, send_call, confirmed=True, expected_generation=store.generation, now=101.0) is None
+    # 2. Default confirmed (False) and confirmed=False MUST be rejected
     taken, gen = store.take_with_generation()
+    assert store.authorize(taken, send_call, expected_generation=gen, now=101.0) is None
     assert store.authorize(taken, send_call, confirmed=False, expected_generation=gen, now=101.0) is None
 
     # 3. Altered WhatsApp metadata MUST be rejected by authorize AND consume_authorization
     tampered = replace(taken, expected_recipient="Attacker", expected_draft="Evil draft")
-    assert store.authorize(tampered, send_call, expected_generation=gen, now=101.0) is None
+    assert store.authorize(tampered, send_call, confirmed=True, expected_generation=gen, now=101.0) is None
 
     # 4. Valid single issuance succeeds ONCE; second authorize call (reissuance) returns None
-    auth = store.authorize(taken, send_call, expected_generation=gen, now=101.0)
+    auth = store.authorize(taken, send_call, confirmed=True, expected_generation=gen, now=101.0)
     assert auth is not None
-    assert store.authorize(taken, send_call, expected_generation=gen, now=101.0) is None
+    assert store.authorize(taken, send_call, confirmed=True, expected_generation=gen, now=101.0) is None
 
     # 5. Tampered approval with original auth is rejected by ActionGate.execute()
     res_tampered = gate.execute(send_call, tampered, authorization=auth, now=102.0)
@@ -499,7 +500,7 @@ def test_phase5_review_2_authorization_non_reissuable_and_binds_metadata():
     store2.set(wa_approval)
     t2, g2 = store2.take_with_generation()
     store2.clear("cancelled")
-    assert store2.authorize(t2, send_call, now=102.0) is None
+    assert store2.authorize(t2, send_call, confirmed=True, now=102.0) is None
 
 
 def test_phase5_review_3_word_report_quarterly_title_and_invalid_graceful_error():
@@ -536,14 +537,14 @@ def test_phase5_review_4_atomic_write_and_safe_cleanup_never_deletes_replacement
     assert res_race["requires_permission"] is True
     assert target_txt.read_text(encoding="utf-8") == "KEEP_ME"
 
-    # Exception cleanup checks inode ownership (different inode is never unlinked)
-    from tanvi.actions.write_paths import unlink_if_owned
+    # Temp-file staging never deletes an existing/replacement destination file
+    from tanvi.actions.write_paths import atomic_write_new_file
     unrelated = tmp_path / "unrelated.txt"
     unrelated.write_text("DO_NOT_DELETE", encoding="utf-8")
-    real_stat = os.stat(unrelated)
-    fake_owned = (int(real_stat.st_dev), int(real_stat.st_ino) + 999999)
-    unlink_if_owned(str(unrelated), fake_owned)
+    with pytest.raises(FileExistsError):
+        atomic_write_new_file(str(unrelated), "SHOULD_NOT_OVERWRITE")
     assert unrelated.read_text(encoding="utf-8") == "DO_NOT_DELETE"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["atomic.txt", "unrelated.txt"]
 
 
 def test_phase5_review_5_whatsapp_requires_fresh_element_com_focus_and_window():
@@ -679,4 +680,199 @@ def test_phase5_review_7_repeated_downloads_reroute_does_not_loop(tmp_path):
         assert orch.approvals.peek() is None
         assert len(wrote_calls) == 1
         assert wrote_calls[0][1] is True and wrote_calls[0][2] is True
+
+
+# ---------------------------------------------------------------------------
+# Phase VI Review Regressions (#1–#6)
+# ---------------------------------------------------------------------------
+
+def test_phase6_review_1_authorize_requires_confirmed_true_and_rejects_tampered_auth():
+    hands = MagicMock()
+    hands.execute_action.return_value = {"success": True, "message": "Ok"}
+    store = ApprovalStore()
+    gate = ActionGate(dry_run=False, hands=hands, approval_store=store)
+
+    call = from_native_call({"name": "hotkey", "args": {"param": "win+r"}, "id": "p6-1"})
+    verdict = gate.check(call, TurnContext())
+    pending = PendingApproval.from_verdict(verdict, created_at=100.0, ttl_seconds=30.0)
+    store.set(pending)
+    taken, gen = store.take_with_generation()
+
+    # Without explicit confirmed=True -> rejected
+    assert store.authorize(taken, call, expected_generation=gen, now=101.0) is None
+
+    auth = store.authorize(taken, call, confirmed=True, expected_generation=gen, now=101.0)
+    assert auth is not None
+
+    # Altered ExecutionAuthorization metadata (even keeping original token!) -> rejected
+    for tampered_auth in (
+        replace(auth, expires_at=auth.expires_at + 9999.0),
+        replace(auth, rule_id="allow.spoofed"),
+        replace(auth, approval_digest="0" * 64),
+        replace(auth, _store=None),
+    ):
+        res = gate.execute(call, taken, authorization=tampered_auth, now=102.0)
+        assert res["success"] is False and res["denied"] is True
+        assert res["rule_id"] == "fail_closed.authorization_tampered"
+        hands.execute_action.assert_not_called()
+
+
+def test_phase6_review_2_write_paths_preserve_all_segments_disable_fuzzy_and_bind_abspath(tmp_path):
+    from tanvi.actions.write_paths import resolve_target_write_path
+
+    # 1. Nested non-existent subdirectories MUST all be preserved
+    nested = resolve_target_write_path("Downloads/NewFolder/Private/notes.txt")
+    expected_nested = os.path.abspath(
+        os.path.join(os.path.expanduser("~/Downloads"), "NewFolder", "Private", "notes.txt")
+    )
+    assert nested == expected_nested
+
+    # 2. Fuzzy/prefix redirect disabled for writes ("Work" MUST NOT become "Work Archive")
+    (tmp_path / "Work Archive").mkdir()
+    with patch("tanvi.actions.write_paths.PROJECT_ROOT", tmp_path):
+        work_dest = resolve_target_write_path("Work/notes.txt")
+    assert work_dest == os.path.abspath(str(tmp_path / "Work" / "notes.txt"))
+
+    # 3. Relative write path resolves & binds absolute destination BEFORE requesting approval
+    orch = _make_orchestrator(dry_run=False, hands=DesktopController(uia=None))
+    with patch("tanvi.actions.write_paths.PROJECT_ROOT", tmp_path):
+        runner = orch._get_runner()
+        step = runner.run(
+            [parse_action("write_file: Work/notes.txt | hello")],
+            "save note",
+            b"IMG",
+            1,
+            tainted=True,
+        )
+    assert step.status is StepStatus.PERMISSION
+    cur = orch.approvals.peek()
+    expected_abs = os.path.abspath(str(tmp_path / "Work" / "notes.txt"))
+    assert cur is not None
+    assert cur.target == expected_abs
+    assert cur.call.param == f"{expected_abs} | hello"
+
+
+def test_phase6_review_3_whatsapp_checks_foreground_hwnd_and_preserves_draft_case():
+    hands = DesktopController(uia=MagicMock())
+    hands.uia.is_available.return_value = True
+    hands.open_application = lambda _: {"success": True}
+    hands._bring_window_to_foreground = lambda _: 101
+    hands.click_screen = MagicMock(return_value={"success": True})
+    hands._press_key = MagicMock()
+
+    # 1. Foreground switched to ANOTHER window whose title ALSO contains "WhatsApp" (hwnd 202 != 101)
+    el = SimpleNamespace(
+        CurrentHasKeyboardFocus=1,
+        GetCurrentPattern=lambda _: SimpleNamespace(CurrentValue="Secret Case"),
+    )
+    hands.uia.find_window_handle.return_value = 101  # background WhatsApp still exists!
+    hands._inspect_whatsapp_chat_box = MagicMock(
+        return_value=({"name": "Type a message to Alex", "center": (900, 820)}, "Alex", el)
+    )
+    hands.get_active_window = MagicMock(side_effect=[
+        {"success": True, "active_title": "WhatsApp", "active_hwnd": 101},
+        {"success": True, "active_title": "WhatsApp", "active_hwnd": 101},
+        {"success": True, "active_title": "Fake WhatsApp Overlay", "active_hwnd": 202},
+    ])
+    res_hwnd = hands.confirm_whatsapp_send(
+        expected_recipient="Alex",
+        expected_draft="Secret Case",
+        expected_hwnd=101,
+    )
+    assert res_hwnd["success"] is False
+    assert "handle" in res_hwnd["message"].lower()
+    hands._press_key.assert_not_called()
+
+    # 2. Case-sensitive draft difference MUST abort instead of casefolding
+    hands.get_active_window = lambda: {"success": True, "active_title": "WhatsApp", "active_hwnd": 101}
+    res_case = hands.confirm_whatsapp_send(
+        expected_recipient="Alex",
+        expected_draft="Secret Case",
+        expected_hwnd=101,
+    )
+    assert res_case["success"] is True  # exact case succeeds
+    assert [c.args[0] for c in hands._press_key.call_args_list] == [VK_RETURN]
+
+    hands._press_key.reset_mock()
+    wrong_case_el = SimpleNamespace(
+        CurrentHasKeyboardFocus=1,
+        GetCurrentPattern=lambda _: SimpleNamespace(CurrentValue="secret case"),
+    )
+    hands._inspect_whatsapp_chat_box = MagicMock(
+        return_value=({"name": "Type a message to Alex", "center": (900, 820)}, "Alex", wrong_case_el)
+    )
+    res_mismatch_case = hands.confirm_whatsapp_send(
+        expected_recipient="Alex",
+        expected_draft="Secret Case",
+        expected_hwnd=101,
+    )
+    assert res_mismatch_case["success"] is False
+    hands._press_key.assert_not_called()
+
+
+def test_phase6_review_4_delayed_denial_or_unrelated_reply_never_clears_newer_approval():
+    orch = _make_orchestrator()
+    older = parse_action("type: old")
+    newer = parse_action("open_url: https://safe.example")
+    orch._set_pending_permission({"action_type": "type", "target": "old", "param": "old", "call": older})
+    newer_app = PendingApproval.from_verdict(
+        Verdict(Decision.NEEDS_APPROVAL, "high", "Open safe URL?", "taint.sensitive", newer)
+    )
+
+    def _race_classify(text, pending_action_type=""):
+        # Concurrent newer approval arrives while older reply is being classified
+        orch.approvals.set(newer_app)
+        return "negative" if "no" in text.lower() else None
+
+    with patch("tanvi.agent.approval_flow.classify_confirmation", side_effect=_race_classify):
+        # Delayed negative response clears only its own generation — newer approval stays intact
+        assert orch._execute_pending_permission("no") is True
+        assert orch.approvals.peek() is newer_app
+
+        # Setup again for delayed unrelated reply
+        orch._set_pending_permission({"action_type": "type", "target": "old", "param": "old", "call": older})
+        assert orch._execute_pending_permission("what time is it") is False
+        assert orch.approvals.peek() is newer_app
+
+
+def test_phase6_review_5_atomic_temp_staging_never_unlinks_replacement_destination(tmp_path):
+    from tanvi.actions.write_paths import atomic_write_new_file
+
+    target = tmp_path / "dest.txt"
+    replacement_data = "REPLACEMENT_MUST_SURVIVE"
+
+    real_link = os.link
+
+    def _race_before_link(src, dst):
+        # Simulate another process creating the replacement file right before link()
+        with open(dst, "w", encoding="utf-8") as f:
+            f.write(replacement_data)
+        return real_link(src, dst)
+
+    with patch("tanvi.actions.write_paths.os.link", side_effect=_race_before_link):
+        with pytest.raises(FileExistsError):
+            atomic_write_new_file(str(target), "AI_DATA")
+
+    assert target.read_text(encoding="utf-8") == replacement_data
+    assert [p.name for p in tmp_path.iterdir()] == ["dest.txt"]
+
+
+def test_phase6_review_6_dry_run_strips_passive_and_combined_claims_keeping_facts():
+    orch = _make_orchestrator(dry_run=True, hands=MagicMock())
+    orch.web_searcher.search.return_value = "Pune 28C"
+    orch.llm = MagicMock()
+    orch.llm.system_prompt = "sys"
+    orch.llm.history = [{"role": "system", "content": "sys"}]
+    orch.llm.last_tool_calls = []
+    orch.llm.chat_stream.side_effect = [
+        iter(["<ACTION>type: test</ACTION><SEARCH>weather Pune</SEARCH>"]),
+        iter(["Your note was typed and it is 28 degrees in Pune."]),
+    ]
+    res = orch._run_turn_engine("type test and check Pune weather")
+    assert res["status"] == "complete"
+    low = res["speech"].lower()
+    assert "your note was typed" not in low
+    assert "28 degrees in pune" in low
+    assert "dry-run active: skipped action 'type'" in low
+
 

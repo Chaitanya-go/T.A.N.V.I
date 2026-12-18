@@ -90,7 +90,7 @@ def test_action_gate_execute_enforces_fingerprint_expiry_and_gate_rules():
 
     # 3. Issue single-use authorization; fingerprint mismatch -> denied, never executes
     taken, gen = store.take_with_generation()
-    auth = store.authorize(taken, call, expected_generation=gen, now=105.0)
+    auth = store.authorize(taken, call, confirmed=True, expected_generation=gen, now=105.0)
     assert auth is not None
     other_call = from_native_call({"name": "open_url", "args": {"param": "https://evil.com"}, "id": "u-1"})
     res_mismatch = gate.execute(other_call, taken, authorization=auth, now=105.0)
@@ -107,7 +107,7 @@ def test_action_gate_execute_enforces_fingerprint_expiry_and_gate_rules():
     # 5. Re-authorize & execute once -> executes with confirmed=True once
     store.set(approval)
     taken2, gen2 = store.take_with_generation()
-    auth2 = store.authorize(taken2, call, expected_generation=gen2, now=105.0)
+    auth2 = store.authorize(taken2, call, confirmed=True, expected_generation=gen2, now=105.0)
     res_ok = gate.execute(call, taken2, authorization=auth2, now=110.0)
     assert res_ok["success"] is True
     hands.execute_action.assert_called_once_with(call, confirmed=True)

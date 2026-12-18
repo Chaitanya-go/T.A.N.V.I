@@ -8,13 +8,16 @@ ActionGate destination inspection, and PendingApproval validation/rerouting.
 import difflib
 import os
 import re
-from typing import Tuple
+import tempfile
+from typing import Tuple, Union
 
 from tanvi.paths import PROJECT_ROOT
 
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
 
-def resolve_folder_path(folder_path: str) -> str:
-    """Resolves named folders and relative subfolders including fuzzy subfolder matching."""
+
+def resolve_folder_path(folder_path: str, *, fuzzy: bool = True) -> str:
+    """Resolves named folders and relative subfolders; preserves every requested segment."""
     if not folder_path:
         return str(PROJECT_ROOT)
 
@@ -24,6 +27,9 @@ def resolve_folder_path(folder_path: str) -> str:
 
     if not clean or clean in (".", "workspace", "project", "tanvi"):
         return str(PROJECT_ROOT)
+
+    if _WIN_DRIVE_RE.match(clean) and not os.path.isabs(clean):
+        return os.path.abspath(clean)
 
     expanded = os.path.expanduser(clean)
     if os.path.isdir(expanded):
@@ -44,7 +50,7 @@ def resolve_folder_path(folder_path: str) -> str:
         sub_parts = parts[1:]
     elif os.path.isabs(expanded):
         parent_dir, trailing_seg = os.path.split(os.path.abspath(expanded))
-        if trailing_seg and os.path.isdir(parent_dir):
+        if fuzzy and trailing_seg and os.path.isdir(parent_dir):
             cur_dir = parent_dir
             sub_parts = [trailing_seg]
         else:
@@ -52,7 +58,7 @@ def resolve_folder_path(folder_path: str) -> str:
     else:
         cur_dir = str(PROJECT_ROOT)
         sub_parts = parts
-        if not os.path.exists(os.path.join(cur_dir, parts[0])):
+        if fuzzy and not os.path.exists(os.path.join(cur_dir, parts[0])):
             for cand_root in [
                 os.path.expanduser("~/Downloads"),
                 os.path.expanduser("~/Desktop"),
@@ -67,10 +73,14 @@ def resolve_folder_path(folder_path: str) -> str:
         if os.path.isdir(exact):
             cur_dir = os.path.abspath(exact)
             continue
+        if not fuzzy:
+            cur_dir = os.path.abspath(exact)
+            continue
         try:
             dirs = [d for d in os.listdir(cur_dir) if os.path.isdir(os.path.join(cur_dir, d))]
         except OSError:
-            return os.path.abspath(os.path.join(cur_dir, seg))
+            cur_dir = os.path.abspath(exact)
+            continue
 
         ci_match = next((d for d in dirs if d.lower() == seg.lower()), None)
         if ci_match:
@@ -82,24 +92,27 @@ def resolve_folder_path(folder_path: str) -> str:
             cur_dir = os.path.abspath(os.path.join(cur_dir, prefix_match))
             continue
 
-        fuzzy = difflib.get_close_matches(seg, dirs, n=1, cutoff=0.55)
-        if fuzzy:
-            cur_dir = os.path.abspath(os.path.join(cur_dir, fuzzy[0]))
+        close = difflib.get_close_matches(seg, dirs, n=1, cutoff=0.55)
+        if close:
+            cur_dir = os.path.abspath(os.path.join(cur_dir, close[0]))
             continue
 
-        return os.path.abspath(os.path.join(cur_dir, seg))
+        cur_dir = os.path.abspath(exact)
 
     return cur_dir
 
 
 def resolve_target_write_path(raw_path: str) -> str:
-    """Resolves destination paths for writing files, anchoring relative paths to PROJECT_ROOT."""
+    """Strictly resolves write destination paths without fuzzy/prefix folder matching."""
     clean_path = re.sub(r"^(?:tanvi|t\.a\.n\.v\.i)[\\/]", "", (raw_path or "").strip().strip('"').strip("'"), flags=re.IGNORECASE)
     clean_path = clean_path.replace("\\", "/")
 
+    if _WIN_DRIVE_RE.match(clean_path) and not os.path.isabs(clean_path):
+        return os.path.abspath(clean_path)
+
     if "/" in clean_path and not os.path.isabs(clean_path):
         dir_part, fname = clean_path.rsplit("/", 1)
-        resolved_dir = resolve_folder_path(dir_part)
+        resolved_dir = resolve_folder_path(dir_part, fuzzy=False)
         return os.path.abspath(os.path.join(resolved_dir, fname))
 
     if not os.path.isabs(clean_path) and not clean_path.startswith((".", "/")):
@@ -163,20 +176,37 @@ def allowed_write_destinations(action_name: str, orig_param: str) -> Tuple[str, 
     )
 
 
-def owned_file_identity(fd: int) -> Tuple[int, int]:
-    """Returns (st_dev, st_ino) for an open file descriptor when supported by the OS."""
-    st = os.fstat(fd)
-    return int(getattr(st, "st_dev", 0) or 0), int(getattr(st, "st_ino", 0) or 0)
-
-
-def unlink_if_owned(filepath: str, owned_id: Tuple[int, int]) -> None:
-    """Deletes filepath only if it still refers to the same inode we exclusively created."""
-    dev, ino = owned_id
-    if not ino:
-        return
+def atomic_write_new_file(filepath: str, data: Union[bytes, str]) -> None:
+    """
+    Writes to an exclusively owned temp file first, then publishes atomically at filepath
+    without overwriting any existing file or unlinking the final destination on error.
+    """
+    abs_path = os.path.abspath(filepath)
+    parent_dir = os.path.dirname(abs_path)
+    os.makedirs(parent_dir, exist_ok=True)
+    is_bytes = isinstance(data, (bytes, bytearray))
+    fd, tmp_path = tempfile.mkstemp(prefix=".tanvi_tmp_", dir=parent_dir)
     try:
-        cur = os.stat(filepath)
-        if int(getattr(cur, "st_dev", 0) or 0) == dev and int(getattr(cur, "st_ino", 0) or 0) == ino:
-            os.unlink(filepath)
-    except OSError:
-        pass
+        if is_bytes:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(data)
+        try:
+            os.link(tmp_path, abs_path)
+        except OSError as link_err:
+            if isinstance(link_err, FileExistsError):
+                raise
+            dest_fd = os.open(abs_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            if is_bytes:
+                with os.fdopen(dest_fd, "wb") as df:
+                    df.write(data)
+            else:
+                with os.fdopen(dest_fd, "w", encoding="utf-8") as df:
+                    df.write(data)
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass

@@ -10,7 +10,7 @@ Hardened against:
 import re
 import subprocess
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 import urllib.parse
 import webbrowser
 
@@ -40,7 +40,8 @@ def _recipients_match(expected: str, detected: str) -> bool:
 
 
 def _normalize_draft(text: str) -> str:
-    return " ".join((text or "").split()).casefold()
+    """Preserves case-sensitive draft content while normalizing whitespace boundaries."""
+    return " ".join((text or "").split())
 
 
 def _is_verified_focus(el) -> bool:
@@ -97,6 +98,21 @@ class MessagingMixin:
         except Exception:
             return None
 
+    @staticmethod
+    def _verify_foreground_whatsapp(win: Any, expected_hwnd: Optional[int], find_hwnd_fn=None) -> Optional[str]:
+        """Returns error message if foreground window is not the approved WhatsApp HWND/title, else None."""
+        fg_title = (win.get("active_title") if isinstance(win, dict) else "") or ""
+        if "whatsapp" not in fg_title.lower():
+            return f"Safety check: Active foreground window is '{fg_title or 'unknown'}', not WhatsApp. Refusing to send."
+        if expected_hwnd is not None:
+            if isinstance(win, dict) and ("active_hwnd" in win or "hwnd" in win):
+                fg_hwnd = win.get("active_hwnd") if "active_hwnd" in win else win.get("hwnd")
+                if fg_hwnd != expected_hwnd:
+                    return "Safety check: Foreground WhatsApp window handle changed before sending. Refusing to send."
+            elif find_hwnd_fn is not None and find_hwnd_fn() != expected_hwnd:
+                return "Safety check: WhatsApp window handle changed before sending. Refusing to send."
+        return None
+
     def confirm_whatsapp_send(
         self,
         expected_recipient: str = "",
@@ -108,8 +124,8 @@ class MessagingMixin:
         """
         Brings WhatsApp back to the foreground, strictly requires WhatsApp to be the
         active foreground window, and verifies bound window handle, control name, exact
-        UIA recipient, verified input element focus, unchanged nonempty draft content,
-        and cancellation/validity callback immediately before pressing Enter to send.
+        UIA recipient, verified input element focus, unchanged case-sensitive nonempty draft
+        content, foreground HWND, and cancellation immediately before pressing Enter to send.
         """
         def _cancelled() -> bool:
             return valid_check is not None and not valid_check()
@@ -126,27 +142,16 @@ class MessagingMixin:
         time.sleep(0.15)
         if _cancelled():
             return {"success": False, "aborted": True, "message": "Safety check: Message send was cancelled before focusing WhatsApp."}
-        win = self.get_active_window()
-        fg_title = (win.get("active_title") or "").lower()
-        if "whatsapp" not in fg_title:
-            return {
-                "success": False,
-                "message": f"Safety check: Active foreground window is '{win.get('active_title') or 'unknown'}', not WhatsApp. Refusing to send.",
-            }
-
         if not self.uia or not self.uia.is_available():
             return {
                 "success": False,
                 "message": "Safety check: Windows UI Automation is unavailable to verify the active WhatsApp recipient before sending. Refusing to send.",
             }
 
-        if expected_hwnd is not None:
-            current_hwnd = self.uia.find_window_handle("WhatsApp")
-            if current_hwnd != expected_hwnd:
-                return {
-                    "success": False,
-                    "message": "Safety check: WhatsApp window handle changed before sending. Refusing to send.",
-                }
+        find_hwnd = lambda: self.uia.find_window_handle("WhatsApp")
+        fg_err = self._verify_foreground_whatsapp(self.get_active_window(), expected_hwnd, find_hwnd)
+        if fg_err:
+            return {"success": False, "message": fg_err}
 
         msg_ctrl, detected_recipient, msg_el = self._inspect_whatsapp_chat_box()
         if not msg_ctrl:
@@ -186,17 +191,9 @@ class MessagingMixin:
         # Re-verify cancellation, foreground window, handle, control, recipient, focus, and draft right before Enter
         if _cancelled():
             return {"success": False, "aborted": True, "message": "Safety check: Message send was cancelled during verification."}
-        win_after = self.get_active_window()
-        if "whatsapp" not in (win_after.get("active_title") or "").lower():
-            return {
-                "success": False,
-                "message": "Safety check: WhatsApp lost foreground focus before sending. Refusing to send.",
-            }
-        if expected_hwnd is not None and self.uia.find_window_handle("WhatsApp") != expected_hwnd:
-            return {
-                "success": False,
-                "message": "Safety check: WhatsApp window handle changed before sending. Refusing to send.",
-            }
+        fg_err_after = self._verify_foreground_whatsapp(self.get_active_window(), expected_hwnd, find_hwnd)
+        if fg_err_after:
+            return {"success": False, "message": fg_err_after}
         msg_ctrl_after, detected_after, msg_el_after = self._inspect_whatsapp_chat_box()
         if not msg_ctrl_after or msg_el_after is None:
             return {
@@ -225,13 +222,10 @@ class MessagingMixin:
                 "success": False,
                 "message": "Safety check: WhatsApp draft changed or could not be verified before sending. Refusing to send.",
             }
-        # Final check immediately before VK_RETURN: foreground window, focus, and cancellation
-        win_final = self.get_active_window()
-        if "whatsapp" not in (win_final.get("active_title") or "").lower():
-            return {
-                "success": False,
-                "message": "Safety check: Foreground window changed from WhatsApp right before sending. Refusing to send.",
-            }
+        # Final check immediately before VK_RETURN: foreground HWND, title, fresh focus, and cancellation
+        fg_err_final = self._verify_foreground_whatsapp(self.get_active_window(), expected_hwnd, find_hwnd)
+        if fg_err_final:
+            return {"success": False, "message": fg_err_final}
         if not _is_verified_focus(msg_el_after):
             return {
                 "success": False,
@@ -347,7 +341,9 @@ class MessagingMixin:
 
         target_label = contact if (contact and not is_pronoun_or_current) else (detected_recipient or "recipient")
         expected_recip = detected_recipient or (contact if not is_pronoun_or_current else "")
-        wa_hwnd = self.uia.find_window_handle("WhatsApp") if (self.uia and self.uia.is_available()) else None
+        win_fg = self.get_active_window()
+        fg_hwnd = win_fg.get("active_hwnd") if (isinstance(win_fg, dict) and "whatsapp" in (win_fg.get("active_title") or "").lower()) else None
+        wa_hwnd = fg_hwnd if fg_hwnd is not None else (self.uia.find_window_handle("WhatsApp") if (self.uia and self.uia.is_available()) else None)
         recipient_note = f" (chat box reports: '{detected_recipient}')" if detected_recipient else ""
         return {
             "success": False,

@@ -569,21 +569,39 @@ class TanviOrchestrator:
 
     @staticmethod
     def _filter_dry_run_contradictions(text: str) -> str:
-        """Drops unverified execution-claim sentences when dry-run skipped mutations, keeping factual answers."""
+        """Strips active or passive execution-claim clauses during dry-run while preserving factual clauses."""
         clean = (text or "").strip()
         if not clean:
             return ""
         claim_re = re.compile(
             r"\b(?:"
-            r"i(?:'ve| have)?\s+(?:just\s+)?(?:typed|written|wrote|saved|created|deleted|opened|closed|clicked|pressed|sent|run|executed|updated|changed|remembered|set)"
-            r"|i\s+(?:typed|wrote|saved|created|deleted|opened|closed|clicked|pressed|sent|ran|executed|updated|changed|remembered|set)\b"
+            r"i(?:'ve| have)?\s+(?:just\s+)?(?:typed|written|wrote|saved|created|deleted|opened|closed|clicked|pressed|sent|ran|run|executed|updated|changed|remembered|set)"
+            r"|(?:your|the)\s+(?:note|message|draft|text|file|report|document|memory|command|url|app)\s+(?:was|has\s+been|is(?:\s+now)?)\s+(?:typed|written|saved|created|deleted|opened|closed|clicked|pressed|sent|executed|updated)"
             r"|successfully\s+(?:typed|wrote|saved|created|deleted|opened|closed|clicked|pressed|sent|executed|updated)"
             r"|message\s+has\s+been\s+sent"
+            r"|memory\s+(?:was\s+)?updated"
             r")\b",
             re.IGNORECASE,
         )
-        kept = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean) if s.strip() and not claim_re.search(s)]
-        return " ".join(kept).strip()
+        clause_split_re = re.compile(r"\s*(?:,|;|\s+and\s+|\s+but\s+)\s*", re.IGNORECASE)
+        kept_sentences = []
+        for sent in re.split(r"(?<=[.!?])\s+", clean):
+            s = sent.strip()
+            if not s:
+                continue
+            if not claim_re.search(s):
+                kept_sentences.append(s)
+                continue
+            trailing_punct = s[-1] if s[-1] in ".!?" else ""
+            core = s[:-1] if trailing_punct else s
+            clauses = [c.strip() for c in clause_split_re.split(core) if c.strip()]
+            factual = [c for c in clauses if not claim_re.search(c)]
+            if factual:
+                joined = ", ".join(factual)
+                if joined and joined[0].islower():
+                    joined = joined[0].upper() + joined[1:]
+                kept_sentences.append(f"{joined}{trailing_punct or '.'}")
+        return " ".join(kept_sentences).strip()
 
     # ------------------------------------------------------------------
     # Unified Closed-Loop Turn Engine (shared by process_text_turn & run)
@@ -829,10 +847,17 @@ class TanviOrchestrator:
                 else:
                     if captured_screen:
                         active_image = captured_screen
+                    dry_note = (
+                        f"Execution Status: Dry-run skipped {', '.join(turn_skipped_dry_ops)}. "
+                        "Provide ONLY factual observation answers; do NOT claim any action ran."
+                        if (turn_skipped_dry_ops and not action_obs)
+                        else ""
+                    )
                     obs_parts = [p for p in (
                         action_obs,
                         f"System Note: {search_obs}" if search_obs else "",
                         f"System Note: {screen_obs}" if screen_obs else "",
+                        f"System Note: {dry_note}" if dry_note else "",
                     ) if p]
                     llm_prompt = "\n\n".join(obs_parts)
                 continue

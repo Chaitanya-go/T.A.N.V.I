@@ -150,7 +150,7 @@ def handle_reply(
     say = speak_fn or default_say or (lambda _msg: None)
 
     if approval.expired(time.monotonic()):
-        store.clear("expired")
+        store.clear("expired", expected_generation=taken_gen)
         logger.info(f"⏱️ Pending approval expired after {approval.ttl_seconds:.0f}s; cleared.")
         return False
 
@@ -247,20 +247,20 @@ def handle_reply(
                 try:
                     amended = approval.amend_destination(reroute_folder)
                 except ValueError:
-                    store.clear("invalid_reroute_path")
+                    store.clear("invalid_reroute_path", expected_generation=taken_gen)
                     logger.warning(f"🛡️ Rejected invalid reroute filename for {approved_call.name}; decision=rejected_path")
                     say("I couldn't determine a valid filename for that destination.")
                     return True
                 new_path = amended.target
                 b_name = os.path.basename(new_path)
                 if is_protected_path(new_path):
-                    store.clear("protected_reroute_path")
+                    store.clear("protected_reroute_path", expected_generation=taken_gen)
                     logger.warning(f"🛡️ Safety Shield blocked rerouted write for {approved_call.name}; decision=blocked_protected")
                     say(f"Safety Shield: I cannot write to protected file '{b_name}'.")
                     return True
                 if os.path.exists(new_path) and approval.overwrite_confirmed_path != new_path:
                     if dry_run:
-                        store.clear("dry_run_reroute_overwrite")
+                        store.clear("dry_run_reroute_overwrite", expected_generation=taken_gen)
                         if hud:
                             hud.set_state("dry_run", b_name)
                         say(f"Dry-run active: previewed overwrite of '{b_name}' in {reroute_folder} without mutating desktop.")
@@ -387,7 +387,7 @@ def handle_reply(
         return True
 
     elif resp_type == "negative":
-        store.clear("denied")
+        store.clear("denied", expected_generation=taken_gen)
         denied_act = approval.raw_action_type if isinstance(approval.raw_action_type, str) else "unknown"
         logger.info(f"🛡️ User DENIED permission: action={denied_act}, decision=denied")
         if approval.is_send_message:
@@ -396,6 +396,6 @@ def handle_reply(
             say("Understood, action cancelled.")
         return True
 
-    store.clear("unrelated")
+    store.clear("unrelated", expected_generation=taken_gen)
     logger.info("🛡️ Unrelated query received; clearing stale pending permission.")
     return False

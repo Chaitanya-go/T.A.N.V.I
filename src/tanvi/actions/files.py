@@ -21,10 +21,9 @@ from tanvi.actions.common import (
     send_to_recycle_bin,
 )
 from tanvi.actions.write_paths import (
-    owned_file_identity,
+    atomic_write_new_file,
     resolve_folder_path,
     resolve_target_write_path,
-    unlink_if_owned,
 )
 from tanvi.safety.policy import (
     DANGEROUS_FILE_EXTENSIONS,
@@ -521,14 +520,7 @@ class FilesMixin:
                     title = os.path.splitext(file_basename)[0].replace("_", " ")
                     self._save_docx(filepath, title, content, allow_overwrite=allow_overwrite)
                 elif not allow_overwrite:
-                    fd = os.open(filepath, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                    owned_id = owned_file_identity(fd)
-                    try:
-                        with os.fdopen(fd, "w", encoding="utf-8") as f:
-                            f.write(content)
-                    except Exception:
-                        unlink_if_owned(filepath, owned_id)
-                        raise
+                    atomic_write_new_file(filepath, content)
                 else:
                     with open(filepath, "w", encoding="utf-8") as f:
                         f.write(content)
