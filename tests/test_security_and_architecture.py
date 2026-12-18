@@ -667,6 +667,20 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         self.assertEqual(orch.pending_remaining_actions, [])
         self.assertFalse(orch.pending_tainted)
 
+    def test_missing_gemini_key_uses_fallback_ollama_model(self):
+        from tanvi.agent.llm import LLMClient
+
+        client = LLMClient(
+            model_name="gemini-3.5-flash-lite",
+            system_prompt="sys",
+            provider="gemini",
+            api_key="",
+            fallback_model="qwen2.5:3b",
+            persist_chat_history=False,
+        )
+        self.assertEqual(client.provider, "ollama")
+        self.assertEqual(client.model, "qwen2.5:3b")
+
 
 if __name__ == "__main__":
     unittest.main()

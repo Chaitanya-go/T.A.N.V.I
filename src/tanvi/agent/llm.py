@@ -114,6 +114,8 @@ class LLMClient:
                 except Exception as e:
                     logger.error(f"Failed to initialize Gemini client: {e}. Falling back to Ollama.")
                     self.provider = "ollama"
+            if self.provider == "ollama" and self.fallback_model:
+                self.model = self.fallback_model
 
         if self.provider == "ollama":
             logger.info(f"Ollama Local LLM initialized (Model: {self.model}).")
