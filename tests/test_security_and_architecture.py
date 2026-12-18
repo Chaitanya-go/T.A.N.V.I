@@ -885,6 +885,27 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         orch.stt.record_push_to_talk.assert_called_once()
         orch.stt.transcribe.assert_called_once()
 
+    def test_tainted_write_or_word_report_discloses_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            existing_doc = os.path.join(tmpdir, "Notes.docx")
+            with open(existing_doc, "wb") as f:
+                f.write(b"EXISTING_CONTENT")
+
+            orch = _make_orchestrator()
+            orch.vision.is_visual_request = lambda _: True
+            orch.vision.capture_screen = lambda: b"SCREEN"
+            orch.llm = MagicMock()
+            orch.llm.system_prompt = "sys"
+            orch.llm.history = [{"role": "system", "content": "sys"}]
+            orch.llm.last_tool_calls = []
+            orch.llm.chat_stream.side_effect = [
+                iter([f"<ACTION>create_doc: {existing_doc} | Notes | New summary</ACTION>"])
+            ]
+
+            res = orch.process_text_turn("look at screen and save summary")
+            self.assertIn("already exists and will be overwritten", res["speech"].lower())
+            self.assertEqual(orch.pending_permission["action_type"], "create_word_report")
+
 
 if __name__ == "__main__":
     unittest.main()

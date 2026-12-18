@@ -45,17 +45,9 @@ class DocumentsMixin:
         doc.save(filepath)
         return filepath
 
-    @action(
-        name="create_word_report",
-        aliases=["word_report", "create_doc", "word_document"],
-        risk="medium",
-        read_only=False,
-        description="Creates a formatted Microsoft Word (.docx) report and opens it.",
-        param_description="'topic_or_path | title | content' or 'title | content'",
-    )
-    def create_word_report(self, param: str, confirmed: bool = False) -> dict:
-        """Creates a formatted Microsoft Word document (.docx) and opens it in Word."""
-        parts = [p.strip() for p in param.split("|")]
+    def _plan_word_report(self, param: str):
+        """Parses create_word_report params into (doc_path, title, content)."""
+        parts = [p.strip() for p in (param or "").split("|")]
         if len(parts) >= 3 and parts[0].lower().endswith(".docx"):
             raw_path, title, content = parts[0], parts[1], parts[2]
             doc_path = self._resolve_target_write_path(raw_path)
@@ -73,6 +65,19 @@ class DocumentsMixin:
             content = ""
             safe_filename = re.sub(r"[^a-zA-Z0-9_\- ]", "", title).replace(" ", "_")[:40] or "Report"
             doc_path = os.path.join(os.path.expanduser("~/Documents"), f"{safe_filename}.docx")
+        return doc_path, title, content
+
+    @action(
+        name="create_word_report",
+        aliases=["word_report", "create_doc", "word_document"],
+        risk="medium",
+        read_only=False,
+        description="Creates a formatted Microsoft Word (.docx) report and opens it.",
+        param_description="'topic_or_path | title | content' or 'title | content'",
+    )
+    def create_word_report(self, param: str, confirmed: bool = False) -> dict:
+        """Creates a formatted Microsoft Word document (.docx) and opens it in Word."""
+        doc_path, title, content = self._plan_word_report(param)
 
         if is_protected_path(doc_path):
             return {

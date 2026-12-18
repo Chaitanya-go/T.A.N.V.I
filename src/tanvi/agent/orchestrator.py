@@ -604,13 +604,30 @@ class TanviOrchestrator:
                         return {"status": "done", "verified_speech": f"Dry-run preview: {verdict['reason']}", "has_typed": has_typed_in_turn}
 
                     if verdict.get("requires_permission"):
+                        verdict_spec = GLOBAL_ACTION_REGISTRY.get(verdict["action_type"])
+                        canonical_act = verdict_spec.name if verdict_spec else verdict["action_type"]
+                        resolved_param = verdict["param"]
+                        overwrite_note = ""
+                        try:
+                            if canonical_act == "create_word_report" and hasattr(self.hands, "_plan_word_report"):
+                                doc_path, title, content = self.hands._plan_word_report(verdict["param"])
+                                resolved_param = f"{doc_path} | {title} | {content}"
+                                if os.path.exists(doc_path):
+                                    overwrite_note = f" Note: '{os.path.basename(doc_path)}' already exists and will be overwritten."
+                            elif canonical_act == "write_file" and hasattr(self.hands, "_resolve_target_write_path"):
+                                raw_p = (verdict["param"] or "").split("|", 1)[0].strip().strip('"').strip("'")
+                                w_path = self.hands._resolve_target_write_path(raw_p)
+                                if os.path.exists(w_path):
+                                    overwrite_note = f" Note: '{os.path.basename(w_path)}' already exists and will be overwritten."
+                        except Exception:
+                            pass
                         perm_result = {
                             "success": False,
                             "requires_permission": True,
-                            "action_type": verdict["action_type"],
+                            "action_type": canonical_act,
                             "target": verdict["param"] or action_payload,
-                            "param": verdict["param"],
-                            "message": f"Safety check: {verdict['reason']} Should I proceed?",
+                            "param": resolved_param,
+                            "message": f"Safety check: {verdict['reason']}{overwrite_note} Should I proceed?",
                         }
                         self._set_pending_permission(
                             perm_result,
