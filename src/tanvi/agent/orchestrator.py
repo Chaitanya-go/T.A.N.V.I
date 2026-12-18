@@ -615,6 +615,7 @@ class TanviOrchestrator:
         user_text: Optional[str] = None,
         initial_image=None,
         initial_tainted: bool = False,
+        initial_external_tainted: bool = False,
         initial_has_typed: bool = False,
         initial_is_messaging_turn: Optional[bool] = None,
         max_steps: int = 6,
@@ -659,6 +660,7 @@ class TanviOrchestrator:
             active_image = self.vision.capture_screen()
 
         tainted = initial_tainted or (active_image is not None)
+        external_tainted = bool(initial_external_tainted)
         # True when the previous step's screenshot reached the model inside a native tool response
         # (not as active_image), so the blind-click guard knows the model has actually seen the screen.
         screenshot_via_tool = False
@@ -760,11 +762,15 @@ class TanviOrchestrator:
                     current_image if current_image is not None else screen_seen,
                     step_count,
                     tainted=tainted,
+                    external_tainted=external_tainted,
                     turn_has_typed=turn_has_typed,
                     is_messaging_turn_override=turn_is_messaging,
                 )
                 tainted = outcome.tainted
+                external_tainted = outcome.external_tainted
                 turn_has_typed = outcome.has_typed
+                if outcome.is_messaging_turn:
+                    turn_is_messaging = True
                 if outcome.skipped_dry_ops:
                     _note_dry_skip(outcome.skipped_dry_ops)
 
@@ -811,6 +817,7 @@ class TanviOrchestrator:
                     on_before_blocking_tool("Let me check the web for that.")
                 web_results = self.web_searcher.search(search_query)[:4000]
                 tainted = True
+                external_tainted = True
                 turn_had_observation = True
                 search_obs = (
                     f"Web Search Results for '{search_query}' "

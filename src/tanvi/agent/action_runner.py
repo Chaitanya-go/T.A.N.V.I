@@ -29,10 +29,25 @@ _VALID_DECISIONS = (Decision.ALLOW, Decision.NEEDS_APPROVAL, Decision.DRY_RUN, D
 MSG_INTENT_RE = re.compile(
     r"\b(?:whatsapp|sms|dm|direct\s+message|text\s+message)\b"
     r"|\bsend\s+(?:(?:a|the|this|that|my)\s+)?(?:message|msg|text|reply)\b"
+    r"|\breply\s+to\b"
+    r"|\blet\s+(?!(?:me|us|this|that|the|it)\b)[a-z]+\s+know\b"
+    r"|\b(?:ping|ask)\s+(?!(?:me|us|this|that|the|some|a|an|it|about|why|how|what|if|whether|for|for\s+a)\b)[a-z]+\b"
     r"|\b(?:message|text|send|tell)\s+(?!(?:me|us|this|that|the|some|a|an|it|here|in|into|inside|below|above|notepad|about|why|how|what|hi|hello|hey|them|him|her)\b)[a-z]+"
     r"|\b(?:message|text|send|tell)\s+(?:hi|hello|hey|them|him|her)\s+to\b",
     re.IGNORECASE,
 )
+
+
+def _is_whatsapp_foreground(hands: Any) -> bool:
+    """Returns True when the active foreground desktop window belongs to WhatsApp."""
+    get_win = getattr(hands, "get_active_window", None)
+    if not callable(get_win):
+        return False
+    try:
+        win = get_win()
+    except Exception:
+        return False
+    return isinstance(win, dict) and isinstance(win.get("active_title"), str) and "whatsapp" in win["active_title"].lower()
 
 
 class StepStatus(Enum):
@@ -54,6 +69,7 @@ class StepResult:
     llm_prompt: Optional[str] = None
     active_image: Optional[bytes] = None
     tainted: bool = False
+    external_tainted: bool = False
     has_typed: bool = False
     is_messaging_turn: bool = False
     permission: Optional[dict] = None
@@ -162,6 +178,7 @@ def arm_pending_permission(
     has_typed: bool = False,
     is_messaging_turn: bool = False,
     *,
+    external_tainted: bool = False,
     dry_run: bool = False,
     panic_monitor: Any = None,
     ttl_seconds: float = 45.0,
@@ -193,6 +210,7 @@ def arm_pending_permission(
             user_goal=user_goal,
             remaining=rem,
             tainted=tainted,
+            external_tainted=external_tainted,
             has_typed=has_typed,
             is_messaging_turn=is_messaging_turn,
             overwrite_confirmed_path=overwrite_confirmed_path,
@@ -206,6 +224,7 @@ def arm_pending_permission(
             user_goal=user_goal,
             remaining=rem,
             tainted=tainted,
+            external_tainted=external_tainted,
             has_typed=has_typed,
             is_messaging_turn=is_messaging_turn,
             ttl_seconds=ttl_seconds,
@@ -217,6 +236,7 @@ def arm_pending_permission(
             user_goal=user_goal,
             remaining=rem,
             tainted=tainted,
+            external_tainted=external_tainted,
             has_typed=has_typed,
             is_messaging_turn=is_messaging_turn,
             ttl_seconds=ttl_seconds,
@@ -304,6 +324,7 @@ class ActionRunner:
         step_count: int,
         *,
         tainted: bool = False,
+        external_tainted: bool = False,
         turn_has_typed: bool = False,
         is_messaging_turn_override: Optional[bool] = None,
     ) -> StepResult:
@@ -315,6 +336,7 @@ class ActionRunner:
         )
         last_verified_speech: Optional[str] = None
         became_tainted = bool(tainted)
+        became_external_taint = bool(external_tainted)
         dry_previews: List[str] = []
         skipped_dry_ops: List[str] = []
 
@@ -342,7 +364,7 @@ class ActionRunner:
             )
 
             if panic_monitor and panic_monitor.abort_event.is_set():
-                return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted, skipped_dry_ops=tuple(skipped_dry_ops))
+                return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted, external_tainted=became_external_taint, is_messaging_turn=is_messaging_turn, skipped_dry_ops=tuple(skipped_dry_ops))
 
             if call.spec is None or not call.is_consistent(GLOBAL_ACTION_REGISTRY):
                 logger.warning(f"🛡️ Rejected unknown or inconsistent ActionCall: action={call.name}, id={call.tool_call_id or 'none'}, decision=deny")
@@ -351,6 +373,8 @@ class ActionRunner:
                     speech=f"I can't run '{call.name}' because it isn't a valid registered action.",
                     has_typed=has_typed_in_turn,
                     tainted=became_tainted,
+                    external_tainted=became_external_taint,
+                    is_messaging_turn=is_messaging_turn,
                     skipped_dry_ops=tuple(skipped_dry_ops),
                 )
 
@@ -363,6 +387,7 @@ class ActionRunner:
                 return StepResult(
                     status=StepStatus.BLIND_CLICK,
                     tainted=True,
+                    external_tainted=became_external_taint,
                     has_typed=has_typed_in_turn,
                     is_messaging_turn=is_messaging_turn,
                     active_image=vision.capture_screen(),
@@ -380,13 +405,14 @@ class ActionRunner:
             ctx = TurnContext(
                 user_text=user_text,
                 tainted=became_tainted,
+                external_tainted=became_external_taint,
                 has_typed=has_typed_in_turn,
                 is_messaging_turn=is_messaging_turn,
                 confirmed=False,
             )
             verdict = safe_gate_check(gate, call, ctx, uia=uia)
             if verdict.decision is Decision.DENY:
-                return StepResult(status=StepStatus.ERROR, speech=verdict.reason, has_typed=has_typed_in_turn, tainted=became_tainted, skipped_dry_ops=tuple(skipped_dry_ops))
+                return StepResult(status=StepStatus.ERROR, speech=verdict.reason, has_typed=has_typed_in_turn, tainted=became_tainted, external_tainted=became_external_taint, is_messaging_turn=is_messaging_turn, skipped_dry_ops=tuple(skipped_dry_ops))
 
             if verdict.decision is Decision.DRY_RUN:
                 if hud:
@@ -417,6 +443,7 @@ class ActionRunner:
                             user_goal=user_text,
                             remaining_actions=remaining_after,
                             tainted=became_tainted,
+                            external_tainted=became_external_taint,
                             has_typed=has_typed_in_turn,
                             is_messaging_turn=is_messaging_turn,
                             dry_run=self._is_dry_run(),
@@ -451,6 +478,7 @@ class ActionRunner:
                             user_goal=user_text,
                             remaining_actions=remaining_after,
                             tainted=became_tainted,
+                            external_tainted=became_external_taint,
                             has_typed=has_typed_in_turn,
                             is_messaging_turn=is_messaging_turn,
                             dry_run=self._is_dry_run(),
@@ -469,10 +497,12 @@ class ActionRunner:
                         speech=f"I couldn't verify the parameters for '{call.name}': {ve}",
                         has_typed=has_typed_in_turn,
                         tainted=became_tainted,
+                        external_tainted=became_external_taint,
+                        is_messaging_turn=is_messaging_turn,
                         skipped_dry_ops=tuple(skipped_dry_ops),
                     )
                 if not armed_ok:
-                    return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted, skipped_dry_ops=tuple(skipped_dry_ops))
+                    return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted, external_tainted=became_external_taint, is_messaging_turn=is_messaging_turn, skipped_dry_ops=tuple(skipped_dry_ops))
                 armed_obj = store.peek()
                 armed = armed_obj.to_compat_dict() if armed_obj is not None else None
                 hud_label = armed.get("target", call.name) if armed else call.name
@@ -484,21 +514,25 @@ class ActionRunner:
                     speech=armed["message"] if armed else verdict.reason,
                     has_typed=has_typed_in_turn,
                     tainted=became_tainted,
+                    external_tainted=became_external_taint,
                     is_messaging_turn=is_messaging_turn,
                     skipped_dry_ops=tuple(skipped_dry_ops),
                 )
 
             if (panic_monitor and panic_monitor.abort_event.is_set()) or not store.is_valid_generation(eval_gen):
-                return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted, skipped_dry_ops=tuple(skipped_dry_ops))
+                return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted, external_tainted=became_external_taint, is_messaging_turn=is_messaging_turn, skipped_dry_ops=tuple(skipped_dry_ops))
 
             logger.info(f"🤖 AI triggered system action: action={call.name}, id={call.tool_call_id or 'none'}")
             result = hands.execute_action(call, confirmed=False)
 
-            if result.get("untrusted_content"):
+            if result.get("untrusted_content") or (call.name == "read_file" and result.get("success")):
                 became_tainted = True
+                became_external_taint = True
 
             if result.get("success") and bool(call.spec and call.spec.types_text):
                 has_typed_in_turn = True
+                if _is_whatsapp_foreground(hands):
+                    is_messaging_turn = True
                 # Never interrupt unfinished drafting or explicitly queued shortcuts/sends
                 has_unfinished_drafting = any(
                     bool(r.spec and r.spec.types_text) or r.name in {"hotkey", "whatsapp_draft", "type_enter"}
@@ -513,6 +547,7 @@ class ActionRunner:
                         TurnContext(
                             user_text=user_text,
                             tainted=became_tainted,
+                            external_tainted=became_external_taint,
                             has_typed=True,
                             is_messaging_turn=True,
                             confirmed=False,
@@ -528,6 +563,8 @@ class ActionRunner:
                             speech=synth_verdict.reason,
                             has_typed=has_typed_in_turn,
                             tainted=became_tainted,
+                            external_tainted=became_external_taint,
+                            is_messaging_turn=is_messaging_turn,
                             skipped_dry_ops=tuple(skipped_dry_ops),
                         )
                     if synth_verdict.decision is Decision.NEEDS_APPROVAL:
@@ -537,6 +574,7 @@ class ActionRunner:
                             user_goal=user_text,
                             remaining_actions=remaining_after,
                             tainted=became_tainted,
+                            external_tainted=became_external_taint,
                             has_typed=True,
                             is_messaging_turn=True,
                             dry_run=self._is_dry_run(),
@@ -545,7 +583,7 @@ class ActionRunner:
                             expected_generation=eval_gen,
                         )
                         if not armed_ok:
-                            return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted, skipped_dry_ops=tuple(skipped_dry_ops))
+                            return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted, external_tainted=became_external_taint, is_messaging_turn=is_messaging_turn, skipped_dry_ops=tuple(skipped_dry_ops))
                         armed_obj = store.peek()
                         armed = armed_obj.to_compat_dict() if armed_obj is not None else None
                         if hud:
@@ -556,6 +594,7 @@ class ActionRunner:
                             speech=armed["message"] if armed else synth_verdict.reason,
                             has_typed=has_typed_in_turn,
                             tainted=became_tainted,
+                            external_tainted=became_external_taint,
                             is_messaging_turn=True,
                             skipped_dry_ops=tuple(skipped_dry_ops),
                         )
@@ -571,6 +610,7 @@ class ActionRunner:
                     user_goal=user_text,
                     remaining_actions=remaining_after,
                     tainted=became_tainted,
+                    external_tainted=became_external_taint,
                     has_typed=has_typed_in_turn,
                     is_messaging_turn=is_messaging_turn,
                     dry_run=self._is_dry_run(),
@@ -580,7 +620,7 @@ class ActionRunner:
                     expected_generation=eval_gen,
                 )
                 if not armed_ok:
-                    return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted, skipped_dry_ops=tuple(skipped_dry_ops))
+                    return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted, external_tainted=became_external_taint, is_messaging_turn=is_messaging_turn, skipped_dry_ops=tuple(skipped_dry_ops))
                 if hud:
                     hud.set_state("permission", result.get("action_type", "") or call.name)
                 return StepResult(
@@ -589,6 +629,7 @@ class ActionRunner:
                     speech=result.get("message", "I need your permission before proceeding."),
                     has_typed=has_typed_in_turn,
                     tainted=became_tainted,
+                    external_tainted=became_external_taint,
                     is_messaging_turn=is_messaging_turn,
                     skipped_dry_ops=tuple(skipped_dry_ops),
                 )
@@ -601,7 +642,9 @@ class ActionRunner:
                     return StepResult(
                         status=StepStatus.SELF_HEAL,
                         tainted=became_tainted,
+                        external_tainted=became_external_taint,
                         has_typed=has_typed_in_turn,
+                        is_messaging_turn=is_messaging_turn,
                         skipped_dry_ops=tuple(skipped_dry_ops),
                         llm_prompt=(
                             f"System Note: Action '{action_payload}' failed with error: '{fail_msg}'.\n"
@@ -609,12 +652,12 @@ class ActionRunner:
                             "Diagnose what went wrong and either call an observation tool or honestly explain the issue."
                         ),
                     )
-                return StepResult(status=StepStatus.ERROR, speech=fail_msg, has_typed=has_typed_in_turn, tainted=became_tainted, skipped_dry_ops=tuple(skipped_dry_ops))
+                return StepResult(status=StepStatus.ERROR, speech=fail_msg, has_typed=has_typed_in_turn, tainted=became_tainted, external_tainted=became_external_taint, is_messaging_turn=is_messaging_turn, skipped_dry_ops=tuple(skipped_dry_ops))
 
             # 5. Observation continuation
             obs_prompt = observation_prompt(action_payload, result, user_text)
             if obs_prompt:
-                return StepResult(status=StepStatus.OBSERVE, llm_prompt=obs_prompt, tainted=became_tainted, has_typed=has_typed_in_turn, skipped_dry_ops=tuple(skipped_dry_ops))
+                return StepResult(status=StepStatus.OBSERVE, llm_prompt=obs_prompt, tainted=became_tainted, external_tainted=became_external_taint, has_typed=has_typed_in_turn, is_messaging_turn=is_messaging_turn, skipped_dry_ops=tuple(skipped_dry_ops))
 
             if call.name in {"draft_email", "create_word_report"}:
                 last_verified_speech = result.get("message")
@@ -625,8 +668,10 @@ class ActionRunner:
                 status=StepStatus.DRY_RUN,
                 verified_speech=combined_preview or f"Dry-run active: skipped {', '.join(skipped_dry_ops)}.",
                 tainted=became_tainted,
+                external_tainted=became_external_taint,
                 has_typed=has_typed_in_turn,
+                is_messaging_turn=is_messaging_turn,
                 skipped_dry_ops=tuple(skipped_dry_ops),
             )
 
-        return StepResult(status=StepStatus.DONE, verified_speech=last_verified_speech, tainted=became_tainted, has_typed=has_typed_in_turn)
+        return StepResult(status=StepStatus.DONE, verified_speech=last_verified_speech, tainted=became_tainted, external_tainted=became_external_taint, has_typed=has_typed_in_turn, is_messaging_turn=is_messaging_turn)

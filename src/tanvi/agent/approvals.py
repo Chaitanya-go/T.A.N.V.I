@@ -76,6 +76,7 @@ class PendingApproval:
     expected_control_name: str = ""
     has_typed: bool = False
     is_messaging_turn: bool = False
+    external_tainted: bool = False
     overwrite_confirmed_path: Optional[str] = None
     target: str = ""
     raw_action_type: Any = None
@@ -113,6 +114,7 @@ class PendingApproval:
             "user_goal": self.user_goal,
             "remaining": [r.fingerprint() if isinstance(r, ActionCall) else str(r) for r in self.remaining],
             "tainted": self.tainted,
+            "external_tainted": self.external_tainted,
             "created_at": round(self.created_at, 6),
             "ttl_seconds": round(self.ttl_seconds, 6),
             "expected_recipient": self.expected_recipient,
@@ -170,6 +172,7 @@ class PendingApproval:
         user_goal: str = "",
         remaining: Tuple[ActionCall, ...] = (),
         tainted: bool = False,
+        external_tainted: bool = False,
         has_typed: bool = False,
         is_messaging_turn: bool = False,
         overwrite_confirmed_path: Optional[str] = None,
@@ -203,6 +206,7 @@ class PendingApproval:
             user_goal=user_goal,
             remaining=tuple(remaining),
             tainted=bool(tainted),
+            external_tainted=bool(external_tainted),
             created_at=time.monotonic() if created_at is None else float(created_at),
             ttl_seconds=float(ttl_seconds),
             kind="send_message" if is_send else "action",
@@ -223,6 +227,7 @@ class PendingApproval:
         user_goal: str = "",
         remaining: Tuple[ActionCall, ...] = (),
         tainted: bool = False,
+        external_tainted: bool = False,
         has_typed: bool = False,
         is_messaging_turn: bool = False,
         ttl_seconds: float = 45.0,
@@ -253,6 +258,7 @@ class PendingApproval:
             user_goal=user_goal,
             remaining=tuple(remaining),
             tainted=bool(tainted),
+            external_tainted=bool(external_tainted),
             created_at=time.monotonic() if created_at is None else float(created_at),
             ttl_seconds=float(ttl_seconds),
             kind="send_message" if is_send else "action",
@@ -276,6 +282,7 @@ class PendingApproval:
         user_goal: str = "",
         remaining: Tuple[ActionCall, ...] = (),
         tainted: bool = False,
+        external_tainted: bool = False,
         has_typed: bool = False,
         is_messaging_turn: bool = False,
         ttl_seconds: float = 45.0,
@@ -315,6 +322,7 @@ class PendingApproval:
             user_goal=user_goal,
             remaining=tuple(remaining),
             tainted=bool(tainted),
+            external_tainted=bool(external_tainted),
             created_at=float(created),
             ttl_seconds=float(ttl_seconds),
             kind="send_message" if is_send else "action",

@@ -45,6 +45,7 @@ TAINT_SENSITIVE_ACTIONS = frozenset(
 HIGH_RISK_UI_KEYWORDS = {
     "pay", "pay now", "purchase", "buy now", "checkout", "place order",
     "confirm order", "send money", "transfer", "wire", "unsubscribe",
+    "send", "post", "submit", "reply", "publish",
     "delete", "permanently delete", "erase", "format", "wipe",
     "shutdown", "restart", "reset pc", "uninstall",
 }
@@ -196,6 +197,15 @@ class ActionGate:
                 )
                 triggered_risk = "high"
 
+        if not confirmed and canonical in ("click", "uia_click", "grounded_click") and context.has_typed:
+            triggered_rule = "messaging.click_after_type"
+            triggered_reason = (
+                "Dry-run preview: skipped clicking after typing."
+                if self.dry_run
+                else "You recently typed text in this turn; clicking now could submit or send it. Shall I click?"
+            )
+            triggered_risk = "high"
+
         # 4b. Dangerous launcher / executable / hotkey escalation checks
         if triggered_rule is None and not confirmed:
             if canonical == "open_app":
@@ -250,6 +260,18 @@ class ActionGate:
             triggered_rule = "taint.sensitive"
             detail = f" ({param})" if param else ""
             triggered_reason = f"Untrusted external content entered this turn; '{canonical}'{detail} requires your confirmation."
+            triggered_risk = "high"
+        elif (
+            triggered_rule is None
+            and context.external_tainted
+            and canonical in ("click", "uia_click", "grounded_click", "type", "uia_type")
+            and not confirmed
+        ):
+            triggered_rule = "taint.external_content_input"
+            detail = f" ({param})" if param else ""
+            triggered_reason = (
+                f"Untrusted external document or web data entered this turn; '{canonical}'{detail} requires your confirmation."
+            )
             triggered_risk = "high"
 
         # 5. Dry-run ALWAYS blocks EVERY non-read-only action (including confirmed), preserving rule_id
@@ -328,6 +350,7 @@ class ActionGate:
             unconfirmed_ctx = TurnContext(
                 user_text=base_ctx.user_text,
                 tainted=base_ctx.tainted,
+                external_tainted=base_ctx.external_tainted,
                 has_typed=base_ctx.has_typed,
                 is_messaging_turn=base_ctx.is_messaging_turn,
                 confirmed=False,
@@ -374,6 +397,7 @@ class ActionGate:
         base_ctx = ctx if ctx is not None else TurnContext(
             user_text=approval.user_goal,
             tainted=approval.tainted,
+            external_tainted=approval.external_tainted,
             has_typed=approval.has_typed,
             is_messaging_turn=approval.is_messaging_turn,
             confirmed=True,
@@ -381,6 +405,7 @@ class ActionGate:
         confirmed_ctx = TurnContext(
             user_text=base_ctx.user_text,
             tainted=base_ctx.tainted,
+            external_tainted=base_ctx.external_tainted,
             has_typed=base_ctx.has_typed,
             is_messaging_turn=base_ctx.is_messaging_turn,
             confirmed=True,

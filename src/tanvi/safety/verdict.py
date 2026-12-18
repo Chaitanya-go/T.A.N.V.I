@@ -19,6 +19,7 @@ class Decision(Enum):
 class TurnContext:
     user_text: str = ""
     tainted: bool = False
+    external_tainted: bool = False
     has_typed: bool = False
     is_messaging_turn: bool = False
     confirmed: bool = False

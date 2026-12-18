@@ -94,6 +94,7 @@ def resume_remaining_actions(
     runner: ActionRunner,
     run_turn_engine: Callable[..., dict],
     tainted: bool,
+    external_tainted: bool = False,
     has_typed: bool,
     is_messaging_turn: bool,
 ) -> None:
@@ -103,6 +104,7 @@ def resume_remaining_actions(
         None,
         1,
         tainted=tainted,
+        external_tainted=external_tainted,
         turn_has_typed=has_typed,
         is_messaging_turn_override=is_messaging_turn,
     )
@@ -114,6 +116,7 @@ def resume_remaining_actions(
             user_text=user_goal,
             initial_image=cont.active_image,
             initial_tainted=bool(cont.tainted),
+            initial_external_tainted=bool(cont.external_tainted),
             initial_has_typed=bool(cont.has_typed),
             initial_is_messaging_turn=is_messaging_turn,
             max_steps=3,
@@ -161,6 +164,7 @@ def handle_reply(
         user_goal = approval.user_goal
         remaining = list(approval.remaining)
         perm_tainted = approval.tainted
+        perm_ext_tainted = approval.external_tainted
         perm_has_typed = approval.has_typed
         perm_is_messaging = approval.is_messaging_turn
         raw_act_type = approval.raw_action_type
@@ -173,6 +177,7 @@ def handle_reply(
             send_ctx = TurnContext(
                 user_text=user_goal or user_text,
                 tainted=perm_tainted,
+                external_tainted=perm_ext_tainted,
                 has_typed=perm_has_typed,
                 is_messaging_turn=perm_is_messaging,
                 confirmed=True,
@@ -206,6 +211,7 @@ def handle_reply(
                     runner=runner,
                     run_turn_engine=run_turn_engine,
                     tainted=perm_tainted or bool(res.get("untrusted_content")),
+                    external_tainted=perm_ext_tainted or bool(res.get("untrusted_content")),
                     has_typed=perm_has_typed,
                     is_messaging_turn=perm_is_messaging,
                 )
@@ -298,6 +304,7 @@ def handle_reply(
         exec_ctx = TurnContext(
             user_text=user_goal or user_text,
             tainted=perm_tainted,
+            external_tainted=perm_ext_tainted,
             has_typed=perm_has_typed,
             is_messaging_turn=perm_is_messaging,
             confirmed=True,
@@ -331,6 +338,7 @@ def handle_reply(
                 user_goal=user_goal or user_text,
                 remaining_actions=remaining,
                 tainted=perm_tainted or bool(res.get("untrusted_content")),
+                external_tainted=perm_ext_tainted or bool(res.get("untrusted_content")),
                 has_typed=perm_has_typed or typed_action,
                 is_messaging_turn=perm_is_messaging,
                 dry_run=dry_run,
@@ -366,6 +374,7 @@ def handle_reply(
                 llm_prompt,
                 user_text=user_goal or user_text,
                 initial_tainted=True,
+                initial_external_tainted=True,
                 initial_has_typed=perm_has_typed,
                 initial_is_messaging_turn=perm_is_messaging,
                 max_steps=3,
@@ -380,6 +389,7 @@ def handle_reply(
                 runner=runner,
                 run_turn_engine=run_turn_engine,
                 tainted=perm_tainted or bool(res.get("untrusted_content")),
+                external_tainted=perm_ext_tainted or bool(res.get("untrusted_content")),
                 has_typed=perm_has_typed or typed_action,
                 is_messaging_turn=perm_is_messaging,
             )

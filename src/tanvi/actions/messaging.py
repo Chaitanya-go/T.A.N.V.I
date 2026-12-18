@@ -23,7 +23,8 @@ _UNKNOWN_RECIPIENTS = {"unknown", "unknown recipient", "recipient", ""}
 
 def _tokenize_name(name: str) -> list:
     """Splits a Unicode name on whitespace/punctuation cleanly without stripping non-ASCII letters."""
-    return [t for t in re.split(r"[\s,.;:!?()\[\]{}<>/\\|\"'`—–-]+", (name or "").casefold().strip()) if t]
+    cleaned = re.sub(r"\s*\(you\)\s*$", "", (name or "").casefold().strip())
+    return [t for t in re.split(r"[\s,.;:!?()\[\]{}<>/\\|\"'`—–-]+", cleaned) if t]
 
 
 def _recipients_match(expected: str, detected: str) -> bool:
@@ -309,6 +310,16 @@ class MessagingMixin:
 
         if contact and not is_pronoun_or_current and not _recipients_match(contact, detected_recipient):
             logger.warning("🛡️ WhatsApp recipient mismatch; cancelled without drafting.")
+            c_tokens = _tokenize_name(contact)
+            d_tokens = _tokenize_name(detected_recipient)
+            if c_tokens and d_tokens and len(d_tokens) > len(c_tokens) and d_tokens[:len(c_tokens)] == c_tokens:
+                return {
+                    "success": False,
+                    "message": (
+                        f"Safety check: You asked for '{contact}', and WhatsApp opened '{detected_recipient}'. "
+                        f"Did you mean '{detected_recipient}'? Cancelled without drafting."
+                    ),
+                }
             return {
                 "success": False,
                 "message": f"Safety check: You asked for '{contact}', but WhatsApp reports '{detected_recipient or 'unknown recipient'}'. Cancelled without drafting.",
