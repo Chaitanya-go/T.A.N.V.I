@@ -15,7 +15,7 @@ import time
 from typing import Callable, List, Optional
 
 from tanvi.actions import DesktopController
-from tanvi.actions.call import ActionCall, parse_action
+from tanvi.actions.call import ActionCall, is_valid_action_name, parse_action
 from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
 from tanvi.agent.llm import LLMClient, build_builtin_orchestrator_tools
 from tanvi.agent.permissions import classify_confirmation
@@ -216,11 +216,28 @@ class TanviOrchestrator:
         return classify_confirmation(text, pending_action_type)
 
     @staticmethod
+    def _is_send_message_approval(perm: dict) -> bool:
+        """True only for genuine WhatsApp/Enter send confirmations with no ordinary bound ActionCall."""
+        if not isinstance(perm, dict) or ("call" in perm and perm["call"] is not None):
+            return False
+        act_type = perm.get("action_type")
+        param = perm.get("param")
+        return (
+            perm.get("target") == "send_message"
+            and isinstance(act_type, str)
+            and act_type.lower() in ("whatsapp_draft", "hotkey")
+            and isinstance(param, str)
+            and param.lower() == "enter"
+        )
+
+    @staticmethod
     def _bind_pending_call(perm_result: dict, call: ActionCall) -> dict:
-        if perm_result.get("call") or perm_result.get("target") == "send_message":
+        if perm_result.get("call") is not None or TanviOrchestrator._is_send_message_approval(perm_result):
             return perm_result
-        res_type = (perm_result.get("action_type") or "").strip().lower()
-        if res_type and res_type != call.name:
+        res_type = perm_result.get("action_type")
+        if isinstance(res_type, str) and res_type.lower() != call.name:
+            return perm_result
+        if "param" in perm_result and not isinstance(perm_result["param"], str):
             return perm_result
         bound = replace(call, param=perm_result["param"]) if isinstance(perm_result.get("param"), str) else call
         return {**perm_result, "call": bound}
@@ -242,9 +259,10 @@ class TanviOrchestrator:
             self._clear_pending_permission()
             return False
 
+        pending_action_type = self.pending_permission.get("action_type", "")
         resp_type = self._check_permission_response(
             user_text,
-            pending_action_type=self.pending_permission.get("action_type", ""),
+            pending_action_type=pending_action_type if isinstance(pending_action_type, str) else "",
         )
         if resp_type == "affirmative":
             perm = self.pending_permission
@@ -252,38 +270,19 @@ class TanviOrchestrator:
             remaining = list(getattr(self, "pending_remaining_actions", []) or [])
             perm_tainted = bool(getattr(self, "pending_tainted", False))
             self._clear_pending_permission()
-            param = perm.get("param", "")
-            act_type = (perm.get("action_type") or "").lower()
-            clean_lower = user_text.lower()
-
-            # Restrict "downloads"/"desktop" folder re-routing strictly to write actions
-            if act_type in ("write_file", "create_word_report"):
-                if "download" in clean_lower:
-                    parts = param.split("|", 1)
-                    b_name = os.path.basename(parts[0].strip())
-                    content = parts[1] if len(parts) > 1 else ""
-                    new_path = os.path.join(os.path.expanduser("~/Downloads"), b_name)
-                    param = f"{new_path} | {content}"
-                    logger.info(f"📂 Re-routed write target to Downloads: {new_path}")
-                elif "desktop" in clean_lower:
-                    parts = param.split("|", 1)
-                    b_name = os.path.basename(parts[0].strip())
-                    content = parts[1] if len(parts) > 1 else ""
-                    new_path = os.path.join(os.path.expanduser("~/Desktop"), b_name)
-                    param = f"{new_path} | {content}"
-                    logger.info(f"📂 Re-routed write target to Desktop: {new_path}")
-
-            logger.info(f"🛡️ User GRANTED permission for {act_type} on '{perm.get('target')}'")
+            raw_act_type = perm.get("action_type")
+            raw_param = perm.get("param", "")
             judge = getattr(self, "safety_judge", None)
-            spec = GLOBAL_ACTION_REGISTRY.get(act_type)
-            if judge and judge.dry_run and (perm.get("target") == "send_message" or spec is None or not spec.read_only):
-                hud = getattr(self, "hud", None)
-                if hud:
-                    hud.set_state("dry_run", perm.get("target") or act_type)
-                say(f"Dry-run active: previewed '{perm.get('target') or act_type}' without mutating desktop.")
-                return True
 
-            if perm.get("target") == "send_message":
+            if self._is_send_message_approval(perm):
+                act_type = raw_act_type.lower()
+                logger.info(f"🛡️ User GRANTED permission for {act_type} on 'send_message'")
+                if judge and judge.dry_run:
+                    hud = getattr(self, "hud", None)
+                    if hud:
+                        hud.set_state("dry_run", "send_message")
+                    say("Dry-run active: previewed 'send_message' without mutating desktop.")
+                    return True
                 expected_recip = perm.get("expected_recipient", "")
                 if act_type == "whatsapp_draft" and hasattr(self.hands, "confirm_whatsapp_send"):
                     res = self.hands.confirm_whatsapp_send(expected_recipient=expected_recip)
@@ -293,19 +292,71 @@ class TanviOrchestrator:
                 say(reply)
                 return True
 
-            approved_call = perm.get("call")
-            if approved_call is None:
-                approved_call = parse_action(f"{act_type}: {param}" if param else act_type, source="approval")
-            elif isinstance(approved_call, ActionCall) and param != approved_call.param:
-                approved_call = replace(approved_call, param=param)
-
-            if (
-                not isinstance(approved_call, ActionCall)
-                or approved_call.spec is None
-                or not approved_call.is_consistent(GLOBAL_ACTION_REGISTRY)
-            ):
-                logger.warning(f"🛡️ Rejected invalid/unregistered approved ActionCall: {approved_call!r}")
+            if not isinstance(raw_act_type, str) or not isinstance(raw_param, str):
+                logger.warning(f"🛡️ Rejected malformed approval metadata: action_type={raw_act_type!r}, param={raw_param!r}")
                 say("I couldn't execute that action because it isn't a valid registered command.")
+                return True
+            act_type = raw_act_type.lower()
+
+            if "call" in perm and perm["call"] is not None:
+                bound_call = perm["call"]
+                if (
+                    not isinstance(bound_call, ActionCall)
+                    or bound_call.spec is None
+                    or not bound_call.is_consistent(GLOBAL_ACTION_REGISTRY)
+                    or act_type != bound_call.name
+                    or raw_param != bound_call.param
+                ):
+                    logger.warning(
+                        f"🛡️ Rejected mismatched or invalid approved ActionCall: "
+                        f"action_type={act_type!r}, param={raw_param!r}, call={bound_call!r}"
+                    )
+                    say("I couldn't execute that action because the approval details didn't match.")
+                    return True
+                approved_call = bound_call
+            else:
+                spec = GLOBAL_ACTION_REGISTRY.get(act_type) if is_valid_action_name(act_type) else None
+                if spec is None:
+                    logger.warning(f"🛡️ Rejected malformed or unregistered legacy approval: action_type={raw_act_type!r}")
+                    say("I couldn't execute that action because it isn't a valid registered command.")
+                    return True
+                approved_call = ActionCall(
+                    name=spec.name,
+                    param=raw_param,
+                    raw_name=act_type,
+                    spec=spec,
+                    source="approval",
+                )
+                if not approved_call.is_consistent(GLOBAL_ACTION_REGISTRY):
+                    logger.warning(f"🛡️ Rejected inconsistent legacy approved ActionCall: {approved_call!r}")
+                    say("I couldn't execute that action because it isn't a valid registered command.")
+                    return True
+
+            # Restrict "downloads"/"desktop" folder re-routing strictly to write actions
+            clean_lower = user_text.lower()
+            if approved_call.name in ("write_file", "create_word_report"):
+                param = approved_call.param
+                if "download" in clean_lower:
+                    parts = param.split("|", 1)
+                    b_name = os.path.basename(parts[0].strip())
+                    content = parts[1] if len(parts) > 1 else ""
+                    new_path = os.path.join(os.path.expanduser("~/Downloads"), b_name)
+                    approved_call = replace(approved_call, param=f"{new_path} | {content}")
+                    logger.info(f"📂 Re-routed write target to Downloads: {new_path}")
+                elif "desktop" in clean_lower:
+                    parts = param.split("|", 1)
+                    b_name = os.path.basename(parts[0].strip())
+                    content = parts[1] if len(parts) > 1 else ""
+                    new_path = os.path.join(os.path.expanduser("~/Desktop"), b_name)
+                    approved_call = replace(approved_call, param=f"{new_path} | {content}")
+                    logger.info(f"📂 Re-routed write target to Desktop: {new_path}")
+
+            logger.info(f"🛡️ User GRANTED permission for {approved_call.name} on '{perm.get('target')}'")
+            if judge and judge.dry_run and not approved_call.spec.read_only:
+                hud = getattr(self, "hud", None)
+                if hud:
+                    hud.set_state("dry_run", perm.get("target") or approved_call.name)
+                say(f"Dry-run active: previewed '{perm.get('target') or approved_call.name}' without mutating desktop.")
                 return True
 
             res = self.hands.execute_action(approved_call, confirmed=True)
@@ -326,7 +377,7 @@ class TanviOrchestrator:
             say(reply)
 
             # Follow-up reasoning after verified read_file (runs THROUGH guarded execution with taint=True)
-            if act_type == "read_file" and res.get("success") and "content" in res:
+            if approved_call.name == "read_file" and res.get("success") and "content" in res:
                 file_content = res.get("content", "")
                 target_name = os.path.basename(res.get("target", "")) or res.get("target", "")
                 goal_clause = f"Original user goal: '{user_goal}'.\n" if user_goal else ""
@@ -377,7 +428,7 @@ class TanviOrchestrator:
             perm = self.pending_permission
             self._clear_pending_permission()
             logger.info(f"🛡️ User DENIED permission for {perm.get('action_type')} on '{perm.get('target')}'")
-            if perm.get("target") == "send_message":
+            if self._is_send_message_approval(perm):
                 say("Understood, message cancelled. I haven't sent it.")
             else:
                 say("Understood, action cancelled.")

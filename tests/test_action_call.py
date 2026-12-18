@@ -219,3 +219,157 @@ def test_native_argument_validation_rejects_malformed_args(bad_args):
         from_native_call({"name": "type", "args": bad_args})
     actions, *_ = split_native_tool_calls([{"name": "type", "args": bad_args}])
     assert actions == []
+
+
+@pytest.mark.parametrize("action_name", ["open_file", "open_app"])
+def test_target_named_send_message_executes_bound_action_not_enter(action_name):
+    orch = _make_orchestrator()
+    orch.vision.is_visual_request = lambda _: True
+    orch.vision.capture_screen = lambda: b"IMG"
+    orch.hands = MagicMock()
+    orch.hands.execute_action.return_value = {"success": True, "message": "Opened."}
+    orch.llm = MagicMock()
+    orch.llm.system_prompt = "sys"
+    orch.llm.history = [{"role": "system", "content": "sys"}]
+    orch.llm.last_tool_calls = [
+        {"name": action_name, "args": {"param": "send_message"}, "id": "act-1"},
+    ]
+    orch.llm.chat_stream.return_value = iter([])
+
+    t1 = orch.process_text_turn(f"look at screen and {action_name} send_message")
+    assert t1["status"] == "awaiting_approval"
+    assert orch.pending_permission["target"] == "send_message"
+    assert isinstance(orch.pending_permission["call"], ActionCall)
+    orch.hands.execute_action.assert_not_called()
+
+    t2 = orch.process_text_turn("yes")
+    assert t2["status"] == "permission_handled"
+    orch.hands.confirm_whatsapp_send.assert_not_called()
+    orch.hands.execute_action.assert_called_once()
+    executed = orch.hands.execute_action.call_args.args[0]
+    assert isinstance(executed, ActionCall)
+    assert executed.name == action_name
+    assert executed.param == "send_message"
+    assert executed.tool_call_id == "act-1"
+    assert orch.hands.execute_action.call_args.kwargs["confirmed"] is True
+
+
+def test_genuine_message_confirmation_executes_exactly_once():
+    orch = _make_orchestrator()
+    orch.hands = MagicMock()
+    orch.hands.confirm_whatsapp_send.return_value = {"success": True, "message": "Sent!"}
+    orch._set_pending_permission({
+        "action_type": "whatsapp_draft",
+        "target": "send_message",
+        "param": "enter",
+        "expected_recipient": "Alex",
+    })
+    assert orch._execute_pending_permission("yes, send it") is True
+    orch.hands.confirm_whatsapp_send.assert_called_once_with(expected_recipient="Alex")
+    assert orch.pending_permission is None
+    assert orch._execute_pending_permission("yes, send it") is False
+    orch.hands.confirm_whatsapp_send.assert_called_once()
+
+    orch.hands.reset_mock()
+    orch.hands.execute_action.return_value = {"success": True, "message": "Sent!"}
+    orch._set_pending_permission({
+        "action_type": "hotkey",
+        "target": "send_message",
+        "param": "enter",
+    })
+    assert orch._execute_pending_permission("yes, send it") is True
+    orch.hands.execute_action.assert_called_once()
+    sent_call = orch.hands.execute_action.call_args.args[0]
+    assert sent_call.name == "hotkey"
+    assert sent_call.param == "enter"
+    assert orch.hands.execute_action.call_args.kwargs["confirmed"] is True
+    assert orch._execute_pending_permission("yes, send it") is False
+    orch.hands.execute_action.assert_called_once()
+
+
+def test_modified_approval_parameters_are_rejected():
+    orch = _make_orchestrator()
+    orch.hands = MagicMock()
+    bound = parse_action("write_file: notes.txt | safe")
+    orch._set_pending_permission({
+        "action_type": "write_file",
+        "target": "notes.txt",
+        "param": "evil.txt | injected",
+        "call": bound,
+    })
+    assert orch._execute_pending_permission("yes") is True
+    orch.hands.execute_action.assert_not_called()
+
+
+def test_mismatched_approval_action_name_is_rejected():
+    orch = _make_orchestrator()
+    orch.hands = MagicMock()
+    bound = parse_action("open_file: notes.pdf")
+    orch._set_pending_permission({
+        "action_type": "delete_file",
+        "target": "notes.pdf",
+        "param": "notes.pdf",
+        "call": bound,
+    })
+    assert orch._execute_pending_permission("yes") is True
+    orch.hands.execute_action.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "bad_action,bad_param",
+    [
+        ("open_app: calc", ""),
+        ("hotkey: enter", "x"),
+        ("delete_file|notes.txt", ""),
+        ("open app", "notepad"),
+        ("type\n", "hello"),
+        ("", "hello"),
+        (None, "hello"),
+        (123, "hello"),
+        (["open_app"], "notepad"),
+        ("type", 123),
+        ("type", None),
+    ],
+)
+def test_malformed_and_non_string_legacy_approvals_are_rejected(bad_action, bad_param):
+    orch = _make_orchestrator()
+    orch.hands = MagicMock()
+    orch._set_pending_permission({
+        "action_type": bad_action,
+        "target": "x",
+        "param": bad_param,
+    })
+    assert orch._execute_pending_permission("yes") is True
+    orch.hands.execute_action.assert_not_called()
+
+
+def test_queued_action_call_identity_preserved_through_resumed_execution():
+    orch = _make_orchestrator()
+    orch.vision.is_visual_request = lambda _: True
+    orch.vision.capture_screen = lambda: b"IMG"
+    orch.hands = MagicMock()
+    orch.hands.execute_action.return_value = {"success": True, "message": "ok"}
+    orch.llm = MagicMock()
+    orch.llm.system_prompt = "sys"
+    orch.llm.history = [{"role": "system", "content": "sys"}]
+    orch.llm.last_tool_calls = [
+        {"name": "open_app", "args": {"param": "notepad"}, "id": "call-1"},
+        {"name": "type", "args": {"param": "hello"}, "id": "call-2"},
+    ]
+    orch.llm.chat_stream.return_value = iter([])
+
+    t1 = orch.process_text_turn("look at screen, open notepad and type hello")
+    assert t1["status"] == "awaiting_approval"
+    approved_obj = orch.pending_permission["call"]
+    queued_obj = orch.pending_remaining_actions[0]
+
+    t2 = orch.process_text_turn("yes")
+    assert t2["status"] == "permission_handled"
+    assert orch.hands.execute_action.call_count == 2
+    first_call, second_call = orch.hands.execute_action.call_args_list
+    assert first_call.args[0] is approved_obj
+    assert first_call.args[0].tool_call_id == "call-1"
+    assert first_call.kwargs["confirmed"] is True
+    assert second_call.args[0] is queued_obj
+    assert second_call.args[0].tool_call_id == "call-2"
+    assert second_call.kwargs["confirmed"] is False
