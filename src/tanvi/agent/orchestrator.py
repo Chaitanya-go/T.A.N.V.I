@@ -764,7 +764,7 @@ class TanviOrchestrator:
         final_speech = ""
         actions_trace: List[str] = []
         interrupted_flag = False
-        completed_cleanly = False
+        turn_status = "incomplete"
         use_native_tools = getattr(self, "native_tools_enabled", False) and self._llm_supports_tools_kwarg()
         tool_schemas = self._get_tool_schemas() if use_native_tools else None
 
@@ -852,7 +852,7 @@ class TanviOrchestrator:
                         logger.warning(f"⚠️ Action failed: '{final_speech}'")
                     if on_sentence and final_speech:
                         on_sentence(final_speech)
-                    completed_cleanly = True
+                    turn_status = "awaiting_approval" if st == "permission" else "failed"
                     break
 
                 if st in ("blind_click", "observe", "self_heal"):
@@ -920,7 +920,7 @@ class TanviOrchestrator:
                         on_sentence(done_outcome["verified_speech"])
                     else:
                         speech.flush()
-                completed_cleanly = True
+                turn_status = "complete"
                 break
 
             final_speech = clean_for_speech(full_response)
@@ -934,16 +934,15 @@ class TanviOrchestrator:
                 elif saved_any_mem and not final_speech:
                     final_speech = "Got it, I'll remember that."
                     on_sentence(final_speech)
-            completed_cleanly = True
+            turn_status = "complete"
             break
 
         self._cleanup_history()
-        status = "complete" if completed_cleanly else "incomplete"
-        if not completed_cleanly and not final_speech:
+        if turn_status == "incomplete" and not final_speech:
             final_speech = "I reached my step limit before finishing that task."
             if on_sentence:
                 on_sentence(final_speech)
-        return {"status": status, "speech": final_speech, "steps": step_count, "actions": actions_trace, "interrupted": interrupted_flag}
+        return {"status": turn_status, "speech": final_speech, "steps": step_count, "actions": actions_trace, "interrupted": interrupted_flag}
 
     def process_text_turn(self, user_text: str, max_steps: int = 6) -> dict:
         """

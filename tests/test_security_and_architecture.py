@@ -944,6 +944,33 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         self.assertIn("Pune is 28C", recorded[-1][1]["output"])
         self.assertEqual(res["speech"], "CPU is 12% and Pune is 28C.")
 
+    def test_blocked_or_failed_actions_do_not_return_complete_status(self):
+        # 1. Permission gate returns 'awaiting_approval', not 'complete'
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_note = os.path.join(tmpdir, "scratch.txt")
+            with open(temp_note, "w", encoding="utf-8") as f:
+                f.write("temp")
+            orch = _make_orchestrator()
+            orch.llm = MagicMock()
+            orch.llm.system_prompt = "sys"
+            orch.llm.history = [{"role": "system", "content": "sys"}]
+            orch.llm.last_tool_calls = []
+            orch.llm.chat_stream.side_effect = [iter([f"<ACTION>delete_file: {temp_note}</ACTION>"])]
+            res_perm = orch.process_text_turn("delete scratch file")
+            self.assertEqual(res_perm["status"], "awaiting_approval")
+
+        # 2. Failed action after exhausting self-heal retries returns 'failed', not 'complete'
+        orch2 = _make_orchestrator()
+        orch2.hands = MagicMock()
+        orch2.hands.execute_action.return_value = {"success": False, "message": "Safety Shield blocked"}
+        orch2.llm = MagicMock()
+        orch2.llm.system_prompt = "sys"
+        orch2.llm.history = [{"role": "system", "content": "sys"}]
+        orch2.llm.last_tool_calls = []
+        orch2.llm.chat_stream.side_effect = [iter(["<ACTION>type: hello</ACTION>"])]
+        res_fail = orch2.process_text_turn("type hello")
+        self.assertEqual(res_fail["status"], "failed")
+
 
 if __name__ == "__main__":
     unittest.main()
