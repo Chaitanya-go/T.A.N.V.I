@@ -906,6 +906,44 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
             self.assertIn("already exists and will be overwritten", res["speech"].lower())
             self.assertEqual(orch.pending_permission["action_type"], "create_word_report")
 
+    def test_simultaneous_system_vitals_and_web_search_both_execute(self):
+        from tanvi.agent.llm import LLMClient
+
+        orch = _make_orchestrator()
+        orch.hands = MagicMock()
+        orch.hands.execute_action.return_value = {"success": True, "summary": "CPU 12%, RAM 8/16GB"}
+        orch.web_searcher = MagicMock()
+        orch.web_searcher.search.return_value = "Pune is 28C."
+
+        llm = LLMClient(model_name="qwen2.5:3b", system_prompt="sys", provider="ollama", persist_chat_history=False)
+        recorded = []
+        orig_rec = llm.record_tool_results
+        def spy_rec(batch):
+            recorded.append(batch)
+            orig_rec(batch)
+        llm.record_tool_results = spy_rec
+
+        def scripted(user_text, image_bytes=None, tools=None):
+            llm.last_tool_calls = []
+            if user_text is not None:
+                llm.last_tool_calls = [
+                    {"name": "system_vitals", "args": {}},
+                    {"name": "web_search", "args": {"query": "Pune weather"}},
+                ]
+                return iter([])
+            yield "CPU is 12% and Pune is 28C."
+
+        llm.chat_stream = scripted
+        orch.llm = llm
+
+        res = orch.process_text_turn("check cpu and Pune weather")
+        orch.hands.execute_action.assert_called_once_with("system_vitals", confirmed=False)
+        orch.web_searcher.search.assert_called_once_with("Pune weather")
+        self.assertEqual([r["name"] for r in recorded[-1]], ["system_vitals", "web_search"])
+        self.assertIn("CPU 12%", recorded[-1][0]["output"])
+        self.assertIn("Pune is 28C", recorded[-1][1]["output"])
+        self.assertEqual(res["speech"], "CPU is 12% and Pune is 28C.")
+
 
 if __name__ == "__main__":
     unittest.main()
