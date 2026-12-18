@@ -761,6 +761,33 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         enter_calls = [c for c in hands._press_key.call_args_list if c.args[0] == VK_RETURN]
         self.assertEqual(len(enter_calls), 1)
 
+    def test_dry_run_blocks_confirmed_send_and_memory_mutations(self):
+        orch = _make_orchestrator(dry_run=True)
+        orch.hands = MagicMock()
+        orch.memory = MagicMock()
+        orch.memory.search_memory.return_value = ""
+        orch.llm = MagicMock()
+        orch.llm.system_prompt = "sys"
+        orch.llm.history = [{"role": "system", "content": "sys"}]
+        orch.llm.last_tool_calls = []
+
+        # 1. Confirming pending send_message under dry_run must NOT press Enter or call confirm_whatsapp_send
+        orch._set_pending_permission({"action_type": "whatsapp_draft", "target": "send_message", "param": "enter"})
+        handled = orch._execute_pending_permission("yes, send it")
+        self.assertTrue(handled)
+        orch.hands.confirm_whatsapp_send.assert_not_called()
+        orch.hands.execute_action.assert_not_called()
+
+        # 2. Messaging Enter hotkey + memory save/forget under dry_run must NOT mutate memory or arm send
+        orch.llm.chat_stream.side_effect = [
+            iter(["<MEMORY>secret fact</MEMORY><ACTION>hotkey: enter</ACTION>Done."])
+        ]
+        res = orch.process_text_turn("send that message and remember secret fact")
+        self.assertIn("dry-run", res["speech"].lower())
+        orch.memory.save_memory.assert_not_called()
+        orch.memory.forget_memory.assert_not_called()
+        self.assertIsNone(orch.pending_permission)
+
 
 if __name__ == "__main__":
     unittest.main()

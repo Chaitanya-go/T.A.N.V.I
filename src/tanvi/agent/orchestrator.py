@@ -262,6 +262,15 @@ class TanviOrchestrator:
                     logger.info(f"📂 Re-routed write target to Desktop: {new_path}")
 
             logger.info(f"🛡️ User GRANTED permission for {act_type} on '{perm.get('target')}'")
+            judge = getattr(self, "safety_judge", None)
+            spec = GLOBAL_ACTION_REGISTRY.get(act_type)
+            if judge and judge.dry_run and (perm.get("target") == "send_message" or spec is None or not spec.read_only):
+                hud = getattr(self, "hud", None)
+                if hud:
+                    hud.set_state("dry_run", perm.get("target") or act_type)
+                say(f"Dry-run active: previewed '{perm.get('target') or act_type}' without mutating desktop.")
+                return True
+
             if perm.get("target") == "send_message":
                 expected_recip = perm.get("expected_recipient", "")
                 if act_type == "whatsapp_draft" and hasattr(self.hands, "confirm_whatsapp_send"):
@@ -487,6 +496,11 @@ class TanviOrchestrator:
 
     def _apply_memory_ops(self, reply: ParsedReply):
         """Saves/forgets facts the LLM asked for. Returns (saved_any, replaced_notes)."""
+        judge = getattr(self, "safety_judge", None)
+        if judge and judge.dry_run:
+            if reply.memories_to_save or reply.memories_to_forget:
+                logger.info("🧪 Dry-Run: skipped memory save/forget mutations.")
+            return False, []
         saved_any, replaced_notes = False, []
         for fact in reply.memories_to_save:
             logger.info(f"🧠 AI initiated memory save: '{fact}'")
@@ -552,6 +566,11 @@ class TanviOrchestrator:
                 "enter", "ctrl+enter", "shift+enter", "alt+enter"
             )
             if (has_typed_in_turn or is_messaging_turn) and is_enter_hotkey:
+                judge = getattr(self, "safety_judge", None)
+                if judge and judge.dry_run:
+                    if hud:
+                        hud.set_state("dry_run", action_payload)
+                    return {"status": "done", "verified_speech": "Dry-run preview: skipped sending message.", "has_typed": has_typed_in_turn}
                 logger.info("🛡️ Messaging Safety Net: Intercepted immediate Enter after typing. Holding for confirmation.")
                 result = {
                     "success": False,
