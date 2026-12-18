@@ -221,6 +221,11 @@ def test_missing_gate_error_invalid_verdict_and_mismatch_fail_closed():
 
 def test_typing_intermediate_approval_then_enter_preserves_context():
     orch = _make_orchestrator()
+    orch.llm = MagicMock()
+    orch.llm.system_prompt = "sys"
+    orch.llm.history = [{"role": "system", "content": "sys"}]
+    orch.llm.last_tool_calls = []
+    orch.llm.chat_stream.return_value = iter(["System vitals look normal."])
     orch.hands = MagicMock()
     orch.hands.execute_action.return_value = {"success": True, "message": "ok"}
     orch.llm = MagicMock()
@@ -261,6 +266,11 @@ def test_typing_intermediate_approval_then_enter_preserves_context():
 
 def test_typing_shift_enter_continued_typing_preserves_identity_and_queue():
     orch = _make_orchestrator()
+    orch.llm = MagicMock()
+    orch.llm.system_prompt = "sys"
+    orch.llm.history = [{"role": "system", "content": "sys"}]
+    orch.llm.last_tool_calls = []
+    orch.llm.chat_stream.return_value = iter(["System vitals look normal."])
     orch.hands = MagicMock()
     orch.hands.execute_action.return_value = {"success": True, "message": "ok"}
 
@@ -291,6 +301,11 @@ def test_typing_shift_enter_continued_typing_preserves_identity_and_queue():
 @pytest.mark.parametrize("combo", ["ctrl+enter", "alt+enter"])
 def test_ctrl_and_alt_enter_preserve_identity_when_queued(combo):
     orch = _make_orchestrator()
+    orch.llm = MagicMock()
+    orch.llm.system_prompt = "sys"
+    orch.llm.history = [{"role": "system", "content": "sys"}]
+    orch.llm.last_tool_calls = []
+    orch.llm.chat_stream.return_value = iter(["System vitals look normal."])
     orch.hands = MagicMock()
     orch.hands.execute_action.return_value = {"success": True, "message": "ok"}
     seq = [
@@ -445,3 +460,115 @@ def test_orchestrator_logs_redact_memory_search_and_transcripts(caplog):
         )
     combined = "\n".join(r.getMessage() for r in caplog.records)
     assert secret not in combined
+
+
+# ---------------------------------------------------------------------------
+# 5. Phase II Final Follow-up regressions (issues 1-4 + prompt details)
+# ---------------------------------------------------------------------------
+
+def test_plain_enter_preserves_tool_call_id_and_resumes_remaining_queue():
+    orch = _make_orchestrator()
+    orch.llm = MagicMock()
+    orch.llm.system_prompt = "sys"
+    orch.llm.history = [{"role": "system", "content": "sys"}]
+    orch.llm.last_tool_calls = []
+    orch.llm.chat_stream.return_value = iter(["System vitals look normal."])
+    orch.hands = MagicMock()
+    orch.hands.execute_action.return_value = {"success": True, "message": "ok"}
+
+    seq = [
+        from_native_call({"name": "type", "args": {"param": "hello"}, "id": "t1"}),
+        from_native_call({"name": "hotkey", "args": {"param": "enter"}, "id": "ent-42"}),
+        from_native_call({"name": "system_vitals", "args": {}, "id": "sv-99"}),
+    ]
+    out = orch._execute_action_sequence(seq, "WhatsApp Alex", b"IMG", 1)
+    assert out["status"] == "permission"
+    assert orch._is_send_message_approval(orch.pending_permission)
+    assert orch.pending_permission["call"].tool_call_id == "ent-42"
+    assert [c.tool_call_id for c in orch.pending_remaining_actions] == ["sv-99"]
+
+    orch.hands.execute_action.reset_mock()
+    assert orch._execute_pending_permission("yes, send it") is True
+    ran = [c.args[0] for c in orch.hands.execute_action.call_args_list]
+    assert [(r.name, r.tool_call_id) for r in ran] == [
+        ("hotkey", "ent-42"),
+        ("system_vitals", "sv-99"),
+    ]
+
+
+def test_type_line1_type_line2_shift_enter_never_fires_premature_synthetic_enter():
+    orch = _make_orchestrator()
+    orch.llm = MagicMock()
+    orch.llm.system_prompt = "sys"
+    orch.llm.history = [{"role": "system", "content": "sys"}]
+    orch.llm.last_tool_calls = []
+    orch.llm.chat_stream.return_value = iter(["System vitals look normal."])
+    orch.hands = MagicMock()
+    orch.hands.execute_action.return_value = {"success": True, "message": "ok"}
+
+    seq = [
+        from_native_call({"name": "type", "args": {"param": "line 1"}, "id": "t1"}),
+        from_native_call({"name": "type", "args": {"param": "line 2"}, "id": "t2"}),
+        from_native_call({"name": "hotkey", "args": {"param": "shift+enter"}, "id": "sh-1"}),
+    ]
+    out = orch._execute_action_sequence(seq, "WhatsApp Alex", b"IMG", 1)
+    assert out["status"] == "permission"
+    assert orch.pending_permission["rule_id"] == "messaging.modified_enter_after_type"
+    assert orch.pending_permission["call"].param == "shift+enter"
+    assert orch.pending_permission["call"].tool_call_id == "sh-1"
+    ran = [c.args[0] for c in orch.hands.execute_action.call_args_list]
+    assert [(r.name, r.param, r.tool_call_id) for r in ran] == [
+        ("type", "line 1", "t1"),
+        ("type", "line 2", "t2"),
+    ]
+
+
+def test_single_authoritative_gate_and_contradictory_allow_dry_run_block_rejected():
+    orch = _make_orchestrator(dry_run=False)
+    orch.hands = MagicMock()
+    # Replacing orch.action_gate with a dry-run gate MUST take effect even though old safety_judge is dry_run=False
+    orch.action_gate = ActionGate(dry_run=True)
+    out = orch._execute_action_sequence([parse_action("type: hello")], "type hello", None, 1)
+    assert out["status"] == "done"
+    assert "dry-run" in out["verified_speech"].lower()
+    orch.hands.execute_action.assert_not_called()
+
+    # Contradictory verdict (ALLOW + dry_run_block=True) MUST be denied without dispatch
+    call = parse_action("type: hello")
+    orch.action_gate = ActionGate(dry_run=False)
+    orch.action_gate.check = MagicMock(
+        return_value=Verdict(Decision.ALLOW, "low", "oops", "allow.default", call, dry_run_block=True)
+    )
+    out2 = orch._execute_action_sequence([call], "type hello", None, 1)
+    assert out2["status"] == "error"
+    orch.hands.execute_action.assert_not_called()
+
+
+def test_dry_run_overrides_model_success_speech_when_speed_or_memory_skipped():
+    orch = _make_orchestrator(dry_run=True)
+    orch.llm = MagicMock()
+    orch.llm.system_prompt = "sys"
+    orch.llm.history = [{"role": "system", "content": "sys"}]
+    orch.llm.last_tool_calls = []
+    orch.llm.chat_stream.return_value = iter([
+        "<SPEED>1.5</SPEED><MEMORY>secret fact</MEMORY>All done! I saved your memory and sped up my voice."
+    ])
+
+    res = orch.process_text_turn("speed up and remember secret fact")
+    assert res["status"] == "complete"
+    assert "dry-run" in res["speech"].lower()
+    assert "skipped" in res["speech"].lower()
+    assert "speech speed" in res["speech"].lower()
+    assert "memory" in res["speech"].lower()
+    assert "i saved your memory" not in res["speech"].lower()
+    orch.tts.set_speed.assert_not_called()
+    orch.memory.save_memory.assert_not_called()
+
+
+def test_approval_prompts_include_action_details_while_logs_stay_redacted(caplog):
+    cmd = "powershell | -Command whoami"
+    with caplog.at_level(logging.WARNING):
+        v = ActionGate().check(f"open_app: {cmd}")
+    assert cmd in v.reason
+    assert cmd not in "\n".join(r.getMessage() for r in caplog.records)
+

@@ -171,16 +171,12 @@ class TanviOrchestrator:
 
     def _get_gate(self) -> Optional[ActionGate]:
         """Returns the single authoritative ActionGate, or None if missing/disabled (fail closed)."""
-        if "action_gate" in self.__dict__ and self.action_gate is None:
-            return None
+        if "action_gate" in self.__dict__:
+            gate = self.action_gate
+            return gate if isinstance(gate, ActionGate) else None
         judge = getattr(self, "safety_judge", None)
         judge_gate = getattr(judge, "_gate", None)
-        if isinstance(judge_gate, ActionGate):
-            return judge_gate
-        gate = getattr(self, "action_gate", None)
-        if isinstance(gate, ActionGate):
-            return gate
-        return None
+        return judge_gate if isinstance(judge_gate, ActionGate) else None
 
     def _is_dry_run(self) -> bool:
         gate = self._get_gate()
@@ -219,6 +215,19 @@ class TanviOrchestrator:
                 f"action={call.name}, id={call.tool_call_id or 'none'}, rule_id=fail_closed.call_mismatch"
             )
             return Verdict(Decision.DENY, "high", "Safety gate verdict did not match the evaluated action; refusing to execute.", "fail_closed.call_mismatch", call)
+        if verdict.decision is Decision.ALLOW and verdict.dry_run_block:
+            logger.error(
+                f"🛡️ ActionGate contradictory verdict (ALLOW + dry_run_block=True); denying "
+                f"action={call.name}, id={call.tool_call_id or 'none'}, rule_id=fail_closed.invalid_verdict"
+            )
+            return Verdict(
+                Decision.DENY,
+                "high",
+                "Safety gate returned a contradictory verdict; refusing to execute.",
+                "fail_closed.invalid_verdict",
+                call,
+                dry_run_block=True,
+            )
         return verdict
 
     def _on_panic(self):
@@ -291,18 +300,27 @@ class TanviOrchestrator:
 
     @staticmethod
     def _is_send_message_approval(perm: dict) -> bool:
-        """True only for genuine WhatsApp/Enter send confirmations with no ordinary bound ActionCall."""
-        if not isinstance(perm, dict) or ("call" in perm and perm["call"] is not None):
+        """True only for genuine WhatsApp/Enter send confirmations (never ordinary bound actions)."""
+        if not isinstance(perm, dict) or perm.get("target") != "send_message":
             return False
         act_type = perm.get("action_type")
         param = perm.get("param")
-        return (
-            perm.get("target") == "send_message"
-            and isinstance(act_type, str)
+        if not (
+            isinstance(act_type, str)
             and act_type.lower() in ("whatsapp_draft", "hotkey")
             and isinstance(param, str)
             and param.lower() == "enter"
-        )
+        ):
+            return False
+        if "call" in perm and perm["call"] is not None:
+            c = perm["call"]
+            return (
+                isinstance(c, ActionCall)
+                and c.name == "hotkey"
+                and normalize_hotkey(c.param) == "enter"
+                and c.is_consistent(GLOBAL_ACTION_REGISTRY)
+            )
+        return True
 
     @staticmethod
     def _bind_pending_call(perm_result: dict, call: ActionCall) -> dict:
@@ -351,7 +369,8 @@ class TanviOrchestrator:
 
             if self._is_send_message_approval(perm):
                 act_type = raw_act_type.lower()
-                send_call = parse_action("hotkey: enter", source="approval")
+                bound_send = perm.get("call")
+                send_call = bound_send if isinstance(bound_send, ActionCall) else parse_action("hotkey: enter", source="approval")
                 send_verdict = self._safe_gate_check(
                     send_call,
                     TurnContext(
@@ -372,7 +391,7 @@ class TanviOrchestrator:
                     say(send_verdict.reason)
                     return True
 
-                logger.info(f"🛡️ User GRANTED permission for {act_type} on 'send_message' (decision=granted)")
+                logger.info(f"🛡️ User GRANTED permission for {act_type} on 'send_message' (id={send_call.tool_call_id or 'none'}, decision=granted)")
                 expected_recip = perm.get("expected_recipient", "")
                 expected_draft = perm.get("expected_draft", "")
                 expected_hwnd = perm.get("expected_hwnd")
@@ -394,6 +413,15 @@ class TanviOrchestrator:
                     res = self.hands.execute_action(send_call, confirmed=True)
                 reply = res.get("message", "Sent! Message has been sent.")
                 say(reply)
+                if remaining and res.get("success"):
+                    self._resume_remaining_actions(
+                        remaining,
+                        user_goal or user_text,
+                        say,
+                        tainted=perm_tainted or bool(res.get("untrusted_content")),
+                        has_typed=perm_has_typed,
+                        is_messaging_turn=perm_is_messaging,
+                    )
                 return True
 
             if not isinstance(raw_act_type, str) or not isinstance(raw_param, str):
@@ -574,32 +602,14 @@ class TanviOrchestrator:
                     skip_permission_and_commands=True,
                 )
             elif remaining and res.get("success"):
-                cont = self._execute_action_sequence(
+                self._resume_remaining_actions(
                     remaining,
                     user_goal or user_text,
-                    None,
-                    1,
+                    say,
                     tainted=perm_tainted or bool(res.get("untrusted_content")),
-                    turn_has_typed=perm_has_typed or (approved_call.name in {"type", "uia_type"}),
-                    is_messaging_turn_override=perm_is_messaging,
+                    has_typed=perm_has_typed or (approved_call.name in {"type", "uia_type"}),
+                    is_messaging_turn=perm_is_messaging,
                 )
-                cst = cont.get("status")
-                if cst == "permission":
-                    say(cont.get("speech", "I need your permission before proceeding."))
-                elif cst in ("observe", "self_heal", "blind_click"):
-                    self._run_turn_engine(
-                        cont["llm_prompt"],
-                        user_text=user_goal or user_text,
-                        initial_image=cont.get("active_image"),
-                        initial_tainted=bool(cont.get("tainted", perm_tainted)),
-                        initial_has_typed=bool(cont.get("has_typed", perm_has_typed)),
-                        initial_is_messaging_turn=perm_is_messaging,
-                        max_steps=3,
-                        on_sentence=say,
-                        skip_permission_and_commands=True,
-                    )
-                elif cont.get("verified_speech") or cont.get("speech"):
-                    say(cont.get("verified_speech") or cont.get("speech"))
 
             return True
 
@@ -618,6 +628,43 @@ class TanviOrchestrator:
         logger.info("🛡️ Unrelated query received; clearing stale pending permission.")
         self._clear_pending_permission()
         return False
+
+    def _resume_remaining_actions(
+        self,
+        remaining: List[ActionCall],
+        user_goal: str,
+        say: Callable[[str], None],
+        *,
+        tainted: bool,
+        has_typed: bool,
+        is_messaging_turn: bool,
+    ):
+        cont = self._execute_action_sequence(
+            remaining,
+            user_goal,
+            None,
+            1,
+            tainted=tainted,
+            turn_has_typed=has_typed,
+            is_messaging_turn_override=is_messaging_turn,
+        )
+        cst = cont.get("status")
+        if cst == "permission":
+            say(cont.get("speech", "I need your permission before proceeding."))
+        elif cst in ("observe", "self_heal", "blind_click"):
+            self._run_turn_engine(
+                cont["llm_prompt"],
+                user_text=user_goal,
+                initial_image=cont.get("active_image"),
+                initial_tainted=bool(cont.get("tainted", tainted)),
+                initial_has_typed=bool(cont.get("has_typed", has_typed)),
+                initial_is_messaging_turn=is_messaging_turn,
+                max_steps=3,
+                on_sentence=say,
+                skip_permission_and_commands=True,
+            )
+        elif cont.get("verified_speech") or cont.get("speech"):
+            say(cont.get("verified_speech") or cont.get("speech"))
 
     # ------------------------------------------------------------------
     # Action Normalization, Helpers & History Cleanup
@@ -888,6 +935,7 @@ class TanviOrchestrator:
                         "action_type": "hotkey",
                         "target": "send_message",
                         "param": "enter",
+                        "call": call,
                         "rule_id": verdict.rule_id,
                         "message": verdict.reason,
                     }
@@ -961,8 +1009,12 @@ class TanviOrchestrator:
 
             if result.get("success") and call.name in {"type", "uia_type"}:
                 has_typed_in_turn = True
-                next_is_explicit_hotkey = bool(remaining_after) and remaining_after[0].name == "hotkey"
-                if is_messaging_turn and not self.pending_permission and not next_is_explicit_hotkey:
+                # Never interrupt unfinished drafting or explicitly queued shortcuts/sends
+                has_unfinished_drafting = any(
+                    r.name in {"type", "uia_type", "hotkey", "whatsapp_draft", "type_enter"}
+                    for r in remaining_after
+                )
+                if is_messaging_turn and not self.pending_permission and not has_unfinished_drafting:
                     # Route synthetic Enter through ActionGate (never bypasses dry-run / gate errors)
                     synth_call = parse_action("hotkey: enter", source="approval")
                     synth_verdict = self._safe_gate_check(
@@ -1301,13 +1353,28 @@ class TanviOrchestrator:
                     llm_prompt = "\n\n".join(obs_parts)
                 continue
 
+            skipped_dry_ops = []
+            if speed_skipped_dry_run:
+                skipped_dry_ops.append("speech speed change")
+            if mem_skipped_dry_run:
+                skipped_dry_ops.append("memory update")
+            dry_skip_notice = f"Dry-run active: skipped {', '.join(skipped_dry_ops)}." if skipped_dry_ops else ""
+
             if done_outcome is not None:
-                final_speech = done_outcome.get("verified_speech") or clean_for_speech(full_response)
+                base_speech = done_outcome.get("verified_speech") or clean_for_speech(full_response)
+                final_speech = f"{base_speech} {dry_skip_notice}".strip() if dry_skip_notice else base_speech
                 if on_sentence:
-                    if done_outcome.get("verified_speech"):
-                        on_sentence(done_outcome["verified_speech"])
+                    if done_outcome.get("verified_speech") or dry_skip_notice:
+                        on_sentence(final_speech)
                     else:
                         speech.flush()
+                turn_status = "complete"
+                break
+
+            if dry_skip_notice:
+                final_speech = dry_skip_notice
+                if on_sentence:
+                    on_sentence(final_speech)
                 turn_status = "complete"
                 break
 

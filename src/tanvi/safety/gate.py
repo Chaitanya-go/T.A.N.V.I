@@ -93,11 +93,6 @@ class ActionGate:
             )
         return verdict
 
-    def _gate_decision(self, default_decision: Decision = Decision.NEEDS_APPROVAL):
-        if self.dry_run:
-            return Decision.DRY_RUN, True
-        return default_decision, False
-
     def check(
         self,
         action_payload: Union[str, ActionCall],
@@ -206,7 +201,7 @@ class ActionGate:
                 )
                 if looks_like_shell_launch(app_part, arg_part):
                     triggered_rule = "launch.shell_or_args"
-                    triggered_reason = f"Launching shell or parameterized command '{canonical}' requires confirmation."
+                    triggered_reason = f"Launching shell or parameterized command '{param}' requires confirmation."
                     triggered_risk = "high"
 
             elif canonical == "open_file":
@@ -214,7 +209,7 @@ class ActionGate:
                 ext = os.path.splitext(target_part.strip().strip('"').strip("'"))[1].lower()
                 if ext in DANGEROUS_FILE_EXTENSIONS or (ext and ext not in SAFE_DOCUMENT_EXTENSIONS):
                     triggered_rule = "file.dangerous_extension"
-                    triggered_reason = f"Opening executable, script, or macro file ({ext or 'unknown'}) requires confirmation."
+                    triggered_reason = f"Opening executable, script, or macro file '{target_part}' ({ext or 'unknown'}) requires confirmation."
                     triggered_risk = "high"
 
             elif canonical == "hotkey":
@@ -250,7 +245,8 @@ class ActionGate:
         )
         if triggered_rule is None and tainted and is_taint_sensitive and not confirmed:
             triggered_rule = "taint.sensitive"
-            triggered_reason = f"Untrusted external content entered this turn; '{canonical}' requires your confirmation."
+            detail = f" ({param})" if param else ""
+            triggered_reason = f"Untrusted external content entered this turn; '{canonical}'{detail} requires your confirmation."
             triggered_risk = "high"
 
         # 5. Dry-run ALWAYS blocks EVERY non-read-only action (including confirmed), preserving rule_id
