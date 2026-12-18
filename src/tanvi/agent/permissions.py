@@ -65,16 +65,20 @@ def classify_confirmation(text: str, pending_action_type: str = "") -> Optional[
         "reject", "negative", "deny", "denied", "wait", "hold", "mind",
     }
     allowed_fillers = {
-        "it", "that", "this", "please", "go", "ahead", "do", "for", "run",
-        "hit", "the", "now", "you", "can", "fire", "away", "looks", "good",
+        "it", "that", "this", "please", "go", "ahead", "do", "for",
+        "the", "now", "you", "can", "fire", "away", "looks", "good",
         "save", "in", "to", "downloads", "download", "desktop", "from",
         "thing", "permission", "make", "happen", "on", "and",
     } | pending_verbs
 
     exact_idioms = {
-        "do it", "go ahead", "go for it", "run it", "send it",
-        "hit send", "yes please", "looks good", "make it happen",
+        "do it", "go ahead", "go for it",
+        "yes please", "looks good", "make it happen",
     }
+    if not pending_verbs or "send" in pending_verbs:
+        exact_idioms = exact_idioms | {"send it", "hit send"}
+    if not pending_verbs or "run" in pending_verbs:
+        exact_idioms = exact_idioms | {"run it"}
     if clean_lower.rstrip(".!?") in exact_idioms:
         return "affirmative"
 

@@ -695,6 +695,16 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         fallback = parse_reply("<ACTION>type_text: hello</ACTION>", native_calls=[])
         self.assertEqual(fallback.actions, ["type_text: hello"])
 
+    def test_confirmation_idioms_respect_pending_action_type(self):
+        from tanvi.agent.permissions import classify_confirmation
+
+        self.assertEqual(classify_confirmation("yes, delete it", "delete_file"), "affirmative")
+        self.assertIsNone(classify_confirmation("send it", "delete_file"))
+        self.assertIsNone(classify_confirmation("run it", "delete_file"))
+        self.assertIsNone(classify_confirmation("yes run it", "delete_file"))
+        self.assertEqual(classify_confirmation("send it", "whatsapp_draft"), "affirmative")
+        self.assertEqual(classify_confirmation("run it", "run_command"), "affirmative")
+
 
 if __name__ == "__main__":
     unittest.main()
