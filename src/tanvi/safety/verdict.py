@@ -23,6 +23,8 @@ class TurnContext:
     has_typed: bool = False
     is_messaging_turn: bool = False
     confirmed: bool = False
+    active_window_title: str = ""
+    active_process: str = ""
 
 
 @dataclass(frozen=True)

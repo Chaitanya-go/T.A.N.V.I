@@ -7,6 +7,8 @@ except the path anchor.
 """
 
 import os
+import re
+from typing import Any, Tuple
 
 from tanvi.paths import PROJECT_ROOT
 
@@ -68,12 +70,100 @@ DANGEROUS_HOTKEYS = {
     "control+return", "win+x", "windows+x", "ctrl+shift+esc", "control+shift+esc",
 }
 
+WINDOW_CLOSE_HOTKEYS = {"alt+f4", "ctrl+w", "ctrl+f4"}
+PASTE_HOTKEYS = {"ctrl+v", "shift+insert", "ctrl+shift+v"}
+
+TERMINAL_PROCESS_NAMES = {
+    "windowsterminal.exe", "wt.exe", "powershell.exe", "pwsh.exe", "cmd.exe",
+    "conhost.exe", "bash.exe", "wsl.exe", "mintty.exe", "alacritty.exe",
+    "wezterm-gui.exe", "wezterm.exe", "kitty.exe", "hyper.exe", "tabby.exe",
+}
+_TERMINAL_TITLE_RE = re.compile(
+    r"\b(?:windows\s+powershell|powershell|command\s+prompt|cmd\.exe|windows\s+terminal|git\s+bash|wsl|mingw\d*|bash|terminal)\b",
+    re.IGNORECASE,
+)
+
+MESSAGING_PROCESS_NAMES = {
+    "whatsapp.exe", "whatsapp.root.exe", "telegram.exe", "signal.exe",
+    "slack.exe", "discord.exe", "teams.exe", "ms-teams.exe", "outlook.exe",
+    "olk.exe", "thunderbird.exe",
+}
+_MESSAGING_TITLE_RE = re.compile(
+    r"\b(?:whatsapp|telegram|signal|slack|discord|microsoft\s+teams|messenger|outlook|thunderbird|gmail)\b",
+    re.IGNORECASE,
+)
+
+SENSITIVE_APP_PROCESS_NAMES = {
+    "1password.exe", "bitwarden.exe", "keepass.exe", "keepassxc.exe",
+    "lastpass.exe", "dashlane.exe", "enpass.exe", "roboform.exe",
+    "regedit.exe", "taskmgr.exe", "mmc.exe", "authy.exe",
+}
+_SENSITIVE_APP_TITLE_RE = re.compile(
+    r"\b(?:1password|bitwarden|keepassxc|keepass|lastpass|dashlane|enpass|roboform|"
+    r"proton\s+pass|registry\s+editor|regedit|task\s+manager|credential\s+manager|"
+    r"windows\s+security|device\s+manager|group\s+policy|certificate|secpol|gpedit|"
+    r"certmgr|diskpart|authenticator|authy|metamask|user\s+account\s+control)\b",
+    re.IGNORECASE,
+)
+
+_SENSITIVE_CONTROL_RE = re.compile(
+    r"\b(?:password|passcode|passphrase|pin\s*code|secret\s*key|private\s*key|"
+    r"recovery\s*phrase|seed\s*phrase|security\s*code|cvv|cvc|ssn)\b",
+    re.IGNORECASE,
+)
+
 
 def normalize_hotkey(keys: str) -> str:
     """Normalizes hotkey combo strings cleanly (aliases + whitespace)."""
     alias = {"windows": "win", "control": "ctrl", "return": "enter", "escape": "esc"}
     parts = [alias.get(p.strip().lower(), p.strip().lower()) for p in (keys or "").split("+") if p.strip()]
     return "+".join(parts)
+
+
+def is_terminal_window(title: str = "", process: str = "") -> bool:
+    proc = os.path.basename((process or "").strip().lower())
+    if proc in TERMINAL_PROCESS_NAMES or (proc and f"{proc}.exe" in TERMINAL_PROCESS_NAMES):
+        return True
+    return bool(_TERMINAL_TITLE_RE.search(title or ""))
+
+
+def is_messaging_window(title: str = "", process: str = "") -> bool:
+    proc = os.path.basename((process or "").strip().lower())
+    if proc in MESSAGING_PROCESS_NAMES or (proc and f"{proc}.exe" in MESSAGING_PROCESS_NAMES):
+        return True
+    return bool(_MESSAGING_TITLE_RE.search(title or ""))
+
+
+def is_sensitive_app_window(title: str = "", process: str = "") -> bool:
+    proc = os.path.basename((process or "").strip().lower())
+    if proc in SENSITIVE_APP_PROCESS_NAMES or (proc and f"{proc}.exe" in SENSITIVE_APP_PROCESS_NAMES):
+        return True
+    return bool(_SENSITIVE_APP_TITLE_RE.search(title or ""))
+
+
+def is_sensitive_ui_control(name: str = "", automation_id: str = "", is_password: bool = False) -> bool:
+    if is_password:
+        return True
+    combined = f"{name or ''} {automation_id or ''}".strip()
+    return bool(combined and _SENSITIVE_CONTROL_RE.search(combined))
+
+
+def resolve_foreground_context(hands: Any) -> Tuple[str, str]:
+    """Safely extracts (active_window_title, active_process) from hands without trusting MagicMocks."""
+    get_win = getattr(hands, "get_active_window", None)
+    if not callable(get_win):
+        return "", ""
+    try:
+        info = get_win()
+    except Exception:
+        return "", ""
+    if not isinstance(info, dict):
+        return "", ""
+    raw_title = info.get("active_title")
+    raw_proc = info.get("active_process")
+    title = raw_title if isinstance(raw_title, str) else ""
+    proc = raw_proc if isinstance(raw_proc, str) else ""
+    return title, proc
 
 
 def is_protected_path(candidate_path: str) -> bool:

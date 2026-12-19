@@ -41,6 +41,103 @@ from tanvi.actions.common import (
 from tanvi.safety.policy import DANGEROUS_HOTKEYS, normalize_hotkey
 
 
+def get_display_bounds(user32) -> tuple:
+    """
+    Returns (primary_w, primary_h, virtual_left, virtual_top, virtual_w, virtual_h).
+    Falls back cleanly to single-display 1920x1080 bounds if Win32 metrics are mocked or unavailable.
+    """
+    try:
+        pw = user32.GetSystemMetrics(0)
+        ph = user32.GetSystemMetrics(1)
+    except Exception:
+        pw, ph = 1920, 1080
+    if not isinstance(pw, int) or pw <= 0:
+        pw = 1920
+    if not isinstance(ph, int) or ph <= 0:
+        ph = 1080
+    try:
+        vx = user32.GetSystemMetrics(76)   # SM_XVIRTUALSCREEN
+        vy = user32.GetSystemMetrics(77)   # SM_YVIRTUALSCREEN
+        vw = user32.GetSystemMetrics(78)   # SM_CXVIRTUALSCREEN
+        vh = user32.GetSystemMetrics(79)   # SM_CYVIRTUALSCREEN
+    except Exception:
+        vx, vy, vw, vh = 0, 0, pw, ph
+    if not (
+        isinstance(vx, int) and isinstance(vy, int)
+        and isinstance(vw, int) and isinstance(vh, int)
+        and vx <= 0 and vy <= 0 and vw >= pw and vh >= ph
+    ):
+        vx, vy, vw, vh = 0, 0, pw, ph
+    return pw, ph, vx, vy, vw, vh
+
+
+def get_dpi_scale(user32, hwnd: int = None) -> float:
+    """Returns effective DPI scale factor (e.g. 1.0, 1.25, 1.5, 2.0), defaulting to 1.0."""
+    try:
+        if hwnd and callable(getattr(user32, "GetDpiForWindow", None)):
+            dpi = user32.GetDpiForWindow(hwnd)
+            if isinstance(dpi, int) and dpi >= 96:
+                return dpi / 96.0
+        if callable(getattr(user32, "GetDpiForSystem", None)):
+            dpi = user32.GetDpiForSystem()
+            if isinstance(dpi, int) and dpi >= 96:
+                return dpi / 96.0
+    except Exception:
+        pass
+    return 1.0
+
+
+def transform_screen_coords(
+    raw_x: float,
+    raw_y: float,
+    *,
+    is_raw: bool = False,
+    primary_size: tuple = (1920, 1080),
+    virtual_bounds: tuple = None,
+    monitor_rect: tuple = None,
+    dpi_scale: float = 1.0,
+    source_dpi_scale: float = None,
+) -> tuple:
+    """
+    Transforms normalized [0..1] / [0..1000] or raw virtual-desktop coordinates into
+    clamped screen coordinates across varying resolutions, DPI scaling, and multiple displays.
+    """
+    pw, ph = max(1, int(primary_size[0])), max(1, int(primary_size[1]))
+    if virtual_bounds is not None:
+        vx, vy, vw, vh = int(virtual_bounds[0]), int(virtual_bounds[1]), max(1, int(virtual_bounds[2])), max(1, int(virtual_bounds[3]))
+    else:
+        vx, vy, vw, vh = 0, 0, pw, ph
+
+    if monitor_rect is not None:
+        m_left, m_top, m_right, m_bottom = [int(v) for v in monitor_rect]
+        target_ox, target_oy = m_left, m_top
+        target_w, target_h = max(1, m_right - m_left), max(1, m_bottom - m_top)
+    else:
+        target_ox, target_oy = 0, 0
+        target_w, target_h = pw, ph
+
+    scale = float(dpi_scale) if dpi_scale and dpi_scale > 0 else 1.0
+    src_scale = float(source_dpi_scale) if source_dpi_scale and source_dpi_scale > 0 else scale
+    dpi_ratio = scale / src_scale
+
+    if is_raw:
+        x = int(round(raw_x * dpi_ratio))
+        y = int(round(raw_y * dpi_ratio))
+    elif 0.0 <= raw_x <= 1.0 and 0.0 <= raw_y <= 1.0:
+        x = target_ox + int(raw_x * target_w)
+        y = target_oy + int(raw_y * target_h)
+    elif 0 <= raw_x <= 1000 and 0 <= raw_y <= 1000:
+        x = target_ox + int((raw_x / 1000.0) * target_w)
+        y = target_oy + int((raw_y / 1000.0) * target_h)
+    else:
+        x = int(round(raw_x * dpi_ratio))
+        y = int(round(raw_y * dpi_ratio))
+
+    x = max(vx, min(vx + vw - 1, x))
+    y = max(vy, min(vy + vh - 1, y))
+    return x, y
+
+
 class InputMixin:
     def _press_key(self, vk_code: int):
         """Simulates a single key press and release using Win32 API with hardware scan codes."""
@@ -246,20 +343,14 @@ class InputMixin:
                         return uia_res
                 return self.grounded_click(param)
 
-            screen_w = self._user32.GetSystemMetrics(0)
-            screen_h = self._user32.GetSystemMetrics(1)
-
-            if is_raw_forced:
-                x, y = int(raw_x), int(raw_y)
-            elif 0.0 <= raw_x <= 1.0 and 0.0 <= raw_y <= 1.0:
-                x, y = int(raw_x * screen_w), int(raw_y * screen_h)
-            elif 0 <= raw_x <= 1000 and 0 <= raw_y <= 1000:
-                x, y = int((raw_x / 1000.0) * screen_w), int((raw_y / 1000.0) * screen_h)
-            else:
-                x, y = int(raw_x), int(raw_y)
-
-            x = max(0, min(screen_w - 1, x))
-            y = max(0, min(screen_h - 1, y))
+            pw, ph, vx, vy, vw, vh = get_display_bounds(self._user32)
+            x, y = transform_screen_coords(
+                raw_x,
+                raw_y,
+                is_raw=is_raw_forced,
+                primary_size=(pw, ph),
+                virtual_bounds=(vx, vy, vw, vh),
+            )
 
             button = "left"
             clicks = 1
@@ -303,7 +394,14 @@ class InputMixin:
                 self._user32.SetCursorPos(orig_cursor[0], orig_cursor[1])
 
             logger.info(f"🖱️ Clicked at ({x}, {y}) [button={button}, clicks={clicks}] (cursor restored={orig_cursor is not None})")
-            return {"success": True, "message": f"Clicked at ({x}, {y}).", "button": button, "clicks": clicks}
+            return {
+                "success": True,
+                "verified": True,
+                "coords": (x, y),
+                "message": f"Clicked at ({x}, {y}).",
+                "button": button,
+                "clicks": clicks,
+            }
         except Exception as e:
             logger.error(f"Error executing click at '{param}': {e}")
             return {"success": False, "message": f"Click failed: {e}"}
@@ -330,14 +428,13 @@ class InputMixin:
             if len(parts) >= 4:
                 try:
                     px, py = float(parts[2]), float(parts[3])
-                    screen_w = self._user32.GetSystemMetrics(0)
-                    screen_h = self._user32.GetSystemMetrics(1)
-                    if 0.0 <= px <= 1.0 and 0.0 <= py <= 1.0:
-                        mx, my = int(px * screen_w), int(py * screen_h)
-                    elif 0 <= px <= 1000 and 0 <= py <= 1000:
-                        mx, my = int((px / 1000.0) * screen_w), int((py / 1000.0) * screen_h)
-                    else:
-                        mx, my = int(px), int(py)
+                    pw, ph, vx, vy, vw, vh = get_display_bounds(self._user32)
+                    mx, my = transform_screen_coords(
+                        px,
+                        py,
+                        primary_size=(pw, ph),
+                        virtual_bounds=(vx, vy, vw, vh),
+                    )
                     self._user32.SetCursorPos(mx, my)
                     time.sleep(0.05)
                 except Exception:

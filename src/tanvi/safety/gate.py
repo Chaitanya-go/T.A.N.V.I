@@ -22,9 +22,16 @@ import tanvi.actions.controller  # noqa: F401 — ensure all @action specs are r
 from tanvi.safety.policy import (
     DANGEROUS_FILE_EXTENSIONS,
     DANGEROUS_HOTKEYS,
+    PASTE_HOTKEYS,
     SAFE_DOCUMENT_EXTENSIONS,
+    WINDOW_CLOSE_HOTKEYS,
+    is_messaging_window,
+    is_sensitive_app_window,
+    is_sensitive_ui_control,
+    is_terminal_window,
     looks_like_shell_launch,
     normalize_hotkey,
+    resolve_foreground_context,
 )
 from tanvi.safety.verdict import Decision, TurnContext, Verdict
 from tanvi.utils.logger import get_logger
@@ -166,7 +173,27 @@ class ActionGate:
                         call,
                         dry_run_block=self.dry_run,
                     )
-                resolved_ui_target = str(ref_ctrl.get("name") or "")
+                if ref_ctrl.get("enabled") is False:
+                    return self._verdict(
+                        Decision.DENY,
+                        "high",
+                        f"UI element reference '{target_token}' is disabled.",
+                        "uia.disabled_control",
+                        call,
+                        dry_run_block=self.dry_run,
+                    )
+                ctrl_name = ref_ctrl.get("name") if isinstance(ref_ctrl.get("name"), str) else ""
+                ctrl_aid = ref_ctrl.get("automation_id") if isinstance(ref_ctrl.get("automation_id"), str) else ""
+                if is_sensitive_ui_control(ctrl_name, ctrl_aid, bool(ref_ctrl.get("is_password") is True)):
+                    return self._verdict(
+                        Decision.DENY,
+                        "high",
+                        f"UI element reference '{target_token}' points to a sensitive/password control.",
+                        "uia.sensitive_control",
+                        call,
+                        dry_run_block=self.dry_run,
+                    )
+                resolved_ui_target = ctrl_name
 
         # 4. Determine the highest-priority triggering safety rule (preserving rule_id in dry-run)
         risk = spec.risk
@@ -176,10 +203,12 @@ class ActionGate:
         triggered_rule: Optional[str] = None
         triggered_reason: str = ""
         triggered_risk: str = risk
+        fg_title = context.active_window_title
+        fg_proc = context.active_process
+        norm_hotkey = normalize_hotkey(param) if canonical == "hotkey" else ""
 
-        # 4a. Enter-after-typing / messaging turn shortcut rules
+        # 4a. Enter-after-typing / messaging turn shortcut & click rules
         if not confirmed and canonical == "hotkey" and (context.has_typed or context.is_messaging_turn):
-            norm_hotkey = normalize_hotkey(param)
             if norm_hotkey == "enter":
                 triggered_rule = "messaging.enter_after_type"
                 triggered_reason = (
@@ -197,7 +226,18 @@ class ActionGate:
                 )
                 triggered_risk = "high"
 
-        if not confirmed and canonical in ("click", "uia_click", "grounded_click") and context.has_typed:
+        if (
+            triggered_rule is None
+            and not confirmed
+            and canonical == "hotkey"
+            and is_messaging_window(fg_title, fg_proc)
+            and norm_hotkey in ({"enter", "ctrl+enter", "shift+enter", "alt+enter"} | PASTE_HOTKEYS)
+        ):
+            triggered_rule = "foreground.messaging_shortcut"
+            triggered_reason = f"Shortcut '{norm_hotkey}' inside active messaging window requires confirmation."
+            triggered_risk = "high"
+
+        if triggered_rule is None and not confirmed and canonical in ("click", "uia_click", "grounded_click") and context.has_typed:
             triggered_rule = "messaging.click_after_type"
             triggered_reason = (
                 "Dry-run preview: skipped clicking after typing."
@@ -206,7 +246,7 @@ class ActionGate:
             )
             triggered_risk = "high"
 
-        # 4b. Dangerous launcher / executable / hotkey escalation checks
+        # 4b. Dangerous launcher / executable / hotkey / window closure checks
         if triggered_rule is None and not confirmed:
             if canonical == "open_app":
                 app_part, arg_part = (
@@ -225,21 +265,60 @@ class ActionGate:
                     triggered_reason = f"Opening executable, script, or macro file '{target_part}' ({ext or 'unknown'}) requires confirmation."
                     triggered_risk = "high"
 
-            elif canonical == "hotkey":
-                norm = normalize_hotkey(param)
-                if norm in DANGEROUS_HOTKEYS:
-                    triggered_rule = "hotkey.dangerous"
-                    triggered_reason = f"Dangerous shortcut '{norm}' requires explicit confirmation."
-                    triggered_risk = "high"
-
-        # 4c. High-risk UI click/type targets (literal text or resolved @eN control name)
-        if triggered_rule is None and not confirmed and canonical in ("click", "uia_click", "grounded_click", "uia_type"):
-            target_part = param_lower.split("|")[-1].strip() if canonical != "uia_type" else ""
-            matched_kw = _match_high_risk_ui_keyword(resolved_ui_target) or _match_high_risk_ui_keyword(target_part)
-            if matched_kw:
-                triggered_rule = "ui.high_risk_target"
-                triggered_reason = f"Target UI element looks irreversible/high-risk ('{matched_kw}')."
+            elif canonical == "hotkey" and norm_hotkey in DANGEROUS_HOTKEYS:
+                triggered_rule = "hotkey.dangerous"
+                triggered_reason = f"Dangerous shortcut '{norm_hotkey}' requires explicit confirmation."
                 triggered_risk = "high"
+
+            elif (canonical == "close_app" and not tainted) or (canonical == "hotkey" and norm_hotkey in WINDOW_CLOSE_HOTKEYS):
+                triggered_rule = "window.close"
+                close_target = param or norm_hotkey or "active window"
+                triggered_reason = f"Closing window/application '{close_target}' requires confirmation."
+                triggered_risk = "high"
+
+        # 4b2. Foreground-aware sensitive app & terminal input guards
+        if triggered_rule is None and not confirmed and is_sensitive_app_window(fg_title, fg_proc):
+            if canonical in ("type", "uia_type", "type_enter", "click", "uia_click", "grounded_click", "hotkey", "close_app", "open_app", "desktop"):
+                triggered_rule = "foreground.sensitive_app"
+                triggered_reason = f"Active window '{fg_title or fg_proc}' is a sensitive application; '{canonical}' requires confirmation."
+                triggered_risk = "high"
+
+        if triggered_rule is None and not confirmed and is_terminal_window(fg_title, fg_proc):
+            terminal_hotkeys = {"enter", "ctrl+enter", "shift+enter", "alt+enter", "ctrl+c", "ctrl+d", "ctrl+z", "ctrl+l"} | PASTE_HOTKEYS
+            if canonical in ("type", "uia_type", "type_enter") or (canonical == "hotkey" and norm_hotkey in terminal_hotkeys):
+                triggered_rule = "foreground.terminal_input"
+                triggered_reason = f"Sending input '{canonical}' into terminal window '{fg_title or fg_proc}' requires confirmation."
+                triggered_risk = "high"
+
+        # 4c. High-risk / sensitive UI click/type targets (literal text or resolved @eN control name)
+        if triggered_rule is None and not confirmed and canonical in ("click", "uia_click", "grounded_click", "uia_type"):
+            parts = [p.strip() for p in param_lower.split("|")]
+            if canonical == "uia_type":
+                ui_target = parts[1] if len(parts) >= 3 else parts[0]
+                ui_window = parts[0] if len(parts) >= 3 else ""
+            else:
+                ui_target = parts[-1]
+                ui_window = parts[0] if len(parts) >= 2 else ""
+
+            if ui_window and is_sensitive_app_window(ui_window, ui_window):
+                triggered_rule = "foreground.sensitive_app"
+                triggered_reason = f"Target window '{ui_window}' is a sensitive application; '{canonical}' requires confirmation."
+                triggered_risk = "high"
+            elif is_sensitive_ui_control(resolved_ui_target or ui_target):
+                return self._verdict(
+                    Decision.DENY,
+                    "high",
+                    f"Target UI element '{resolved_ui_target or ui_target}' is sensitive/password-protected.",
+                    "uia.sensitive_control",
+                    call,
+                    dry_run_block=self.dry_run,
+                )
+            else:
+                matched_kw = _match_high_risk_ui_keyword(resolved_ui_target) or _match_high_risk_ui_keyword(ui_target)
+                if matched_kw:
+                    triggered_rule = "ui.high_risk_target"
+                    triggered_reason = f"Target UI element looks irreversible/high-risk ('{matched_kw}')."
+                    triggered_risk = "high"
 
         # 4d. Spec-level requires_confirmation (non-self-gated)
         if (
@@ -260,6 +339,18 @@ class ActionGate:
             triggered_rule = "taint.sensitive"
             detail = f" ({param})" if param else ""
             triggered_reason = f"Untrusted external content entered this turn; '{canonical}'{detail} requires your confirmation."
+            triggered_risk = "high"
+        elif (
+            triggered_rule is None
+            and context.external_tainted
+            and canonical == "hotkey"
+            and norm_hotkey in PASTE_HOTKEYS
+            and not confirmed
+        ):
+            triggered_rule = "taint.external_paste"
+            triggered_reason = (
+                f"Externally sourced data entered this turn; pasting via '{norm_hotkey}' requires confirmation."
+            )
             triggered_risk = "high"
         elif (
             triggered_rule is None
@@ -347,6 +438,11 @@ class ActionGate:
 
         if approval is None:
             base_ctx = ctx if ctx is not None else TurnContext(confirmed=False)
+            fg_title, fg_proc = (
+                (base_ctx.active_window_title, base_ctx.active_process)
+                if (base_ctx.active_window_title or base_ctx.active_process)
+                else resolve_foreground_context(target_hands)
+            )
             unconfirmed_ctx = TurnContext(
                 user_text=base_ctx.user_text,
                 tainted=base_ctx.tainted,
@@ -354,6 +450,8 @@ class ActionGate:
                 has_typed=base_ctx.has_typed,
                 is_messaging_turn=base_ctx.is_messaging_turn,
                 confirmed=False,
+                active_window_title=fg_title,
+                active_process=fg_proc,
             )
             verdict = self.check(call, unconfirmed_ctx, uia=uia)
             if not isinstance(verdict, Verdict) or verdict.call != call:
@@ -409,6 +507,8 @@ class ActionGate:
             has_typed=base_ctx.has_typed,
             is_messaging_turn=base_ctx.is_messaging_turn,
             confirmed=True,
+            active_window_title=base_ctx.active_window_title,
+            active_process=base_ctx.active_process,
         )
         recheck = self.check(call, confirmed_ctx, uia=uia)
         if not isinstance(recheck, Verdict) or recheck.call != call:

@@ -18,7 +18,7 @@ from tanvi.actions.write_paths import plan_write_action
 from tanvi.agent.approvals import ApprovalStore, PendingApproval
 from tanvi.agent.prompts import observation_prompt
 from tanvi.safety.gate import ActionGate
-from tanvi.safety.policy import normalize_hotkey
+from tanvi.safety.policy import normalize_hotkey, resolve_foreground_context
 from tanvi.safety.verdict import Decision, TurnContext, Verdict
 from tanvi.utils.logger import get_logger
 
@@ -402,6 +402,7 @@ class ActionRunner:
 
             # 2. Fail-closed ActionGate evaluation — ONLY Decision.ALLOW may execute
             eval_gen = store.generation
+            fg_title, fg_proc = resolve_foreground_context(hands)
             ctx = TurnContext(
                 user_text=user_text,
                 tainted=became_tainted,
@@ -409,6 +410,8 @@ class ActionRunner:
                 has_typed=has_typed_in_turn,
                 is_messaging_turn=is_messaging_turn,
                 confirmed=False,
+                active_window_title=fg_title,
+                active_process=fg_proc,
             )
             verdict = safe_gate_check(gate, call, ctx, uia=uia)
             if verdict.decision is Decision.DENY:

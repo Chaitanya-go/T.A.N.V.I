@@ -8,11 +8,13 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import urllib.parse
 import webbrowser
 import psutil
 import requests
 
+import win32process
 from tanvi.actions.registry import action
 from tanvi.actions.common import APP_LOOKUP, logger
 from tanvi.safety.policy import (
@@ -24,6 +26,16 @@ from tanvi.safety.policy import (
 
 
 class AppsMixin:
+    @staticmethod
+    def _verify_spawned_process(proc) -> tuple:
+        """Verifies a freshly launched subprocess did not exit immediately with a non-zero exit code."""
+        time.sleep(0.05)
+        poll_fn = getattr(proc, "poll", None)
+        rc = poll_fn() if callable(poll_fn) else None
+        if isinstance(rc, int) and rc != 0:
+            return False, f"exited immediately with status {rc}"
+        return True, ""
+
     def _bring_window_to_foreground(self, title_substring: str) -> int:
         """Restores a minimized desktop window matching title_substring and brings it to focus."""
         try:
@@ -66,6 +78,14 @@ class AppsMixin:
             if fg_hwnd and length > 0:
                 self._user32.GetWindowTextW(fg_hwnd, buff, length + 1)
             fg_title = buff.value
+            fg_process = ""
+            if fg_hwnd:
+                try:
+                    _, pid = win32process.GetWindowThreadProcessId(fg_hwnd)
+                    if pid:
+                        fg_process = psutil.Process(pid).name()
+                except Exception:
+                    fg_process = ""
 
             open_titles = []
             if self.uia and self.uia.is_available():
@@ -76,6 +96,7 @@ class AppsMixin:
                 "success": True,
                 "active_hwnd": fg_hwnd,
                 "active_title": fg_title,
+                "active_process": fg_process,
                 "open_windows": open_titles,
                 "summary": summary,
                 "message": f"Active window is {fg_title or 'unknown'}.",
@@ -160,13 +181,16 @@ class AppsMixin:
                 exe_path = shutil.which(candidate) if not os.path.isabs(candidate) else candidate
                 if exe_path and os.path.exists(exe_path):
                     cmd = [exe_path] + cmd_args
-                    subprocess.Popen(
+                    proc = subprocess.Popen(
                         cmd,
                         creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW,
                     )
+                    alive_ok, err_detail = self._verify_spawned_process(proc)
+                    if not alive_ok:
+                        return {"success": False, "verified": False, "message": f"Failed to open {app_name}: {err_detail}."}
                     arg_str = f" with {arg_val}" if arg_val else ""
                     logger.info(f"🚀 Launched '{app_name}'{arg_str} → {exe_path}")
-                    return {"success": True, "message": f"Opened {app_name}{arg_str}."}
+                    return {"success": True, "verified": True, "message": f"Opened {app_name}{arg_str}."}
 
                 if not cmd_args:
                     try:
@@ -189,12 +213,15 @@ class AppsMixin:
                             if f.lower().endswith(".exe") and not f.lower().startswith("uninstall"):
                                 exe_path = os.path.join(target_dir, f)
                                 try:
-                                    subprocess.Popen(
+                                    proc = subprocess.Popen(
                                         [exe_path] + cmd_args,
                                         creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW,
                                     )
+                                    alive_ok, err_detail = self._verify_spawned_process(proc)
+                                    if not alive_ok:
+                                        return {"success": False, "verified": False, "message": f"Failed to open {app_name}: {err_detail}."}
                                     logger.info(f"🚀 Launched '{app_name}' from LocalAppData: {exe_path}")
-                                    return {"success": True, "message": f"Opened {app_name}."}
+                                    return {"success": True, "verified": True, "message": f"Opened {app_name}."}
                                 except Exception as e:
                                     logger.debug(f"Failed to launch from LocalAppData: {e}")
 
@@ -247,7 +274,21 @@ class AppsMixin:
 
         if not clean_name or clean_name in ("window", "this", "active", "current", "this window"):
             logger.info("🖥️ Closing active window via Alt+F4")
-            return self.press_hotkey("alt+f4")
+            fg = self._user32.GetForegroundWindow()
+            before_hwnd = fg if isinstance(fg, int) and fg > 0 else None
+            res = self.press_hotkey("alt+f4")
+            if res.get("success") and before_hwnd is not None:
+                time.sleep(0.15)
+                still_exists = self._user32.IsWindow(before_hwnd)
+                cur_fg = self._user32.GetForegroundWindow()
+                if isinstance(still_exists, (bool, int)) and still_exists and cur_fg == before_hwnd:
+                    return {
+                        "success": False,
+                        "verified": False,
+                        "message": "Sent Alt+F4, but the active window remained open.",
+                    }
+                res["verified"] = True
+            return res
 
         proc_aliases = {
             "antigravity": ["antigravity.exe", "antigravity ide.exe"],
@@ -265,23 +306,38 @@ class AppsMixin:
         }
         target_names = proc_aliases.get(clean_name, [clean_name, f"{clean_name}.exe"])
 
-        killed_count = 0
+        killed_procs = []
         for proc in psutil.process_iter(["name"]):
             try:
                 p_name = proc.info["name"].lower() if proc.info["name"] else ""
                 if any(t in p_name for t in target_names):
                     proc.terminate()
-                    killed_count += 1
+                    killed_procs.append(proc)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
 
-        if killed_count > 0:
-            logger.info(f"🛑 Closed {killed_count} process(es) for '{app_name}'.")
-            return {"success": True, "message": f"Closed {app_name}."}
+        if killed_procs:
+            psutil.wait_procs(killed_procs, timeout=0.6)
+            still_alive = []
+            for proc in psutil.process_iter(["name"]):
+                try:
+                    p_name = proc.info["name"].lower() if proc.info["name"] else ""
+                    if any(t in p_name for t in target_names):
+                        still_alive.append(p_name)
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+            if still_alive:
+                return {
+                    "success": False,
+                    "verified": False,
+                    "message": f"'{app_name}' is still running ({len(still_alive)} process(es) did not close).",
+                }
+            logger.info(f"🛑 Closed {len(killed_procs)} process(es) for '{app_name}'.")
+            return {"success": True, "verified": True, "message": f"Closed {app_name}."}
         try:
             res = subprocess.run(["taskkill", "/F", "/IM", f"{clean_name}.exe"], capture_output=True)
             if res.returncode == 0:
-                return {"success": True, "message": f"Closed {app_name}."}
+                return {"success": True, "verified": True, "message": f"Closed {app_name}."}
         except Exception:
             pass
         return {"success": False, "message": f"Could not find running process for '{app_name}'."}

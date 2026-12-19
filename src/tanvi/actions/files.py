@@ -536,8 +536,10 @@ class FilesMixin:
                     "allow_overwrite_path": os.path.abspath(filepath),
                     "message": f"'{file_basename}' now exists and will be overwritten. Do you approve?",
                 }
+            if not os.path.isfile(filepath) or (content.strip() and os.path.getsize(filepath) == 0):
+                return {"success": False, "verified": False, "message": f"Write verification failed for '{file_basename}'."}
             logger.info(f"✍️ Wrote {len(content)} chars.")
-            return {"success": True, "target": filepath, "message": f"Successfully created and wrote to '{file_basename}'."}
+            return {"success": True, "verified": True, "target": filepath, "message": f"Successfully created and wrote to '{file_basename}'."}
         except Exception as e:
             logger.error(f"Error writing file: {e}")
             return {"success": False, "message": f"Could not write file: {e}"}
@@ -589,6 +591,8 @@ class FilesMixin:
             }
 
         if send_to_recycle_bin(resolved_path):
+            if os.path.exists(resolved_path):
+                return {"success": False, "verified": False, "message": f"'{file_basename}' is still present on disk; delete could not be verified."}
             logger.info(f"🗑️ Moved to Windows Recycle Bin: {resolved_path}")
-            return {"success": True, "message": f"Moved '{file_basename}' to the Recycle Bin."}
+            return {"success": True, "verified": True, "message": f"Moved '{file_basename}' to the Recycle Bin."}
         return {"success": False, "message": f"Failed to move '{file_basename}' to the Recycle Bin."}

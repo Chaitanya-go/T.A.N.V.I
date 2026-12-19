@@ -114,18 +114,23 @@ class DocumentsMixin:
             except ValueError as ve:
                 return {"success": False, "message": str(ve)}
 
+            if not os.path.isfile(doc_path) or os.path.getsize(doc_path) < 1000:
+                return {"success": False, "verified": False, "message": f"Verification failed for generated Word document '{os.path.basename(doc_path)}'."}
+
             logger.info(f"📄 Created Word document: {doc_path} ({os.path.getsize(doc_path)} bytes)")
             open_res = self.open_file(doc_path)
             if isinstance(open_res, dict) and open_res.get("success") is False:
                 open_err = open_res.get("message", "Could not launch Word.")
                 return {
                     "success": True,
+                    "verified": True,
                     "target": doc_path,
                     "opened": False,
                     "message": f"Created '{os.path.basename(doc_path)}', but couldn't open it automatically: {open_err}",
                 }
             return {
                 "success": True,
+                "verified": True,
                 "target": doc_path,
                 "opened": True,
                 "message": f"Created '{os.path.basename(doc_path)}' and opened it in Word.",
