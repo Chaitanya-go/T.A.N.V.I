@@ -491,8 +491,11 @@ def test_06_safe_application_closure():
     mock_uia.get_open_windows.return_value = [{"hwnd": 777, "process": "notepad.exe", "title": "Untitled - Notepad"}]
     mock_uia.close_window.return_value = {"success": False, "verified": False, "message": "Save prompt open."}
     ctrl_uia = DesktopController(uia=mock_uia)
+    p1.create_time.return_value = 1000.0
     with patch("psutil.process_iter", return_value=[p1]):
-        res_dialog = ctrl_uia.close_application("notepad", force=True)
+        res_dialog = ctrl_uia.close_application(
+            "notepad", force=True, expected_process_pids=(101,), expected_process_create_times=(1000.0,),
+        )
         assert res_dialog["success"] is False
         assert res_dialog.get("pending_dialog") is True
         p1.terminate.assert_not_called()
@@ -702,13 +705,14 @@ def test_13_clipboard_failure_and_sequence_race():
     mock_k32.GlobalFree.assert_called_once_with(12345)
     mock_u32.CloseClipboard.assert_called_once()
 
-    # type_text aborts if clipboard sequence number changed mid-pause
+    # type_text aborts if TANVI's clipboard ownership is lost before the paste (user copied meanwhile)
     hands = DesktopController(uia=None)
     hands._user32 = MagicMock()
     res_race = None
     with patch("tanvi.actions.input_ctrl.set_clipboard", return_value=True), \
          patch("tanvi.actions.input_ctrl.get_clipboard", return_value="old"), \
-         patch("tanvi.actions.input_ctrl.get_clipboard_sequence", side_effect=[10, 11]):
+         patch("tanvi.actions.input_ctrl.clipboard_owned_by", side_effect=[True, False]), \
+         patch("tanvi.actions.input_ctrl.restore_clipboard_if_owned", return_value=False):
         res_race = hands.type_text("secret message")
     assert res_race["success"] is False
     hands._user32.keybd_event.assert_not_called()
@@ -717,7 +721,8 @@ def test_13_clipboard_failure_and_sequence_race():
     hands._user32.GetForegroundWindow.side_effect = [111, 222]
     with patch("tanvi.actions.input_ctrl.set_clipboard", return_value=True), \
          patch("tanvi.actions.input_ctrl.get_clipboard", return_value="old"), \
-         patch("tanvi.actions.input_ctrl.get_clipboard_sequence", return_value=10):
+         patch("tanvi.actions.input_ctrl.clipboard_owned_by", return_value=True), \
+         patch("tanvi.actions.input_ctrl.restore_clipboard_if_owned", return_value=True):
         res_fg_shift = hands.type_text("secret message")
     assert res_fg_shift["success"] is False
     hands._user32.keybd_event.assert_not_called()
@@ -974,7 +979,8 @@ def test_21_same_path_file_replacement_blocks_txt_docx_and_reroute_overwrite():
         docx_p = os.path.join(tmpdir, "report.docx")
         hands._save_docx(docx_p, "Title", "First version body content", allow_overwrite=False)
         docx_id = get_file_identity(docx_p)
-        hands._save_docx(docx_p, "Title", "Replacement body content", allow_overwrite=True, expected_file_identity=None)
+        # The file is replaced at the same path after approval (a bound, legitimate overwrite here)
+        hands._save_docx(docx_p, "Title", "Replacement body content", allow_overwrite=True, expected_file_identity=docx_id)
         res_docx = hands.create_word_report(f"{docx_p} | Title | Evil overwrite", confirmed=True, allow_overwrite=True, expected_file_identity=docx_id)
         assert res_docx["success"] is False
 
@@ -1156,23 +1162,22 @@ def test_27_clipboard_module_constant_and_sequence_owned_restore():
         assert get_clipboard() == "user_prior_clip"
     mock_u32.GetClipboardData.assert_called_once_with(13)  # CF_UNICODETEXT == 13
 
-    # 2. Restores prior clipboard ONLY if sequence number still owned by TANVI; preserves intervening user copy
+    # 2. Restores the prior clipboard ONLY through the ownership-checked restore (token + exact text);
+    #    an intervening user copy is never overwritten (behaviour covered end-to-end in
+    #    tests/test_remaining_corrections.py::test_06*).
     hands = DesktopController(uia=None)
     hands._user32 = MagicMock()
     hands._user32.GetForegroundWindow.return_value = 100
     with patch("tanvi.actions.input_ctrl.get_clipboard", return_value="user_prior_clip"), \
          patch("tanvi.actions.input_ctrl.set_clipboard", return_value=True) as mock_set, \
-         patch("tanvi.actions.input_ctrl.get_clipboard_sequence", side_effect=[42, 42, 43]):  # User copied mid-paste (43)!
+         patch("tanvi.actions.input_ctrl.clipboard_owned_by", return_value=True), \
+         patch("tanvi.actions.input_ctrl.restore_clipboard_if_owned", return_value=False) as mock_restore:
         res = hands.type_text("hello")
     assert res["success"] is True
-    assert mock_set.call_count == 1  # Only initial set_clipboard("hello"); NEVER overwrote newer seq 43!
-
-    with patch("tanvi.actions.input_ctrl.get_clipboard", return_value="user_prior_clip"), \
-         patch("tanvi.actions.input_ctrl.set_clipboard", return_value=True) as mock_set2, \
-         patch("tanvi.actions.input_ctrl.get_clipboard_sequence", side_effect=[50, 50, 50]):  # Sequence unchanged (still 50)!
-        res2 = hands.type_text("hello")
-    assert res2["success"] is True
-    assert [c.args[0] for c in mock_set2.call_args_list] == ["hello", "user_prior_clip"]
+    assert mock_set.call_count == 1  # only the initial owned write; restore never uses a blind set
+    token = mock_set.call_args.kwargs["owner_token"]
+    assert token
+    mock_restore.assert_called_once_with(token, "hello", "user_prior_clip")
 
 
 def test_28_missing_required_tool_arguments_rejected_everywhere():

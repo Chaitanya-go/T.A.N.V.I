@@ -560,9 +560,14 @@ class FilesMixin:
                     ok, ov_err = atomic_overwrite_if_unchanged(filepath, content, expected_file_identity)
                     if not ok:
                         return {"success": False, "verified": False, "message": ov_err}
+                elif not os.path.exists(filepath):
+                    atomic_write_new_file(filepath, content)
                 else:
-                    with open(filepath, "w", encoding="utf-8") as f:
-                        f.write(content)
+                    return {
+                        "success": False,
+                        "verified": False,
+                        "message": f"Overwriting '{file_basename}' needs an approval bound to the existing file; nothing was changed.",
+                    }
             except FileExistsError:
                 return {
                     "success": False,

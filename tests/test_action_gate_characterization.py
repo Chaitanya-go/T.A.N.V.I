@@ -20,6 +20,7 @@ from tanvi.actions.registry import ActionSpec, GLOBAL_ACTION_REGISTRY
 from tanvi.agent.orchestrator import TanviOrchestrator
 from tanvi.safety.judge import SafetyJudge
 from tanvi.safety.verdict import Decision
+from send_fixtures import attach_verified_launch
 
 
 def _make_orchestrator(dry_run: bool = False, ttl_seconds: float = 45.0) -> TanviOrchestrator:
@@ -228,6 +229,9 @@ def test_approval_flow_resumes_remaining_actions_after_approval():
         return {"success": True, "message": "ok"}
 
     orch.hands.execute_action = fake_exec
+    # Deterministic, explicitly verified Notepad launch with a matching foreground window
+    # (never depends on the real desktop's foreground state).
+    attach_verified_launch(orch.hands)
     orch.llm = MagicMock()
     orch.llm.system_prompt = "sys"
     orch.llm.history = [{"role": "system", "content": "sys"}]
@@ -245,6 +249,35 @@ def test_approval_flow_resumes_remaining_actions_after_approval():
         ("open_app: notepad", True),
         ("type: hello", False),
     ]
+
+
+def test_approval_flow_blocks_resumed_typing_when_another_window_is_in_front():
+    orch = _make_orchestrator()
+    orch.vision.is_visual_request = lambda _: True
+    orch.vision.capture_screen = lambda: b"SCREEN"
+    executed = []
+
+    def fake_exec(action_call, confirmed=False):
+        executed.append((action_call.as_legacy_string(), confirmed))
+        if action_call.name == "open_app":
+            # The launch is verified, then an unrelated editor takes the foreground
+            launch_state["window"] = {"hwnd": 777, "pid": 778, "title": "secrets.txt - Code", "process": "code.exe"}
+        return {"success": True, "message": "ok"}
+
+    orch.hands.execute_action = fake_exec
+    launch_state = attach_verified_launch(orch.hands)
+    orch.llm = MagicMock()
+    orch.llm.system_prompt = "sys"
+    orch.llm.history = [{"role": "system", "content": "sys"}]
+    orch.llm.last_tool_calls = []
+    orch.llm.chat_stream.side_effect = [
+        iter(["<ACTION>open_app: notepad</ACTION><ACTION>type: hello</ACTION>"]),
+    ]
+
+    t1 = orch.process_text_turn("look at screen, open notepad and type hello")
+    assert t1["status"] == "awaiting_approval"
+    orch.process_text_turn("yes")
+    assert executed == [("open_app: notepad", True)]
 
 
 def test_approval_flow_read_file_followup_stays_tainted():

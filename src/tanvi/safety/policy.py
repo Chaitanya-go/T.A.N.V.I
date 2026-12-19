@@ -72,6 +72,13 @@ DANGEROUS_HOTKEYS = {
 
 WINDOW_CLOSE_HOTKEYS = {"alt+f4", "ctrl+w", "ctrl+f4", "ctrl+q"}
 PASTE_HOTKEYS = {"ctrl+v", "shift+insert", "ctrl+shift+v"}
+# Enter variants that can submit a drafted message, and the gate rules that guard them as sends.
+SEND_ENTER_HOTKEYS = frozenset({"enter", "ctrl+enter", "shift+enter", "alt+enter"})
+SEND_APPROVAL_RULES = frozenset({
+    "messaging.enter_after_type",
+    "messaging.modified_enter_after_type",
+    "foreground.messaging_shortcut",
+})
 
 TERMINAL_PROCESS_NAMES = {
     "windowsterminal.exe", "wt.exe", "powershell.exe", "pwsh.exe", "cmd.exe",

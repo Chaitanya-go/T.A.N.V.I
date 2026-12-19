@@ -80,38 +80,126 @@ _user32.CloseDesktop.argtypes = [ctypes.c_void_p]
 _user32.CloseDesktop.restype = ctypes.c_int
 _user32.SetThreadDesktop.argtypes = [ctypes.c_void_p]
 _user32.SetThreadDesktop.restype = ctypes.c_int
+_user32.RegisterClipboardFormatW.argtypes = [ctypes.c_wchar_p]
+_user32.RegisterClipboardFormatW.restype = ctypes.c_uint
+_user32.IsClipboardFormatAvailable.argtypes = [ctypes.c_uint]
+_user32.IsClipboardFormatAvailable.restype = ctypes.c_int
+
+# Private clipboard format carrying a per-write random token, so TANVI can tell its own clipboard
+# content apart from anything the user copies afterwards (a user copy empties every format).
+_OWNER_FORMAT_NAME = "TANVI.ClipboardOwnerToken"
+_owner_format_id = 0
 
 
-def set_clipboard(text: str) -> bool:
-    """Sets unicode string to Windows clipboard (supports full emoji & international characters)."""
-    opened = False
-    for _ in range(6):
+def _owner_format() -> int:
+    global _owner_format_id
+    if not _owner_format_id:
+        try:
+            _owner_format_id = int(_user32.RegisterClipboardFormatW(_OWNER_FORMAT_NAME) or 0)
+        except Exception:
+            _owner_format_id = 0
+    return _owner_format_id
+
+
+def _open_clipboard(retries: int = 6) -> bool:
+    for _ in range(retries):
         if _user32.OpenClipboard(None):
-            opened = True
-            break
+            return True
         time.sleep(0.015)
-    if not opened:
+    return False
+
+
+def _put_clipboard_bytes(fmt: int, data: bytes) -> bool:
+    """Places data in an already-open clipboard (ownership of the memory passes to the system on success)."""
+    h_mem = _kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+    if not h_mem:
+        return False
+    p_mem = _kernel32.GlobalLock(h_mem)
+    if not p_mem:
+        _kernel32.GlobalFree(h_mem)
+        return False
+    ctypes.memmove(p_mem, data, len(data))
+    _kernel32.GlobalUnlock(h_mem)
+    if not _user32.SetClipboardData(fmt, h_mem):
+        _kernel32.GlobalFree(h_mem)
+        return False
+    return True
+
+
+def _read_open_clipboard_text(fmt: int) -> Optional[str]:
+    """Reads a UTF-16 string from an already-open clipboard, or None."""
+    h_data = _user32.GetClipboardData(fmt)
+    if not h_data:
+        return None
+    p_data = _kernel32.GlobalLock(h_data)
+    if not p_data:
+        return None
+    try:
+        return ctypes.wstring_at(p_data)
+    finally:
+        _kernel32.GlobalUnlock(h_data)
+
+
+def _open_clipboard_owned(owner_token: str, expected_text: str) -> bool:
+    """With the clipboard already open: True only if it still holds TANVI's token AND exact text."""
+    fmt = _owner_format()
+    if not fmt or not owner_token or not _user32.IsClipboardFormatAvailable(fmt):
+        return False
+    if _read_open_clipboard_text(fmt) != owner_token:
+        return False
+    return _read_open_clipboard_text(CF_UNICODETEXT) == expected_text
+
+
+def set_clipboard(text: str, owner_token: Optional[str] = None) -> bool:
+    """
+    Sets unicode string to Windows clipboard (supports full emoji & international characters).
+    With owner_token, TANVI's ownership marker is written in the SAME clipboard session as the text.
+    """
+    if not _open_clipboard():
         return False
     try:
         if not _user32.EmptyClipboard():
             return False
-        bytes_data = (text + "\0").encode("utf-16le")
-        h_mem = _kernel32.GlobalAlloc(GMEM_MOVEABLE, len(bytes_data))
-        if not h_mem:
+        if not _put_clipboard_bytes(CF_UNICODETEXT, (text + "\0").encode("utf-16le")):
             return False
-        p_mem = _kernel32.GlobalLock(h_mem)
-        if not p_mem:
-            _kernel32.GlobalFree(h_mem)
-            return False
-        ctypes.memmove(p_mem, bytes_data, len(bytes_data))
-        _kernel32.GlobalUnlock(h_mem)
-        res_h = _user32.SetClipboardData(CF_UNICODETEXT, h_mem)
-        if not res_h:
-            _kernel32.GlobalFree(h_mem)
-            return False
+        if owner_token is not None:
+            fmt = _owner_format()
+            if not fmt or not _put_clipboard_bytes(fmt, (owner_token + "\0").encode("utf-16le")):
+                return False
         return True
     except Exception as e:
         logger.error(f"Clipboard error ({type(e).__name__})")
+        return False
+    finally:
+        _user32.CloseClipboard()
+
+
+def clipboard_owned_by(owner_token: str, expected_text: str) -> bool:
+    """True only if the clipboard still holds TANVI's ownership token and exactly expected_text."""
+    if not owner_token or not _open_clipboard(4):
+        return False
+    try:
+        return _open_clipboard_owned(owner_token, expected_text)
+    except Exception:
+        return False
+    finally:
+        _user32.CloseClipboard()
+
+
+def restore_clipboard_if_owned(owner_token: str, expected_text: str, previous_text: Optional[str]) -> bool:
+    """
+    Atomically (inside one clipboard session) verifies TANVI still owns the clipboard with its own
+    text and only then restores previous_text. Never touches content the user copied meanwhile.
+    """
+    if previous_text is None or not owner_token or not _open_clipboard(4):
+        return False
+    try:
+        if not _open_clipboard_owned(owner_token, expected_text):
+            return False
+        if not _user32.EmptyClipboard():
+            return False
+        return _put_clipboard_bytes(CF_UNICODETEXT, (previous_text + "\0").encode("utf-16le"))
+    except Exception:
         return False
     finally:
         _user32.CloseClipboard()

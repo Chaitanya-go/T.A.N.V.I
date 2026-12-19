@@ -21,6 +21,7 @@ from tanvi.agent.approvals import ApprovalStore, ExecutionAuthorization, Pending
 from tanvi.agent.orchestrator import TanviOrchestrator
 from tanvi.safety.gate import ActionGate
 from tanvi.safety.judge import SafetyJudge
+from send_fixtures import attach_verified_chat
 from tanvi.safety.verdict import Decision, TurnContext, Verdict
 
 
@@ -956,6 +957,7 @@ def test_click_after_typing_requires_approval_and_blocks_send_bypass(click_actio
     orch.vision.capture_screen = lambda: b"IMG"
     orch.hands = MagicMock()
     orch.hands.execute_action.return_value = {"success": True, "message": "Ok"}
+    attach_verified_chat(orch.hands, recipient="Alex", draft="Running late")
     orch.llm = MagicMock()
     orch.llm.system_prompt = "sys"
     orch.llm.history = [{"role": "system", "content": "sys"}]
@@ -1037,7 +1039,7 @@ def test_messaging_detector_catches_common_phrasings_and_whatsapp_active_window(
     orch.vision.capture_screen = lambda: b"IMG"
     orch.hands = MagicMock()
     orch.hands.execute_action.return_value = {"success": True, "message": "Typed."}
-    orch.hands.get_active_window.return_value = {"success": True, "active_title": "WhatsApp"}
+    attach_verified_chat(orch.hands, recipient="Mom", draft="hello there")
     orch.llm = MagicMock()
     orch.llm.system_prompt = "sys"
     orch.llm.history = [{"role": "system", "content": "sys"}]

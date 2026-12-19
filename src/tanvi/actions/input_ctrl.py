@@ -5,6 +5,7 @@ Hardened against dangerous shortcut bypasses (`win+r`, `ctrl+enter`).
 
 import math
 import re
+import secrets
 import time
 from typing import Optional
 from tanvi.actions.call import parse_ui_target_param
@@ -38,9 +39,11 @@ from tanvi.actions.common import (
     VK_VOLUME_MUTE,
     VK_VOLUME_UP,
     WHEEL_DELTA,
+    clipboard_owned_by,
     get_clipboard,
     get_clipboard_sequence,
     logger,
+    restore_clipboard_if_owned,
     set_clipboard,
 )
 from tanvi.safety.policy import (
@@ -673,7 +676,7 @@ class InputMixin:
             return {"success": False, "aborted": True, "message": "Typing cancelled before execution."}
 
         prev_clipboard = None
-        seq_before = 0
+        owner_token = None
         ctrl_down = False
         v_down = False
         try:
@@ -683,15 +686,19 @@ class InputMixin:
             except Exception:
                 prev_clipboard = None
 
-            if not set_clipboard(text):
+            # Ownership is established inside the same clipboard session as the write (random token
+            # in a private format); a later user copy replaces it, so it can never be mistaken for ours.
+            owner_token = secrets.token_hex(16)
+            if not set_clipboard(text, owner_token=owner_token):
+                owner_token = None
                 return {"success": False, "verified": False, "message": "Failed to set clipboard for typing."}
+            if not clipboard_owned_by(owner_token, text):
+                return {"success": False, "verified": False, "message": "Could not confirm TANVI owns the clipboard; aborted typing."}
 
-            seq_before = get_clipboard_sequence()
             time.sleep(0.05)
             if abort_check and abort_check():
                 return {"success": False, "aborted": True, "message": "Typing cancelled before paste."}
-            seq_now = get_clipboard_sequence()
-            if seq_before and seq_now and seq_now != seq_before:
+            if not clipboard_owned_by(owner_token, text):
                 return {"success": False, "verified": False, "message": "Clipboard changed unexpectedly before paste; aborted typing."}
 
             fg_now = self._user32.GetForegroundWindow()
@@ -735,11 +742,10 @@ class InputMixin:
                     self._user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
                 except Exception:
                     pass
-            if prev_clipboard is not None and seq_before > 0:
+            if prev_clipboard is not None and owner_token:
                 try:
-                    # Only restore previous clipboard if TANVI still owns the clipboard sequence number
-                    if get_clipboard_sequence() == seq_before:
-                        set_clipboard(prev_clipboard)
+                    # Restores only if the clipboard still holds TANVI's token and text (checked atomically)
+                    restore_clipboard_if_owned(owner_token, text, prev_clipboard)
                 except Exception:
                     pass
 

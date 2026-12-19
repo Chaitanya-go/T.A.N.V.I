@@ -316,7 +316,9 @@ def test_tanvi_virtual_cursor_visualizes_clicks_uia_typing_scroll_and_redaction(
     assert "Typing: Hey bro see you" in hud.highlight_history[-1]["label"]
 
     # Keyboard type / scroll / hotkey emit visual cursor badges
-    with patch("tanvi.actions.input_ctrl.set_clipboard", return_value=True):
+    with patch("tanvi.actions.input_ctrl.set_clipboard", return_value=True), \
+         patch("tanvi.actions.input_ctrl.clipboard_owned_by", return_value=True), \
+         patch("tanvi.actions.input_ctrl.restore_clipboard_if_owned", return_value=True):
         res_type = ctrl.type_text("hello world")
         assert res_type["success"] is True
         assert hud.highlight_history[-1]["kind"] == "type"
@@ -511,10 +513,13 @@ def test_exact_process_matching_avoids_substring_false_close():
         p_notepad.terminate.assert_not_called()
         p_npp.terminate.assert_not_called()
 
-    # Closing "notepad" with force=True terminates ONLY exact notepad.exe cleanly
+    # Closing "notepad" with a bound force approval terminates ONLY exact notepad.exe cleanly
     p_notepad.terminate.reset_mock()
+    p_notepad.create_time.return_value = 1500.0
     with patch("psutil.process_iter", side_effect=[[p_npp, p_notepad], [p_npp]]), patch("psutil.wait_procs", return_value=([p_notepad], [])):
-        res_exact = ctrl.close_application("notepad", force=True)
+        res_exact = ctrl.close_application(
+            "notepad", force=True, expected_process_pids=(7002,), expected_process_create_times=(1500.0,),
+        )
         assert res_exact["success"] is True and res_exact["verified"] is True
         assert res_exact["closed_processes"] == ["notepad.exe"]
         p_notepad.terminate.assert_called_once()
@@ -654,29 +659,21 @@ def test_truncated_uia_snapshot_rejects_unverified_uniqueness():
 def test_file_partial_write_and_launch_readiness_verification(tmp_path):
     ctrl = DesktopController(uia=None)
 
-    # Simulate partial write by swapping open only for the readback or injecting short file on write
+    # Simulate a partial write: files are published through atomic_write_new_file (never an in-place
+    # open("w")), and the post-write readback must catch a short file on every path.
     target = tmp_path / "partial.txt"
     expected_text = "A" * 200
-    orig_open = open
 
-    def partial_open(path, mode="r", *args, **kwargs):
-        if os.path.abspath(str(path)) == os.path.abspath(str(target)) and "w" in mode:
-            class _ShortWriter:
-                def __enter__(self):
-                    self._f = orig_open(path, "w", encoding="utf-8")
-                    return self
+    def short_atomic_write(path, _data):
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("A")
 
-                def write(self, _data):
-                    return self._f.write("A")  # 1-byte partial write
-
-                def __exit__(self, *a):
-                    self._f.close()
-            return _ShortWriter()
-        return orig_open(path, mode, *args, **kwargs)
-
-    with patch("builtins.open", side_effect=partial_open):
+    with patch("tanvi.actions.files.atomic_write_new_file", side_effect=short_atomic_write):
         w_res = ctrl.write_file(f"{target} | {expected_text}", confirmed=True, allow_overwrite=True)
         assert w_res["success"] is False and w_res["verified"] is False
+        target.unlink()
+        w_res_new = ctrl.write_file(f"{target} | {expected_text}", confirmed=True)
+        assert w_res_new["success"] is False and w_res_new["verified"] is False
 
     # Running subprocess with no detectable process/window reports verified=False
     live_proc = MagicMock(pid=999999)
@@ -695,7 +692,9 @@ def test_typed_text_redacted_in_logs_and_lightweight_foreground_probe(caplog):
     ctrl._user32 = MagicMock()
     ctrl._user32.GetForegroundWindow.return_value = 0
 
-    with caplog.at_level(logging.INFO), patch("tanvi.actions.input_ctrl.set_clipboard", return_value=True):
+    with caplog.at_level(logging.INFO), patch("tanvi.actions.input_ctrl.set_clipboard", return_value=True), \
+         patch("tanvi.actions.input_ctrl.clipboard_owned_by", return_value=True), \
+         patch("tanvi.actions.input_ctrl.restore_clipboard_if_owned", return_value=True):
         ctrl.type_text(secret)
 
     # Lightweight foreground probe avoids OpenInputDesktop & window enumeration

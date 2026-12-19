@@ -266,37 +266,50 @@ def atomic_overwrite_if_unchanged(
     expected_file_identity: Optional[Tuple[int, int, int, int]],
 ) -> Tuple[bool, str]:
     """
-    Opens an existing file without O_TRUNC, validates fstat identity against approved
-    expected_file_identity, and only then truncates and rewrites through the open descriptor.
+    Replaces an existing file only if it still matches the approved identity, without ever
+    truncating it in place: the complete new content is staged in a temp file in the same folder,
+    flushed and fsync'ed, the destination identity is re-checked, and only then is the staged file
+    atomically swapped in (os.replace). On any failure the original file is left untouched.
     """
     if expected_file_identity is None:
         return False, "Missing approved file identity for overwrite."
     abs_path = os.path.abspath(filepath)
-    flags = os.O_RDWR | getattr(os, "O_BINARY", 0)
+    base = os.path.basename(abs_path)
+    expected = tuple(expected_file_identity)
+
+    live_id = get_file_identity(abs_path)
+    if live_id is None:
+        return False, f"Approved overwrite target '{base}' no longer exists."
+    if live_id != expected:
+        return False, f"File '{base}' was modified or replaced after approval; overwrite cancelled."
+
+    payload = bytes(data) if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
+    tmp_path = None
     try:
-        fd = os.open(abs_path, flags)
-    except FileNotFoundError:
-        return False, f"Approved overwrite target '{os.path.basename(abs_path)}' no longer exists."
-    except OSError as e:
-        return False, f"Could not open '{os.path.basename(abs_path)}' for overwrite: {e}"
-    try:
-        st = os.fstat(fd)
-        live_id = (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
-        if live_id != tuple(expected_file_identity):
-            return False, f"File '{os.path.basename(abs_path)}' was modified or replaced after approval; overwrite cancelled."
-        payload = bytes(data) if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
-        os.ftruncate(fd, 0)
-        os.lseek(fd, 0, os.SEEK_SET)
-        view = memoryview(payload)
-        written = 0
-        while written < len(payload):
-            n = os.write(fd, view[written:])
-            if n <= 0:
-                raise OSError("Short write while updating file.")
-            written += n
+        fd, tmp_path = tempfile.mkstemp(prefix=".tanvi_tmp_", dir=os.path.dirname(abs_path))
+        with os.fdopen(fd, "wb") as f:
+            view = memoryview(payload)
+            written = 0
+            while written < len(payload):
+                n = f.write(view[written:])
+                if not n or n <= 0:
+                    raise OSError("Short write while staging replacement file.")
+                written += n
+            f.flush()
+            os.fsync(f.fileno())
+        if os.path.getsize(tmp_path) != len(payload):
+            raise OSError("Staged replacement file size does not match the new content.")
+        # Revalidate identity immediately before the atomic replacement
+        if get_file_identity(abs_path) != expected:
+            return False, f"File '{base}' changed while preparing the overwrite; cancelled and left it unchanged."
+        os.replace(tmp_path, abs_path)
+        tmp_path = None
         return True, ""
+    except OSError as e:
+        return False, f"Could not overwrite '{base}' ({e}); the original file was left unchanged."
     finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass

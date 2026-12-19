@@ -64,6 +64,7 @@ class DesktopController(
         force=None,
         expected_process_pids=None,
         expected_process_create_times=None,
+        expected_window_handles=None,
     ) -> dict:
         """
         Routes an ActionCall or legacy '<ACTION>type: parameter</ACTION>' string
@@ -112,6 +113,8 @@ class DesktopController(
             kwargs["expected_process_pids"] = expected_process_pids
         if "expected_process_create_times" in sig.parameters and expected_process_create_times is not None:
             kwargs["expected_process_create_times"] = expected_process_create_times
+        if "expected_window_handles" in sig.parameters and expected_window_handles is not None:
+            kwargs["expected_window_handles"] = expected_window_handles
 
         if spec.param_name == "":
             return handler(**kwargs)

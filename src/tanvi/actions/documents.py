@@ -69,9 +69,13 @@ class DocumentsMixin:
             ok, ov_err = atomic_overwrite_if_unchanged(filepath, data, expected_file_identity)
             if not ok:
                 raise ValueError(ov_err)
+        elif not os.path.exists(filepath):
+            # Nothing to overwrite: publish as a brand-new file (never replaces a file that appears meanwhile)
+            atomic_write_new_file(filepath, data)
         else:
-            with open(filepath, "wb") as f:
-                f.write(data)
+            raise ValueError(
+                f"Overwriting '{os.path.basename(filepath)}' needs an approval bound to the existing file; nothing was changed."
+            )
         if not os.path.isfile(filepath) or os.path.getsize(filepath) != len(data):
             raise ValueError(f"Written Word document size mismatch for '{os.path.basename(filepath)}'.")
         try:

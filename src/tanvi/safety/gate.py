@@ -24,6 +24,8 @@ from tanvi.safety.policy import (
     DANGEROUS_HOTKEYS,
     PASTE_HOTKEYS,
     SAFE_DOCUMENT_EXTENSIONS,
+    SEND_APPROVAL_RULES,
+    SEND_ENTER_HOTKEYS,
     WINDOW_CLOSE_HOTKEYS,
     is_messaging_window,
     is_protected_path,
@@ -609,10 +611,15 @@ class ActionGate:
                 and isinstance(approval.raw_action_type, str)
                 and approval.raw_action_type.lower() == "whatsapp_draft"
             )
+            # type_enter approvals only draft (the handler never presses Enter) and then arm a separate
+            # send approval, which is the one verified here.
             is_send_like = (
                 approval.is_send_message
-                or call.name == "type_enter"
-                or approval.rule_id in ("messaging.enter_after_type", "foreground.messaging_shortcut")
+                or (
+                    approval.rule_id in SEND_APPROVAL_RULES
+                    and call.name == "hotkey"
+                    and normalize_hotkey(call.param) in SEND_ENTER_HOTKEYS
+                )
             )
             probe_fg = getattr(target_hands, "get_foreground_window_info", None)
             has_real_fg_probe = callable(probe_fg) and (
@@ -641,38 +648,69 @@ class ActionGate:
                 if approval.active_conversation and cur_fg.get("conversation", "").lower() != approval.active_conversation.lower():
                     return "fail_closed.conversation_changed", "Active conversation changed after approval; cancelling action for safety."
 
-            # Validate live messaging draft, recipient, focused control, and conversation before Enter/type_enter
-            if not is_wa_confirm and is_send_like and (
-                approval.expected_draft or approval.expected_recipient or approval.expected_control_name
-            ):
-                if (
+            # Every send pathway (Enter, modified Enter, messaging-window Enter, and the send step that
+            # follows type_enter) must verify the exact draft, recipient, conversation, control identity
+            # and keyboard focus. If any of these was not bound at approval time, or cannot be verified
+            # now (e.g. UIA unavailable), cancel.
+            if not is_wa_confirm and is_send_like:
+                from tanvi.actions.messaging import _is_verified_focus, _normalize_draft, _recipients_match
+                bound_recipient = approval.expected_recipient or approval.active_conversation
+                if not (
+                    approval.expected_draft
+                    and approval.expected_draft.strip()
+                    and bound_recipient
+                    and approval.expected_control_name
+                ):
+                    return (
+                        "fail_closed.send_binding_incomplete",
+                        "This send approval is missing the verified draft, recipient or message box; cancelled before sending.",
+                    )
+                if not (
                     uia is not None
                     and callable(getattr(uia, "is_available", None))
                     and uia.is_available() is True
                     and callable(getattr(target_hands, "_inspect_whatsapp_chat_box", None))
+                    and callable(getattr(target_hands, "_read_element_text", None))
                 ):
+                    return (
+                        "fail_closed.send_unverifiable",
+                        "I can't verify the message box right now (UI Automation unavailable); cancelled before sending.",
+                    )
+                try:
                     inspected = target_hands._inspect_whatsapp_chat_box()
-                    if not (isinstance(inspected, tuple) and len(inspected) == 3):
-                        return "fail_closed.draft_unverified", "Could not verify the message input element before sending; cancelled."
-                    mc, rec, msg_el = inspected
-                    if not isinstance(mc, dict) or msg_el is None:
-                        return "fail_closed.draft_unverified", "Could not verify the message input element before sending; cancelled."
-                    if approval.expected_control_name and (mc.get("name") or "") != approval.expected_control_name:
-                        return "fail_closed.control_changed", "Message input control changed after approval; cancelled."
-                    if approval.expected_recipient:
-                        from tanvi.actions.messaging import _recipients_match
-                        if not _recipients_match(approval.expected_recipient, rec):
-                            return "fail_closed.recipient_changed", "Active message recipient changed after approval; cancelled."
-                    if approval.expected_draft and callable(getattr(target_hands, "_read_element_text", None)):
-                        live_txt = target_hands._read_element_text(msg_el)
-                        if not isinstance(live_txt, str) or not live_txt.strip():
-                            return "fail_closed.draft_changed", "Message draft became empty or unreadable after approval; cancelled before sending."
-                        from tanvi.actions.messaging import _normalize_draft
-                        if _normalize_draft(live_txt) != _normalize_draft(approval.expected_draft):
-                            return "fail_closed.draft_changed", "Message draft changed after approval; cancelled before sending."
+                except Exception:
+                    inspected = None
+                if not (isinstance(inspected, tuple) and len(inspected) == 3):
+                    return "fail_closed.draft_unverified", "Could not verify the message input element before sending; cancelled."
+                mc, rec, msg_el = inspected
+                if not isinstance(mc, dict) or msg_el is None:
+                    return "fail_closed.draft_unverified", "Could not verify the message input element before sending; cancelled."
+                if (mc.get("name") or "") != approval.expected_control_name:
+                    return "fail_closed.control_changed", "Message input control changed after approval; cancelled."
+                if not _recipients_match(bound_recipient, rec):
+                    return "fail_closed.recipient_changed", "Active message recipient changed after approval; cancelled."
+                if approval.active_conversation and not _recipients_match(approval.active_conversation, rec):
+                    return "fail_closed.conversation_changed", "Active conversation changed after approval; cancelled."
+                if not _is_verified_focus(msg_el):
+                    return "fail_closed.focus_lost", "The message box no longer has keyboard focus; cancelled before sending."
+                try:
+                    live_txt = target_hands._read_element_text(msg_el)
+                except Exception:
+                    live_txt = None
+                if not isinstance(live_txt, str) or not live_txt.strip():
+                    return "fail_closed.draft_changed", "Message draft became empty or unreadable after approval; cancelled before sending."
+                if _normalize_draft(live_txt) != _normalize_draft(approval.expected_draft):
+                    return "fail_closed.draft_changed", "Message draft changed after approval; cancelled before sending."
 
             # UI ref / snapshot immutability revalidation (shared canonical parser across check & execute)
             _, parsed_ui_target, _ = parse_ui_target_param(call.name, call.param)
+            if call.name in ("click", "uia_click", "uia_type") and _REF_ID_RE.match(parsed_ui_target):
+                # Identity must have been bound when the approval was created; never reconstruct it here.
+                if not approval.expected_ui_ref or approval.expected_snapshot_generation is None:
+                    return (
+                        "fail_closed.ui_identity_unbound",
+                        f"The approval for '{parsed_ui_target}' has no bound element identity; cancelling.",
+                    )
             if (
                 approval.expected_ui_ref
                 or approval.expected_snapshot_generation is not None
@@ -822,6 +860,18 @@ class ActionGate:
                 exec_kwargs["expected_process_pids"] = approval.expected_process_pids
             if "expected_process_create_times" in exec_params and approval.expected_process_create_times:
                 exec_kwargs["expected_process_create_times"] = approval.expected_process_create_times
-            if "force" in exec_params and "| force" in call.param.lower():
+            # Force is NEVER derived from action text: only the handler's own separate force approval,
+            # fully bound to every PID + creation time (+ the windows it saw), may terminate processes.
+            pids = tuple(approval.expected_process_pids or ())
+            ctimes = tuple(approval.expected_process_create_times or ())
+            if (
+                approval.force_close
+                and pids
+                and len(pids) == len(ctimes)
+                and all(ct is not None for ct in ctimes)
+                and "force" in exec_params
+            ):
                 exec_kwargs["force"] = True
+                if "expected_window_handles" in exec_params:
+                    exec_kwargs["expected_window_handles"] = tuple(approval.expected_window_handles or ())
         return target_hands.execute_action(call, confirmed=True, **exec_kwargs)

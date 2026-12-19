@@ -20,6 +20,7 @@ from tanvi.agent.llm import LLMClient
 from tanvi.agent.orchestrator import TanviOrchestrator
 from tanvi.agent.tool_calls import split_native_tool_calls
 from tanvi.safety.judge import SafetyJudge
+from send_fixtures import attach_verified_chat, attach_verified_launch
 
 
 def _make_orchestrator() -> TanviOrchestrator:
@@ -277,10 +278,26 @@ def test_genuine_message_confirmation_executes_exactly_once():
 
     orch.hands.reset_mock()
     orch.hands.execute_action.return_value = {"success": True, "message": "Sent!"}
+    # A bare Enter send approval with no bound draft/recipient/message box is cancelled, never executed
     orch._set_pending_permission({
         "action_type": "hotkey",
         "target": "send_message",
         "param": "enter",
+    })
+    assert orch._execute_pending_permission("yes, send it") is True
+    orch.hands.execute_action.assert_not_called()
+
+    # A fully bound and verifiable send executes exactly once
+    attach_verified_chat(orch.hands, recipient="Alex", draft="hello")
+    orch._set_pending_permission({
+        "action_type": "hotkey",
+        "target": "send_message",
+        "param": "enter",
+        "expected_recipient": "Alex",
+        "expected_draft": "hello",
+        "expected_control_name": "Type a message to Alex",
+        "expected_hwnd": 900,
+        "expected_pid": 77,
     })
     assert orch._execute_pending_permission("yes, send it") is True
     orch.hands.execute_action.assert_called_once()
@@ -354,6 +371,7 @@ def test_queued_action_call_identity_preserved_through_resumed_execution():
     orch.vision.capture_screen = lambda: b"IMG"
     orch.hands = MagicMock()
     orch.hands.execute_action.return_value = {"success": True, "message": "ok"}
+    attach_verified_launch(orch.hands)
     orch.llm = MagicMock()
     orch.llm.system_prompt = "sys"
     orch.llm.history = [{"role": "system", "content": "sys"}]
@@ -391,6 +409,7 @@ def test_tainted_type_enter_drafts_first_before_separate_send_confirmation():
     hands = DesktopController(uia=MagicMock(is_available=lambda: False))
     hands.type_text = MagicMock(return_value={"success": True, "message": "Typed"})
     hands.press_hotkey = MagicMock(return_value={"success": True, "message": "Pressed"})
+    attach_verified_chat(hands, recipient="Bob", draft="Hello Bob")
     orch.hands = hands
     orch.vision.is_visual_request = lambda _: True
     orch.vision.capture_screen = lambda: b"IMG"
@@ -457,6 +476,7 @@ def test_ordinary_typing_text_in_notepad_arms_no_hidden_send_and_messaging_await
 
     # Explicit messaging turn that types MUST return awaiting_approval (never complete with hidden pending)
     orch.hands.execute_action.reset_mock()
+    attach_verified_chat(orch.hands, recipient="Alex", draft="hey")
     orch.llm.last_tool_calls = [{"name": "type", "args": {"param": "hey"}, "id": "t-2"}]
     orch.llm.chat_stream.side_effect = [iter([])]
     t2 = orch.process_text_turn("WhatsApp Alex and type hey")
@@ -587,6 +607,15 @@ def test_modified_enter_shortcuts_preserve_identity_and_tool_id(combo):
     orch.llm.last_tool_calls = [{"name": "hotkey", "args": {"param": combo}, "id": f"hk-{combo}"}]
     orch.llm.chat_stream.return_value = iter([])
 
+    # Without a verifiable chat (draft, recipient, focused message box) the shortcut is refused outright
+    t0 = orch.process_text_turn(f"WhatsApp Alex and press {combo}")
+    assert t0["status"] != "awaiting_approval"
+    assert orch.approvals.peek() is None
+    orch.hands.execute_action.assert_not_called()
+
+    attach_verified_chat(orch.hands, recipient="Alex", draft="see you at 5")
+    orch.llm.last_tool_calls = [{"name": "hotkey", "args": {"param": combo}, "id": f"hk-{combo}"}]
+    orch.llm.chat_stream.return_value = iter([])
     t1 = orch.process_text_turn(f"WhatsApp Alex and press {combo}")
     assert t1["status"] == "awaiting_approval"
     cur_hk = orch.approvals.peek()

@@ -921,7 +921,19 @@ class WindowsUIAutomation:
                     "center": ctrl["center"],
                     "message": f"Updated '{ctrl['name']}' via UI Automation, but readback verification failed (not retrying).",
                 }
-            if isinstance(readback, str) and text.strip() and readback.strip() != text.strip():
+            if not isinstance(readback, str):
+                # Unreadable readback (e.g. CurrentValue=None) is NOT verification: report uncertain, never retry
+                return {
+                    "success": False,
+                    "verified": False,
+                    "uncertain": True,
+                    "error_code": "uncertain_unreadable_readback",
+                    "method": "value_pattern",
+                    "control": ctrl["name"],
+                    "center": ctrl["center"],
+                    "message": f"Set text on '{ctrl['name']}', but couldn't read it back to verify (not retrying).",
+                }
+            if text.strip() and readback.strip() != text.strip():
                 return {
                     "success": False,
                     "verified": False,
@@ -935,7 +947,7 @@ class WindowsUIAutomation:
             logger.info(f"⚡ UIA background text set for '{ctrl['name']}' (len={len(text)})")
             return {
                 "success": True,
-                "verified": isinstance(readback, str),
+                "verified": True,
                 "method": "value_pattern",
                 "control": ctrl["name"],
                 "center": ctrl["center"],

@@ -43,6 +43,11 @@ class TestBrutalSuite(unittest.TestCase):
     def setUpClass(cls):
         cls._clip_patcher = patch("tanvi.actions.input_ctrl.set_clipboard", return_value=True)
         cls._clip_patcher.start()
+        # Clipboard ownership is faked too, so these tests never read or write the real clipboard
+        cls._own_patcher = patch("tanvi.actions.input_ctrl.clipboard_owned_by", return_value=True)
+        cls._own_patcher.start()
+        cls._restore_patcher = patch("tanvi.actions.input_ctrl.restore_clipboard_if_owned", return_value=True)
+        cls._restore_patcher.start()
         cls.hands = DesktopController(
             local_vision=MagicMock(is_available=lambda: False),
             uia=MagicMock(is_available=lambda: False),
@@ -68,6 +73,8 @@ class TestBrutalSuite(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls._clip_patcher.stop()
+        cls._own_patcher.stop()
+        cls._restore_patcher.stop()
 
     # =========================================================================
     # TIER 1: COORDINATE ENGINE & VISUAL GROUNDING (EASY -> WORST-CASE)

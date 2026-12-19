@@ -18,7 +18,13 @@ from tanvi.actions.write_paths import get_file_identity, plan_write_action
 from tanvi.agent.approvals import ApprovalStore, PendingApproval
 from tanvi.agent.prompts import observation_prompt
 from tanvi.safety.gate import ActionGate
-from tanvi.safety.policy import is_messaging_window, normalize_hotkey, resolve_foreground_identity
+from tanvi.safety.policy import (
+    SEND_APPROVAL_RULES,
+    SEND_ENTER_HOTKEYS,
+    is_messaging_window,
+    normalize_hotkey,
+    resolve_foreground_identity,
+)
 from tanvi.safety.verdict import Decision, TurnContext, Verdict
 from tanvi.utils.logger import get_logger
 
@@ -58,12 +64,48 @@ def dependent_input_blocked_reason(
     if not has_dependent:
         return None
     if call.name == "open_app":
-        if result.get("verified") is False:
+        if result.get("verified") is not True:
             return result.get("message") or f"Launched '{call.param}', but window readiness is not yet verified before continuing input."
-        if hands is not None:
-            fg = resolve_foreground_identity(hands)
-            if fg.get("uncertain"):
-                return f"Foreground window became uncertain after opening '{call.param}'; cancelled follow-up input."
+        binding = launch_binding_from_result(call, result)
+        if binding is None:
+            return f"Opened '{call.param}', but I couldn't confirm which window it is, so I won't type into it."
+        return launch_binding_mismatch(binding, hands, call.param)
+    return None
+
+
+INPUT_ACTION_NAMES = frozenset({"type", "uia_type", "type_enter", "click", "uia_click", "grounded_click", "hotkey", "scroll"})
+
+
+def launch_binding_from_result(call: ActionCall, result: dict) -> Optional[dict]:
+    """The exact launched window (HWND/PID/process) that dependent input must stay bound to."""
+    if call.name != "open_app" or not isinstance(result, dict) or result.get("verified") is not True:
+        return None
+    hwnd = result.get("window_hwnd")
+    if not isinstance(hwnd, int) or isinstance(hwnd, bool) or hwnd <= 0:
+        return None
+    pid = result.get("window_pid")
+    proc = result.get("window_process")
+    return {
+        "hwnd": hwnd,
+        "pid": pid if isinstance(pid, int) and not isinstance(pid, bool) else None,
+        "process": proc.lower() if isinstance(proc, str) else "",
+    }
+
+
+def launch_binding_mismatch(binding: Optional[dict], hands: Any, label: str = "") -> Optional[str]:
+    """Returns a reason when the foreground window is no longer the launched, bound window."""
+    if not binding:
+        return None
+    fg = resolve_foreground_identity(hands) if hands is not None else {"uncertain": True}
+    what = f"'{label}'" if label else "the app I opened"
+    if fg.get("uncertain"):
+        return f"I can't confirm the active window is {what}; stopped before sending any input."
+    if fg.get("hwnd") != binding["hwnd"]:
+        return f"The active window is no longer {what} (now '{fg.get('title') or 'unknown'}'); stopped before sending any input."
+    if binding.get("pid") is not None and fg.get("pid") != binding["pid"]:
+        return f"The active window's process changed from {what}; stopped before sending any input."
+    if binding.get("process") and (fg.get("process") or "").lower() != binding["process"]:
+        return f"The active application changed from {what}; stopped before sending any input."
     return None
 
 
@@ -101,6 +143,21 @@ def _capture_send_binding(hands: Any, fg_ident: dict, last_typed_draft: str) -> 
         except Exception:
             pass
     return info
+
+
+_UNVERIFIABLE_SEND_SPEECH = (
+    "I couldn't verify the message box, recipient and draft, so I won't send it. "
+    "Nothing was sent; please check the chat on your screen."
+)
+
+
+def _send_binding_complete(binding: dict) -> bool:
+    """A send approval needs a verified non-empty draft, a recipient/conversation and the message box identity."""
+    if not isinstance(binding, dict):
+        return False
+    draft = binding.get("expected_draft") or ""
+    recipient = binding.get("expected_recipient") or binding.get("active_conversation") or ""
+    return bool(draft.strip() and recipient.strip() and binding.get("expected_control_name"))
 
 
 def _is_whatsapp_foreground(hands: Any) -> bool:
@@ -175,6 +232,9 @@ def is_dry_run_active(gate: Optional[ActionGate] = None, safety_judge: Any = Non
 
 def is_recoverable_failure(step_count: int, result: dict) -> bool:
     if step_count >= 3 or result.get("success") or result.get("requires_permission"):
+        return False
+    if result.get("uncertain"):
+        # A mutation may already have happened: halt dependent actions, never self-heal/retry it.
         return False
     msg = result.get("message", "")
     if "Safety Shield" in msg or "Safety check" in msg:
@@ -457,6 +517,7 @@ class ActionRunner:
         external_tainted: bool = False,
         turn_has_typed: bool = False,
         is_messaging_turn_override: Optional[bool] = None,
+        launch_binding: Optional[dict] = None,
     ) -> StepResult:
         has_typed_in_turn = bool(turn_has_typed)
         is_messaging_turn = (
@@ -591,27 +652,67 @@ class ActionRunner:
                 ui_ref_name = ""
                 ui_ref_hwnd = None
                 ui_ref_pid = fg_pid
-                if call.name in ("click", "uia_click", "uia_type") and uia is not None and uia.is_available():
+                if call.name in ("click", "uia_click", "uia_type"):
                     win_part, cand_tok, _ = parse_ui_target_param(call.name, call.param)
                     if re.match(r"^@?e\d+$", cand_tok, re.IGNORECASE):
-                        try:
-                            rc = uia.get_control_by_ref(
-                                cand_tok,
-                                window_identifier=win_part or fg_hwnd or fg_title or None,
+                        # A '@eN' approval MUST bind the exact element identity and snapshot generation.
+                        # If either cannot be captured, refuse to create the approval (never bind it later).
+                        rc = None
+                        if uia is not None and uia.is_available():
+                            try:
+                                rc = uia.get_control_by_ref(
+                                    cand_tok,
+                                    window_identifier=win_part or fg_hwnd or fg_title or None,
+                                )
+                            except Exception:
+                                rc = None
+                        rc_gen = rc.get("generation") if isinstance(rc, dict) else None
+                        if not isinstance(rc, dict) or not isinstance(rc_gen, int) or isinstance(rc_gen, bool):
+                            logger.warning(
+                                f"🛡️ Could not bind UI element identity for approval: action={call.name}, "
+                                f"id={call.tool_call_id or 'none'}, decision=reject_unbound"
                             )
-                            if isinstance(rc, dict):
-                                ui_ref_tok = cand_tok
-                                ui_ref_gen = rc.get("generation") if isinstance(rc.get("generation"), int) else None
-                                ui_ref_aid = rc.get("automation_id") if isinstance(rc.get("automation_id"), str) else ""
-                                ui_ref_name = rc.get("name") if isinstance(rc.get("name"), str) else ""
-                                ui_ref_hwnd = rc.get("hwnd") if isinstance(rc.get("hwnd"), int) else None
-                        except Exception:
-                            pass
+                            return StepResult(
+                                status=StepStatus.ERROR,
+                                speech=(
+                                    f"I couldn't pin down the exact screen element '{cand_tok}' for '{call.name}', "
+                                    "so I won't ask to approve it. Please let me look at the window again."
+                                ),
+                                has_typed=has_typed_in_turn,
+                                tainted=became_tainted,
+                                external_tainted=became_external_taint,
+                                is_messaging_turn=is_messaging_turn,
+                                skipped_dry_ops=tuple(skipped_dry_ops),
+                            )
+                        ui_ref_tok = cand_tok
+                        ui_ref_gen = rc_gen
+                        ui_ref_aid = rc.get("automation_id") if isinstance(rc.get("automation_id"), str) else ""
+                        ui_ref_name = rc.get("name") if isinstance(rc.get("name"), str) else ""
+                        ui_ref_hwnd = rc.get("hwnd") if isinstance(rc.get("hwnd"), int) else None
 
                 bound_file_id = None
                 try:
-                    if verdict.rule_id in ("messaging.enter_after_type", "messaging.modified_enter_after_type"):
-                        send_bind = _capture_send_binding(hands, fg_ident, last_typed_draft) if verdict.rule_id == "messaging.enter_after_type" else {}
+                    is_send_approval = (
+                        verdict.rule_id in SEND_APPROVAL_RULES
+                        and call.name == "hotkey"
+                        and normalize_hotkey(call.param) in SEND_ENTER_HOTKEYS
+                    )
+                    if is_send_approval:
+                        send_bind = _capture_send_binding(hands, fg_ident, last_typed_draft)
+                        if not _send_binding_complete(send_bind):
+                            logger.warning(
+                                f"🛡️ Could not verify draft/recipient/message box for send approval: "
+                                f"rule_id={verdict.rule_id}, decision=reject_unverifiable"
+                            )
+                            return StepResult(
+                                status=StepStatus.ERROR,
+                                speech=_UNVERIFIABLE_SEND_SPEECH,
+                                has_typed=has_typed_in_turn,
+                                tainted=became_tainted,
+                                external_tainted=became_external_taint,
+                                is_messaging_turn=is_messaging_turn,
+                                skipped_dry_ops=tuple(skipped_dry_ops),
+                            )
                         armed_ok = arm_pending_permission(
                             store,
                             verdict,
@@ -734,6 +835,20 @@ class ActionRunner:
             if (panic_monitor and panic_monitor.abort_event.is_set()) or not store.is_valid_generation(eval_gen):
                 return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted, external_tainted=became_external_taint, is_messaging_turn=is_messaging_turn, skipped_dry_ops=tuple(skipped_dry_ops))
 
+            if launch_binding and call.name in INPUT_ACTION_NAMES:
+                bind_err = launch_binding_mismatch(launch_binding, hands)
+                if bind_err:
+                    logger.warning(f"🛡️ Launched-window binding lost before {call.name}; decision=block_input")
+                    return StepResult(
+                        status=StepStatus.ERROR,
+                        speech=bind_err,
+                        has_typed=has_typed_in_turn,
+                        tainted=became_tainted,
+                        external_tainted=became_external_taint,
+                        is_messaging_turn=is_messaging_turn,
+                        skipped_dry_ops=tuple(skipped_dry_ops),
+                    )
+
             logger.info(f"🤖 AI triggered system action: action={call.name}, id={call.tool_call_id or 'none'}")
             direct_abort_cb = (
                 (lambda: "Stopped immediately." if panic_monitor.abort_event.is_set() else None)
@@ -803,6 +918,17 @@ class ActionRunner:
                         synth_fg = resolve_foreground_identity(hands)
                         synth_bind = bool(synth_fg["hwnd"] is not None or synth_fg["pid"] is not None)
                         synth_send = _capture_send_binding(hands, synth_fg, last_typed_draft)
+                        if not _send_binding_complete(synth_send):
+                            logger.warning("🛡️ Typed draft could not be verified for a send approval; decision=reject_unverifiable")
+                            return StepResult(
+                                status=StepStatus.ERROR,
+                                speech=_UNVERIFIABLE_SEND_SPEECH,
+                                has_typed=has_typed_in_turn,
+                                tainted=became_tainted,
+                                external_tainted=became_external_taint,
+                                is_messaging_turn=is_messaging_turn,
+                                skipped_dry_ops=tuple(skipped_dry_ops),
+                            )
                         armed_ok = arm_pending_permission(
                             store,
                             synth_verdict,
@@ -932,6 +1058,8 @@ class ActionRunner:
                     is_messaging_turn=is_messaging_turn,
                     skipped_dry_ops=tuple(skipped_dry_ops),
                 )
+            if call.name == "open_app" and result.get("success"):
+                launch_binding = launch_binding_from_result(call, result)
 
             # 5. Observation continuation
             obs_prompt = observation_prompt(action_payload, result, user_text)

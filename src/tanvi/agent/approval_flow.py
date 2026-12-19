@@ -18,6 +18,7 @@ from tanvi.agent.action_runner import (
     StepStatus,
     arm_pending_permission,
     dependent_input_blocked_reason,
+    launch_binding_from_result,
     is_dry_run_active,
 )
 from tanvi.agent.approvals import ApprovalStore, PendingApproval
@@ -99,6 +100,7 @@ def resume_remaining_actions(
     external_tainted: bool = False,
     has_typed: bool,
     is_messaging_turn: bool,
+    launch_binding: Optional[dict] = None,
 ) -> None:
     cont = runner.run(
         remaining,
@@ -109,6 +111,7 @@ def resume_remaining_actions(
         external_tainted=external_tainted,
         turn_has_typed=has_typed,
         is_messaging_turn_override=is_messaging_turn,
+        launch_binding=launch_binding,
     )
     if cont.status is StepStatus.PERMISSION:
         say(cont.speech or "I need your permission before proceeding.")
@@ -409,6 +412,7 @@ def handle_reply(
                 external_tainted=perm_ext_tainted or bool(res.get("untrusted_content")),
                 has_typed=perm_has_typed or typed_action,
                 is_messaging_turn=perm_is_messaging,
+                launch_binding=launch_binding_from_result(approved_call, res),
             )
 
         return True

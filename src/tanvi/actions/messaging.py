@@ -16,6 +16,7 @@ import webbrowser
 
 from tanvi.actions.registry import action
 from tanvi.actions.common import VK_BACK, VK_DOWN, VK_RETURN, logger
+from tanvi.safety.policy import resolve_foreground_identity
 
 
 _UNKNOWN_RECIPIENTS = {"unknown", "unknown recipient", "recipient", ""}
@@ -295,6 +296,42 @@ class MessagingMixin:
             return f"WhatsApp is not in the foreground (active: '{fg_title or 'unknown'}')."
         return None
 
+    def _whatsapp_fg_identity(self) -> dict:
+        """Current foreground identity (hwnd, pid, title, process) via the shared foreground resolver."""
+        fg = resolve_foreground_identity(self)
+        hwnd = fg.get("hwnd")
+        return {
+            "hwnd": hwnd if isinstance(hwnd, int) and not isinstance(hwnd, bool) and hwnd > 0 and not fg.get("uncertain") else None,
+            "pid": fg.get("pid") if isinstance(fg.get("pid"), int) else None,
+            "title": fg.get("title") or "",
+            "process": fg.get("process") or "",
+        }
+
+    def _bind_whatsapp_window(self) -> tuple:
+        """Returns (binding, error): the exact WhatsApp foreground window to keep all input bound to."""
+        fg = self._whatsapp_fg_identity()
+        label = (fg["title"] + " " + fg["process"]).lower()
+        if "whatsapp" not in label:
+            return None, f"WhatsApp is not in the foreground (active: '{fg['title'] or 'unknown'}')."
+        if fg["hwnd"] is None:
+            return None, "Could not identify the WhatsApp window handle; cancelled before any input."
+        return fg, None
+
+    def _guard_whatsapp_input(self, binding: dict, abort_check=None) -> Optional[str]:
+        """Re-verifies the bound WhatsApp HWND, PID and process immediately before a physical mutation."""
+        if abort_check is not None and bool(abort_check()):
+            return "Cancelled WhatsApp operation."
+        fg = self._whatsapp_fg_identity()
+        if fg["hwnd"] != binding.get("hwnd"):
+            return f"The active window changed (now '{fg['title'] or 'unknown'}'); stopped before sending any more keys."
+        if binding.get("pid") is not None and fg["pid"] != binding.get("pid"):
+            return "The WhatsApp process changed; stopped before sending any more keys."
+        if binding.get("process") and fg["process"].lower() != binding["process"].lower():
+            return "The foreground application changed; stopped before sending any more keys."
+        if "whatsapp" not in (fg["title"] + " " + fg["process"]).lower():
+            return f"WhatsApp is no longer in the foreground (active: '{fg['title'] or 'unknown'}')."
+        return None
+
     @action(
         name="whatsapp_draft",
         aliases=["whatsapp_message", "whatsapp_send", "whatsapp"],
@@ -361,50 +398,57 @@ class MessagingMixin:
             return {"success": False, "message": f"Could not bring WhatsApp to foreground: {fg_err}"}
         if fg_err:
             return {"success": False, "message": fg_err}
+        wa_bind, bind_err = self._bind_whatsapp_window()
+        if bind_err:
+            return {"success": False, "message": bind_err}
+
+        def _guard() -> Optional[dict]:
+            err = self._guard_whatsapp_input(wa_bind, abort_check)
+            if err:
+                return {"success": False, "aborted": _cancelled(), "message": err}
+            return None
 
         if contact and not is_pronoun_or_current:
-            if _cancelled():
-                return {"success": False, "aborted": True, "message": "Cancelled before WhatsApp search."}
+            g = _guard()
+            if g:
+                return g
             hk_find = self.press_hotkey("ctrl+f")
             if isinstance(hk_find, dict) and hk_find.get("success") is False:
                 return {"success": False, "aborted": bool(hk_find.get("aborted")), "message": hk_find.get("message") or "Failed to focus WhatsApp search bar."}
             time.sleep(0.25)
-            if _cancelled():
-                return {"success": False, "aborted": True, "message": "Cancelled after WhatsApp search focus."}
-            fg_err = self._ensure_whatsapp_foreground(abort_check)
-            if fg_err:
-                return {"success": False, "aborted": _cancelled(), "message": fg_err}
+            g = _guard()
+            if g:
+                return g
             hk_sel = self.press_hotkey("ctrl+a")
             if isinstance(hk_sel, dict) and hk_sel.get("success") is False:
                 return {"success": False, "aborted": bool(hk_sel.get("aborted")), "message": hk_sel.get("message") or "Failed to clear WhatsApp search bar."}
             time.sleep(0.1)
-            if _cancelled():
-                return {"success": False, "aborted": True, "message": "Cancelled before clearing WhatsApp search bar."}
+            g = _guard()
+            if g:
+                return g
             self._press_key(VK_BACK)
             time.sleep(0.1)
-            if _cancelled():
-                return {"success": False, "aborted": True, "message": "Cancelled during WhatsApp contact search."}
+            g = _guard()
+            if g:
+                return g
             t_search = self.type_text(contact, press_enter=False)
             if isinstance(t_search, dict) and t_search.get("success") is False:
                 return {"success": False, "aborted": bool(t_search.get("aborted")), "message": t_search.get("message") or "Failed typing contact in WhatsApp search."}
             time.sleep(0.7)
-            if _cancelled():
-                return {"success": False, "aborted": True, "message": "Cancelled before selecting WhatsApp contact."}
-            fg_err = self._ensure_whatsapp_foreground(abort_check)
-            if fg_err:
-                return {"success": False, "aborted": _cancelled(), "message": fg_err}
+            g = _guard()
+            if g:
+                return g
             self._press_key(VK_DOWN)
             time.sleep(0.25)
-            if _cancelled():
-                return {"success": False, "aborted": True, "message": "Cancelled before opening selected WhatsApp chat."}
+            g = _guard()
+            if g:
+                return g
             self._press_key(VK_RETURN)
             time.sleep(0.4)
 
-        if _cancelled():
-            return {"success": False, "aborted": True, "message": "Cancelled before inspecting WhatsApp chat box."}
-        fg_err = self._ensure_whatsapp_foreground(abort_check)
-        if fg_err:
-            return {"success": False, "aborted": _cancelled(), "message": fg_err}
+        g = _guard()
+        if g:
+            return g
 
         msg_ctrl, detected_recipient, message_edit_el = self._inspect_whatsapp_chat_box()
         if not msg_ctrl:
@@ -431,16 +475,24 @@ class MessagingMixin:
                 "message": f"Safety check: You asked for '{contact}', but WhatsApp reports '{detected_recipient or 'unknown recipient'}'. Cancelled without drafting.",
             }
 
-        if _cancelled():
-            return {"success": False, "aborted": True, "message": "Cancelled before focusing WhatsApp message box."}
+        g = _guard()
+        if g:
+            return g
         cx, cy = msg_ctrl.get("center", (0, 0))
         click_res = self.click_screen(f"raw: {cx}, {cy}")
         if isinstance(click_res, dict) and not click_res.get("success", True):
             logger.warning("🛡️ WhatsApp input box click failed; cancelled without drafting.")
             return {"success": False, "message": "Could not focus WhatsApp's message input box safely."}
         time.sleep(0.2)
-        if _cancelled():
-            return {"success": False, "aborted": True, "message": "Cancelled before typing WhatsApp draft."}
+        g = _guard()
+        if g:
+            return g
+        if message_edit_el is None or not _is_verified_focus(message_edit_el):
+            logger.warning("🛡️ WhatsApp message box does not have verified keyboard focus; cancelled without drafting.")
+            return {
+                "success": False,
+                "message": "WhatsApp's message box didn't take keyboard focus, so I didn't type anything.",
+            }
 
         type_res = self.type_text(message, press_enter=False)
         if isinstance(type_res, dict) and not type_res.get("success", True):
@@ -517,39 +569,50 @@ class MessagingMixin:
             return {"success": False, "aborted": _cancelled(), "message": f"Could not bring WhatsApp to foreground: {fg_err}"}
         if fg_err:
             return {"success": False, "aborted": _cancelled(), "message": fg_err}
+        wa_bind, bind_err = self._bind_whatsapp_window()
+        if bind_err:
+            return {"success": False, "message": bind_err}
 
+        def _guard() -> Optional[dict]:
+            err = self._guard_whatsapp_input(wa_bind, abort_check)
+            if err:
+                return {"success": False, "aborted": _cancelled(), "message": err}
+            return None
+
+        g = _guard()
+        if g:
+            return g
         hk_find = self.press_hotkey("ctrl+f")
         if isinstance(hk_find, dict) and hk_find.get("success") is False:
             return {"success": False, "aborted": bool(hk_find.get("aborted")), "message": hk_find.get("message") or "Failed to focus WhatsApp search."}
         time.sleep(0.25)
-        if _cancelled():
-            return {"success": False, "aborted": True, "message": "Cancelled after WhatsApp search focus."}
-        fg_err = self._ensure_whatsapp_foreground(abort_check)
-        if fg_err:
-            return {"success": False, "aborted": _cancelled(), "message": fg_err}
+        g = _guard()
+        if g:
+            return g
         hk_sel = self.press_hotkey("ctrl+a")
         if isinstance(hk_sel, dict) and hk_sel.get("success") is False:
             return {"success": False, "aborted": bool(hk_sel.get("aborted")), "message": hk_sel.get("message") or "Failed to clear WhatsApp search."}
         time.sleep(0.1)
-        if _cancelled():
-            return {"success": False, "aborted": True, "message": "Cancelled before clearing WhatsApp search."}
+        g = _guard()
+        if g:
+            return g
         self._press_key(VK_BACK)
         time.sleep(0.1)
-        if _cancelled():
-            return {"success": False, "aborted": True, "message": "Cancelled during WhatsApp contact search."}
+        g = _guard()
+        if g:
+            return g
         t_search = self.type_text(contact, press_enter=False)
         if isinstance(t_search, dict) and t_search.get("success") is False:
             return {"success": False, "aborted": bool(t_search.get("aborted")), "message": t_search.get("message") or "Failed typing contact search."}
         time.sleep(0.6)
-        if _cancelled():
-            return {"success": False, "aborted": True, "message": "Cancelled before selecting WhatsApp contact."}
-        fg_err = self._ensure_whatsapp_foreground(abort_check)
-        if fg_err:
-            return {"success": False, "aborted": _cancelled(), "message": fg_err}
+        g = _guard()
+        if g:
+            return g
         self._press_key(VK_DOWN)
         time.sleep(0.2)
-        if _cancelled():
-            return {"success": False, "aborted": True, "message": "Cancelled before opening selected WhatsApp contact."}
+        g = _guard()
+        if g:
+            return g
         self._press_key(VK_RETURN)
         time.sleep(0.3)
         msg_ctrl, detected_recipient, _el = self._inspect_whatsapp_chat_box()

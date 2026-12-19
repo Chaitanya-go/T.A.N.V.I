@@ -29,6 +29,7 @@ from tanvi.voice.stt import SpeechToText
 from tanvi.voice.tts import split_speech_chunks
 from tanvi.perception.vision import ScreenVision
 from tanvi.utils.config import TanviConfig, load_config
+from send_fixtures import attach_verified_launch
 
 
 def _make_orchestrator(dry_run: bool = False):
@@ -166,6 +167,7 @@ class TestSecurityFixes(unittest.TestCase):
         orch = _make_orchestrator()
         orch.vision.is_visual_request = lambda t: True
         orch.hands.execute_action = MagicMock(return_value={"success": True, "message": "Done."})
+        attach_verified_launch(orch.hands)
         orch.llm.chat_stream.return_value = iter([
             "<ACTION>open_app: Notepad</ACTION><ACTION>type: Hello World</ACTION>"
         ])
@@ -740,7 +742,7 @@ class TestPrivacyArchitectureVoiceMemory(unittest.TestCase):
         hands = DesktopController(uia=MagicMock())
         hands.open_application = lambda app: {"success": True}
         hands._bring_window_to_foreground = lambda t: 101
-        hands.get_active_window = lambda: {"success": True, "active_title": "WhatsApp"}
+        hands.get_active_window = lambda: {"success": True, "active_hwnd": 101, "active_title": "WhatsApp", "active_process": "WhatsApp.exe"}
         hands.click_screen = MagicMock()
         hands.press_hotkey = MagicMock()
         hands._press_key = MagicMock()

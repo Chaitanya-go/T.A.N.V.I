@@ -29,6 +29,7 @@ from tanvi.agent.permissions import classify_confirmation
 from tanvi.agent.tool_calls import ParsedReply
 from tanvi.safety.gate import ActionGate, TAINT_SENSITIVE_ACTIONS
 from tanvi.safety.judge import SafetyJudge
+from send_fixtures import attach_verified_chat
 from tanvi.safety.verdict import Decision, TurnContext, Verdict
 
 
@@ -227,6 +228,7 @@ def test_typing_intermediate_approval_then_enter_preserves_context():
     orch.llm.last_tool_calls = []
     orch.llm.chat_stream.return_value = iter(["System vitals look normal."])
     orch.hands = MagicMock()
+    attach_verified_chat(orch.hands)  # send approvals need a verifiable chat
     orch.hands.execute_action.return_value = {"success": True, "message": "ok"}
     orch.llm = MagicMock()
     orch.llm.system_prompt = "sys"
@@ -274,6 +276,7 @@ def test_typing_shift_enter_continued_typing_preserves_identity_and_queue():
     orch.llm.last_tool_calls = []
     orch.llm.chat_stream.return_value = iter(["System vitals look normal."])
     orch.hands = MagicMock()
+    attach_verified_chat(orch.hands)  # send approvals need a verifiable chat
     orch.hands.execute_action.return_value = {"success": True, "message": "ok"}
 
     seq = [
@@ -311,6 +314,7 @@ def test_ctrl_and_alt_enter_preserve_identity_when_queued(combo):
     orch.llm.last_tool_calls = []
     orch.llm.chat_stream.return_value = iter(["System vitals look normal."])
     orch.hands = MagicMock()
+    attach_verified_chat(orch.hands)  # send approvals need a verifiable chat
     orch.hands.execute_action.return_value = {"success": True, "message": "ok"}
     seq = [
         from_native_call({"name": "type", "args": {"param": "draft"}, "id": "t1"}),
@@ -474,6 +478,7 @@ def test_plain_enter_preserves_tool_call_id_and_resumes_remaining_queue():
     orch.llm.last_tool_calls = []
     orch.llm.chat_stream.return_value = iter(["System vitals look normal."])
     orch.hands = MagicMock()
+    attach_verified_chat(orch.hands)  # send approvals need a verifiable chat
     orch.hands.execute_action.return_value = {"success": True, "message": "ok"}
 
     seq = [
@@ -505,6 +510,7 @@ def test_type_line1_type_line2_shift_enter_never_fires_premature_synthetic_enter
     orch.llm.last_tool_calls = []
     orch.llm.chat_stream.return_value = iter(["System vitals look normal."])
     orch.hands = MagicMock()
+    attach_verified_chat(orch.hands)  # send approvals need a verifiable chat
     orch.hands.execute_action.return_value = {"success": True, "message": "ok"}
 
     seq = [

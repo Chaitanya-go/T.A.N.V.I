@@ -25,6 +25,10 @@ class TestHandsModule(unittest.TestCase):
         self._clip_patcher = patch("tanvi.actions.input_ctrl.set_clipboard", return_value=True)
         self._clip_patcher.start()
         self.addCleanup(self._clip_patcher.stop)
+        for target in ("tanvi.actions.input_ctrl.clipboard_owned_by", "tanvi.actions.input_ctrl.restore_clipboard_if_owned"):
+            patcher = patch(target, return_value=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
         self.hands = DesktopController(
             uia=MagicMock(is_available=lambda: False),
@@ -230,7 +234,7 @@ class TestHandsModule(unittest.TestCase):
 
         self.hands.open_application = lambda app: {"success": True, "message": f"Opened {app}"}
         self.hands._bring_window_to_foreground = lambda title: 1234
-        self.hands.get_active_window = lambda: {"success": True, "active_title": "WhatsApp"}
+        self.hands.get_active_window = lambda: {"success": True, "active_hwnd": 1234, "active_title": "WhatsApp", "active_process": "WhatsApp.exe"}
         mock_uia = MagicMock()
         mock_uia.is_available.return_value = True
         mock_uia.find_window_handle.return_value = 1234

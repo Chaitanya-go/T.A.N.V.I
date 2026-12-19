@@ -82,6 +82,9 @@ class PendingApproval:
     expected_process_pids: Tuple[int, ...] = ()
     expected_process_names: Tuple[str, ...] = ()
     expected_process_create_times: Tuple[float, ...] = ()
+    expected_window_handles: Tuple[int, ...] = ()
+    # True only for the separate force-close approval issued by close_application itself (never from text)
+    force_close: bool = False
     active_window_title: str = ""
     active_process: str = ""
     active_conversation: str = ""
@@ -141,6 +144,8 @@ class PendingApproval:
             "expected_process_pids": list(self.expected_process_pids),
             "expected_process_names": list(self.expected_process_names),
             "expected_process_create_times": list(self.expected_process_create_times),
+            "expected_window_handles": list(self.expected_window_handles),
+            "force_close": self.force_close,
             "active_window_title": self.active_window_title,
             "active_process": self.active_process,
             "active_conversation": self.active_conversation,
@@ -322,6 +327,16 @@ class PendingApproval:
                 else:
                     bound = call
         overwrite_raw = result.get("overwrite_confirmed_path") or result.get("allow_overwrite_path")
+        force_close = bool(
+            result.get("needs_force_close") is True
+            and call.name == "close_app"
+            and bound is not None
+            and bound.name == "close_app"
+        )
+        win_handles = tuple(
+            int(h) for h in (result.get("expected_window_handles") or ())
+            if isinstance(h, int) and not isinstance(h, bool)
+        ) if force_close else ()
         return cls(
             call=bound,
             reason=str(result.get("message") or "I need your permission before proceeding."),
@@ -345,6 +360,8 @@ class PendingApproval:
             expected_process_pids=tuple(result.get("expected_process_pids") or expected_process_pids or ()),
             expected_process_names=tuple(result.get("expected_process_names") or expected_process_names or ()),
             expected_process_create_times=tuple(result.get("expected_process_create_times") or expected_process_create_times or ()),
+            expected_window_handles=win_handles,
+            force_close=force_close,
             active_window_title=str(result.get("active_window_title") or active_window_title or ""),
             active_process=str(result.get("active_process") or active_process or ""),
             active_conversation=str(result.get("active_conversation") or active_conversation or ""),

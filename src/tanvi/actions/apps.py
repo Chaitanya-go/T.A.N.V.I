@@ -4,6 +4,7 @@ Hardened against shell-argument smuggling (e.g. `open_app: powershell | -Command
 """
 
 import ctypes
+from typing import Optional
 import os
 import re
 import shutil
@@ -203,6 +204,59 @@ class AppsMixin:
         param_description="Application name, optionally followed by ' | file_or_url'",
     )
     def open_application(self, param: str, confirmed: bool = False) -> dict:
+        """Launches an application, then reports it ready ONLY if its own window is in the foreground."""
+        res = self._launch_application(param, confirmed=confirmed)
+        return self._confirm_launch_foreground(param, res)
+
+    def _foreground_launch_identity(self, app_name: str, attempts: int = 3) -> Optional[dict]:
+        """
+        Returns {hwnd, pid, process} when the foreground window belongs to app_name, else None.
+        A running process alone never counts as ready: the app's window must be in front.
+        """
+        key = (app_name or "").strip().lower().replace(".exe", "")
+        if not key:
+            return None
+        exact_exes = {f"{key}.exe", f"{key.replace(' ', '')}.exe"}
+        for cand in APP_LOOKUP.get(key) or []:
+            base = os.path.basename((cand or "").strip().lower())
+            if base and not base.endswith(":"):
+                exact_exes.add(base if base.endswith(".exe") else f"{base}.exe")
+        for i in range(max(1, int(attempts))):
+            try:
+                fg = self.get_foreground_window_info()
+            except Exception:
+                fg = None
+            if isinstance(fg, dict) and fg.get("success") is not False and not fg.get("uncertain"):
+                hwnd = fg.get("active_hwnd")
+                proc = (fg.get("active_process") or "").lower() if isinstance(fg.get("active_process"), str) else ""
+                title = (fg.get("active_title") or "").lower() if isinstance(fg.get("active_title"), str) else ""
+                hwnd_ok = isinstance(hwnd, int) and not isinstance(hwnd, bool) and hwnd > 0
+                proc_ok = proc in exact_exes or (proc == "applicationframehost.exe" and key in title)
+                if hwnd_ok and proc_ok:
+                    pid = fg.get("active_pid")
+                    return {"hwnd": hwnd, "pid": pid if isinstance(pid, int) else None, "process": proc}
+            if i + 1 < attempts:
+                time.sleep(0.1)
+        return None
+
+    def _confirm_launch_foreground(self, param: str, res: dict) -> dict:
+        """Downgrades a 'verified' launch unless the launched app's window is the foreground window."""
+        if not isinstance(res, dict) or not res.get("success") or res.get("verified") is not True:
+            return res
+        app_name = (param or "").split("|", 1)[0].strip()
+        ident = self._foreground_launch_identity(app_name)
+        out = dict(res)
+        if ident is None:
+            out["verified"] = False
+            out["status"] = "dispatched"
+            out["message"] = f"Opened {app_name}, but its window isn't in front yet, so I won't type into it."
+            return out
+        out["window_hwnd"] = ident["hwnd"]
+        out["window_pid"] = ident["pid"]
+        out["window_process"] = ident["process"]
+        return out
+
+    def _launch_application(self, param: str, confirmed: bool = False) -> dict:
         """
         Finds and launches a Windows application by name, with optional file/URL arguments.
         Gates shells/interpreters and arbitrary command-line arguments behind explicit confirmation.
@@ -372,6 +426,7 @@ class AppsMixin:
         force: bool = False,
         expected_process_pids=None,
         expected_process_create_times=None,
+        expected_window_handles=None,
         abort_check=None,
     ) -> dict:
         """
@@ -409,7 +464,8 @@ class AppsMixin:
                 if m_pid:
                     selected_pid = int(m_pid.group(1))
                 elif mod_p.lower() in ("force", "kill"):
-                    force = True
+                    # Never derive force authorization from action text; force needs its own bound approval.
+                    logger.info("🛡️ Ignored 'force' modifier in close_app text; force requires a separate approval.")
                 elif mod_p.lower() in ("all", "all_instances"):
                     allow_all = True
         else:
@@ -501,6 +557,42 @@ class AppsMixin:
             return {"success": False, "message": f"Could not find running exact process for '{app_name}'."}
 
         matched_pids = tuple(getattr(p, "pid", None) for p in matched_procs if getattr(p, "pid", None) is not None)
+
+        if force:
+            # Force termination is only valid for the exact processes (PID + creation time) and windows
+            # bound by the separate force-close approval.
+            if not bound_pid_set or set(bound_ctime_map) != bound_pid_set:
+                return {
+                    "success": False,
+                    "verified": False,
+                    "rejected": True,
+                    "message": f"Force-closing '{app_name}' needs a separate approval bound to each exact process; nothing was terminated.",
+                }
+            for proc, pct in zip(matched_procs, matched_ctimes):
+                p_pid = getattr(proc, "pid", None)
+                if pct is None or p_pid not in bound_ctime_map or abs(pct - bound_ctime_map[p_pid]) > 0.5:
+                    return {
+                        "success": False,
+                        "verified": False,
+                        "rejected": True,
+                        "message": f"Could not confirm the identity of '{app_name}' (PID {p_pid}); nothing was terminated.",
+                    }
+            if expected_window_handles is not None and self.uia and self.uia.is_available():
+                allowed_hwnds = {int(h) for h in expected_window_handles}
+                try:
+                    live_wins = self.uia.get_open_windows() or []
+                except Exception:
+                    live_wins = []
+                for w in live_wins:
+                    w_pid = w.get("pid")
+                    w_hwnd = w.get("hwnd")
+                    if w_pid in bound_pid_set and w_hwnd and w_hwnd not in allowed_hwnds:
+                        return {
+                            "success": False,
+                            "verified": False,
+                            "rejected": True,
+                            "message": f"'{app_name}' has a new window since you approved force-closing it; nothing was terminated.",
+                        }
         if len(matched_procs) > 1 and selected_pid is None and not allow_all and not bound_pid_set:
             return {
                 "success": False,
@@ -584,13 +676,24 @@ class AppsMixin:
         # Step 2: Require explicit separate force confirmation before forceful psutil.terminate()
         if not force:
             pid_suffix = f" | pid={selected_pid}" if selected_pid is not None else (" | all" if allow_all else "")
+            still_pids = {getattr(p, "pid", None) for p in still_procs}
+            seen_hwnds = []
+            if self.uia and self.uia.is_available():
+                try:
+                    for w in self.uia.get_open_windows() or []:
+                        if w.get("pid") in still_pids and isinstance(w.get("hwnd"), int):
+                            seen_hwnds.append(int(w["hwnd"]))
+                except Exception:
+                    seen_hwnds = []
             return {
                 "success": False,
                 "requires_permission": True,
                 "needs_force_close": True,
+                "rule_id": "close_app.force_confirm",
                 "action_type": "close_app",
                 "target": app_name,
-                "param": f"{app_name}{pid_suffix} | force",
+                "param": f"{app_name}{pid_suffix}",
+                "expected_window_handles": tuple(seen_hwnds),
                 "expected_process_pids": tuple(getattr(p, "pid", None) for p in still_procs if getattr(p, "pid", None) is not None),
                 "expected_process_names": tuple(sorted(set(still_alive))),
                 "expected_process_create_times": tuple(ct for ct in still_ctimes if ct is not None),
@@ -603,7 +706,7 @@ class AppsMixin:
             try:
                 p_pid = getattr(proc, "pid", None)
                 pct = _proc_ctime(proc)
-                if p_pid in bound_ctime_map and pct is not None and abs(pct - bound_ctime_map[p_pid]) > 0.5:
+                if p_pid not in bound_ctime_map or pct is None or abs(pct - bound_ctime_map[p_pid]) > 0.5:
                     continue
                 proc.terminate()
             except (psutil.NoSuchProcess, psutil.AccessDenied):
