@@ -608,6 +608,7 @@ class WindowsUIAutomation:
                     "success": True,
                     "method": "invoke_pattern",
                     "control": ctrl["name"],
+                    "center": ctrl["center"],
                     "message": f"Clicked '{ctrl['name']}' via UI Automation."
                 }
         except Exception as e:
@@ -624,6 +625,7 @@ class WindowsUIAutomation:
                     "success": True,
                     "method": "toggle_pattern",
                     "control": ctrl["name"],
+                    "center": ctrl["center"],
                     "message": f"Toggled '{ctrl['name']}' via UI Automation."
                 }
         except Exception as e:
@@ -678,6 +680,7 @@ class WindowsUIAutomation:
                     "verified": isinstance(readback, str),
                     "method": "value_pattern",
                     "control": ctrl["name"],
+                    "center": ctrl["center"],
                     "message": f"Set text in '{ctrl['name']}' via UI Automation.",
                 }
         except Exception as e:

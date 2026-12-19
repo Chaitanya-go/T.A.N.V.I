@@ -60,6 +60,7 @@ class TanviHUD:
         self.current_detail = ""
         self.state_history: List[Tuple[str, str]] = []
         self.highlight_history: List[dict] = []
+        self.cursor_position: Optional[Tuple[int, int]] = None
 
         self._cmd_q: queue.Queue = queue.Queue()
         self._stop_event = threading.Event()
@@ -105,18 +106,51 @@ class TanviHUD:
         if not self.headless:
             self._cmd_q.put(("state", state_key, short_detail))
 
-    def show_target_highlight(self, x: int, y: int, label: str = "", duration: float = 0.85, color: str = "#22d3ee"):
+    def show_target_highlight(
+        self,
+        x: int,
+        y: int,
+        label: str = "",
+        duration: float = 0.85,
+        color: str = "#22d3ee",
+        kind: str = "click",
+    ):
         """
-        Draws a brief, click-through glowing reticle around screen coordinate (x, y)
-        so the user visually sees what T.A.N.V.I. is targeting (Skydive / Freefall style).
+        Draws a brief, click-through TANVI virtual cursor + glowing target reticle around (x, y)
+        so the user sees exactly where TANVI is acting independently of their physical cursor.
         """
-        entry = {"x": int(x), "y": int(y), "label": label, "duration": duration, "color": color}
+        px, py = int(x), int(y)
+        entry = {"x": px, "y": py, "label": label, "duration": duration, "color": color, "kind": kind}
         self.highlight_history.append(entry)
         if len(self.highlight_history) > 30:
             self.highlight_history = self.highlight_history[-30:]
+        self.cursor_position = (px, py)
 
         if not self.headless:
-            self._cmd_q.put(("highlight", int(x), int(y), (label or "")[:28], float(duration), color))
+            self._cmd_q.put(("highlight", px, py, (label or "")[:36], float(duration), color, kind))
+
+    def show_cursor_action(
+        self,
+        x: int,
+        y: int,
+        kind: str = "click",
+        label: str = "",
+        duration: float = 1.4,
+        color: str = "",
+    ):
+        """Displays TANVI's virtual cursor badge for clicks, UIA calls, typing, scrolls, and hotkeys."""
+        palette = {
+            "click": "#22d3ee",
+            "uia_click": "#22d3ee",
+            "grounded_click": "#06b6d4",
+            "type": "#a855f7",
+            "uia_type": "#a855f7",
+            "scroll": "#38bdf8",
+            "hotkey": "#f59e0b",
+            "dry_run": "#eab308",
+        }
+        chosen_color = color or palette.get((kind or "click").lower(), "#22d3ee")
+        self.show_target_highlight(x, y, label=label, duration=duration, color=chosen_color, kind=kind)
 
     # ──────────────────────── Win32 Non-Focus Styling ────────────────────────
     @staticmethod
@@ -187,8 +221,9 @@ class TanviHUD:
             hl_win.attributes("-transparentcolor", trans_key)
         except Exception:
             pass
-        hl_size = 110
-        hl_canvas = tk.Canvas(hl_win, width=hl_size, height=hl_size + 24, bg=trans_key, highlightthickness=0)
+        hl_w, hl_h = 280, 104
+        tip_x, tip_y = 28, 28
+        hl_canvas = tk.Canvas(hl_win, width=hl_w, height=hl_h, bg=trans_key, highlightthickness=0)
         hl_canvas.pack(fill="both", expand=True)
         hl_win.withdraw()
         self._apply_win32_exstyle(hl_win, click_through=True)
@@ -198,7 +233,52 @@ class TanviHUD:
             "detail": "",
             "tick": 0,
             "hl_hide_at": 0.0,
+            "hl_payload": None,
         }
+
+        def draw_tanvi_cursor():
+            payload = ui_state["hl_payload"]
+            if not payload:
+                return
+            label, color, kind = payload
+            hl_canvas.delete("all")
+            phase = (ui_state["tick"] % 12) / 12.0
+
+            # Expanding click / action pulse rings centered on (tip_x, tip_y)
+            r_outer = 10 + int(12 * phase)
+            hl_canvas.create_oval(
+                tip_x - r_outer, tip_y - r_outer, tip_x + r_outer, tip_y + r_outer,
+                outline=color, width=2,
+            )
+            hl_canvas.create_oval(
+                tip_x - 6, tip_y - 6, tip_x + 6, tip_y + 6,
+                outline="#ffffff", width=1,
+            )
+
+            # Distinct TANVI virtual pointer arrow with hotspot at (tip_x, tip_y)
+            arrow_pts = [
+                tip_x, tip_y,
+                tip_x, tip_y + 20,
+                tip_x + 5, tip_y + 15,
+                tip_x + 9, tip_y + 23,
+                tip_x + 12, tip_y + 21,
+                tip_x + 8, tip_y + 13,
+                tip_x + 16, tip_y + 13,
+            ]
+            hl_canvas.create_polygon(arrow_pts, fill=color, outline="#ffffff", width=1.5)
+
+            # Compact floating TANVI action badge next to the cursor
+            badge_text = f"TANVI  {label}".strip() if label else f"TANVI  {kind}"
+            bx1 = tip_x + 20
+            by1 = tip_y + 2
+            bx2 = min(hl_w - 6, bx1 + max(86, 18 + len(badge_text) * 6.4))
+            by2 = by1 + 24
+            hl_canvas.create_rectangle(bx1, by1, bx2, by2, fill="#0f172a", outline=color, width=1.5)
+            hl_canvas.create_oval(bx1 + 6, by1 + 8, bx1 + 12, by1 + 14, fill=color, outline="")
+            hl_canvas.create_text(
+                bx1 + 17, (by1 + by2) // 2,
+                text=badge_text, fill="#f8fafc", font=("Segoe UI", 8, "bold"), anchor="w",
+            )
 
         def redraw():
             theme = STATE_THEMES.get(ui_state["state"], STATE_THEMES["ready"])
@@ -268,26 +348,23 @@ class TanviHUD:
                     ui_state["detail"] = cmd[2]
                     changed = True
                 elif kind == "highlight":
-                    _, hx, hy, label, dur, color = cmd
-                    half = hl_size // 2
-                    wx = max(0, hx - half)
-                    wy = max(0, hy - half)
-                    hl_win.geometry(f"{hl_size}x{hl_size + 24}+{wx}+{wy}")
-                    hl_canvas.delete("all")
-                    # Outer corner target reticle + center dot
-                    pad = 14
-                    hl_canvas.create_rectangle(pad, pad, hl_size - pad, hl_size - pad, outline=color, width=3)
-                    hl_canvas.create_oval(half - 5, half - 5, half + 5, half + 5, fill=color, outline="#ffffff", width=1)
-                    if label:
-                        hl_canvas.create_rectangle(6, hl_size - 2, hl_size - 6, hl_size + 20, fill="#0f172a", outline=color, width=1)
-                        hl_canvas.create_text(half, hl_size + 9, text=label, fill="#f8fafc", font=("Segoe UI", 8, "bold"))
+                    _, hx, hy, label, dur, color, act_kind = cmd
+                    wx = hx - tip_x
+                    wy = hy - tip_y
+                    hl_win.geometry(f"{hl_w}x{hl_h}{wx:+d}{wy:+d}")
+                    ui_state["hl_payload"] = (label, color, act_kind)
+                    draw_tanvi_cursor()
                     hl_win.deiconify()
                     self._apply_win32_exstyle(hl_win, click_through=True)
                     ui_state["hl_hide_at"] = time.time() + max(0.25, dur)
 
-            if ui_state["hl_hide_at"] and time.time() >= ui_state["hl_hide_at"]:
-                hl_win.withdraw()
-                ui_state["hl_hide_at"] = 0.0
+            if ui_state["hl_hide_at"]:
+                if time.time() >= ui_state["hl_hide_at"]:
+                    hl_win.withdraw()
+                    ui_state["hl_hide_at"] = 0.0
+                    ui_state["hl_payload"] = None
+                else:
+                    draw_tanvi_cursor()
 
             ui_state["tick"] += 1
             if changed or ui_state["state"] != "ready" or ui_state["tick"] % 4 == 0:

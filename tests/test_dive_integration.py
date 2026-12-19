@@ -264,3 +264,73 @@ def test_get_display_bounds_and_dpi_scale_handle_virtual_desktop_and_mocks():
 
     assert get_display_bounds(user32) == (1920, 1080, -1920, 0, 3840, 1080)
     assert get_dpi_scale(user32) == 1.5
+
+
+# ---------------------------------------------------------------------------
+# 5. Virtual TANVI Cursor & Action Overlay Tests
+# ---------------------------------------------------------------------------
+
+def test_tanvi_virtual_cursor_visualizes_clicks_uia_typing_scroll_and_redaction():
+    from tanvi.ui.hud import TanviHUD
+
+    hud = TanviHUD(enabled=True, headless=True)
+    fake_uia = MagicMock()
+    fake_uia.is_available.return_value = True
+    fake_uia.click_control.return_value = {
+        "success": True,
+        "method": "invoke_pattern",
+        "control": "Send",
+        "center": (1200, 820),
+    }
+    fake_uia.set_text.return_value = {
+        "success": True,
+        "method": "value_pattern",
+        "control": "Message Box",
+        "center": (900, 820),
+    }
+
+    ctrl = DesktopController.__new__(DesktopController)
+    ctrl.hud = hud
+    ctrl.uia = fake_uia
+    ctrl.multitasking_shield = False
+    ctrl._user32 = MagicMock()
+    ctrl._user32.GetSystemMetrics.side_effect = lambda idx: {0: 1920, 1: 1080, 76: -1920, 77: 0, 78: 3840, 79: 1080}[idx]
+    ctrl._user32.GetForegroundWindow.return_value = 0
+    ctrl._user32.GetCursorPos.return_value = False
+    ctrl.get_active_window = lambda: {"success": True, "active_title": "Notepad", "active_process": "notepad.exe"}
+
+    # Background UIA click renders virtual cursor at control center
+    res_uia = ctrl.uia_click("WhatsApp | Send")
+    assert res_uia["success"] is True
+    assert hud.cursor_position == (1200, 820)
+    assert hud.highlight_history[-1]["kind"] == "uia_click"
+    assert "UIA: Send" in hud.highlight_history[-1]["label"]
+
+    # Background UIA type renders virtual cursor + typed snippet
+    res_utype = ctrl.uia_type("WhatsApp | Message Box | Hey bro see you at 5")
+    assert res_utype["success"] is True
+    assert hud.cursor_position == (900, 820)
+    assert hud.highlight_history[-1]["kind"] == "uia_type"
+    assert "Typing: Hey bro see you" in hud.highlight_history[-1]["label"]
+
+    # Keyboard type / scroll / hotkey emit visual cursor badges
+    with patch("tanvi.actions.input_ctrl.set_clipboard", return_value=True):
+        res_type = ctrl.type_text("hello world")
+        assert res_type["success"] is True
+        assert hud.highlight_history[-1]["kind"] == "type"
+        assert hud.highlight_history[-1]["label"] == "Typing: hello world"
+
+        # Sensitive foreground window redacts typed text in overlay
+        ctrl.get_active_window = lambda: {"success": True, "active_title": "1Password", "active_process": "1Password.exe"}
+        res_sens = ctrl.type_text("super-secret-master-password")
+        assert res_sens["success"] is True
+        assert hud.highlight_history[-1]["label"] == "Typing: (redacted)"
+
+    ctrl.get_active_window = lambda: {"success": True, "active_title": "Notepad", "active_process": "notepad.exe"}
+    ctrl.scroll_screen("down, 3, -960, 540")
+    assert hud.cursor_position == (-960, 540)
+    assert hud.highlight_history[-1]["kind"] == "scroll"
+
+    ctrl.press_hotkey("ctrl+c")
+    assert hud.highlight_history[-1]["kind"] == "hotkey"
+    assert hud.highlight_history[-1]["label"] == "Key: ctrl+c"

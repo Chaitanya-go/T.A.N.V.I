@@ -38,7 +38,13 @@ from tanvi.actions.common import (
     logger,
     set_clipboard,
 )
-from tanvi.safety.policy import DANGEROUS_HOTKEYS, normalize_hotkey
+from tanvi.safety.policy import (
+    DANGEROUS_HOTKEYS,
+    is_sensitive_app_window,
+    is_sensitive_ui_control,
+    normalize_hotkey,
+    resolve_foreground_context,
+)
 
 
 def get_display_bounds(user32) -> tuple:
@@ -139,6 +145,52 @@ def transform_screen_coords(
 
 
 class InputMixin:
+    def _emit_hud_cursor(self, x: int, y: int, kind: str, label: str = "", duration: float = 1.4):
+        """Updates TANVI's visual virtual cursor overlay safely if a HUD is attached."""
+        hud = getattr(self, "hud", None)
+        if not hud:
+            return
+        fn = getattr(hud, "show_cursor_action", None)
+        if callable(fn):
+            fn(x, y, kind=kind, label=label, duration=duration)
+        else:
+            hud.show_target_highlight(x, y, label=label)
+
+    def _get_visual_anchor(self) -> tuple:
+        """Returns a safe screen coordinate for visual action overlays (foreground center, cursor, or screen center)."""
+        try:
+            fg = self._user32.GetForegroundWindow()
+            if isinstance(fg, int) and fg > 0 and callable(getattr(self._user32, "GetWindowRect", None)):
+                from ctypes import wintypes
+                rect = wintypes.RECT()
+                if self._user32.GetWindowRect(fg, __import__("ctypes").byref(rect)):
+                    w = rect.right - rect.left
+                    h = rect.bottom - rect.top
+                    if w > 40 and h > 40:
+                        return int(rect.left + w // 2), int(rect.top + min(80, h // 3))
+        except Exception:
+            pass
+        try:
+            from ctypes import wintypes
+            pt = wintypes.POINT()
+            if self._user32.GetCursorPos(__import__("ctypes").byref(pt)):
+                if isinstance(pt.x, int) and isinstance(pt.y, int):
+                    return pt.x, pt.y
+        except Exception:
+            pass
+        pw, ph, *_ = get_display_bounds(self._user32)
+        return pw // 2, ph // 2
+
+    def _format_typed_preview(self, text: str, target_name: str = "") -> str:
+        """Formats typed text cleanly for the on-screen overlay while redacting sensitive inputs."""
+        fg_title, fg_proc = resolve_foreground_context(self)
+        if is_sensitive_app_window(fg_title, fg_proc) or is_sensitive_ui_control(target_name, "", False):
+            return "Typing: (redacted)"
+        snippet = " ".join((text or "").split())
+        if len(snippet) > 22:
+            snippet = snippet[:19] + "..."
+        return f"Typing: {snippet}"
+
     def _press_key(self, vk_code: int):
         """Simulates a single key press and release using Win32 API with hardware scan codes."""
         scan = self._user32.MapVirtualKeyW(vk_code, 0)
@@ -179,13 +231,13 @@ class InputMixin:
         if not res.get("success"):
             return res
 
-        if self.hud and "center" in res:
-            cx, cy = res["center"]
-            self.hud.show_target_highlight(cx, cy, label=res.get("control", target))
-
         if res.get("method") == "center_click" and "center" in res:
             cx, cy = res["center"]
             return self.click_screen(f"raw: {cx}, {cy}", preserve_cursor=True)
+
+        if "center" in res:
+            cx, cy = res["center"]
+            self._emit_hud_cursor(cx, cy, kind="uia_click", label=f"UIA: {res.get('control', target)}")
 
         return res
 
@@ -220,6 +272,10 @@ class InputMixin:
 
         if res.get("method") == "focus_fallback":
             return self.type_text(text)
+
+        if "center" in res:
+            cx, cy = res["center"]
+            self._emit_hud_cursor(cx, cy, kind="uia_type", label=self._format_typed_preview(text, res.get("control", target)))
 
         return res
 
@@ -373,8 +429,7 @@ class InputMixin:
                 if self._user32.GetCursorPos(__import__("ctypes").byref(pt)):
                     orig_cursor = (pt.x, pt.y)
 
-            if self.hud:
-                self.hud.show_target_highlight(x, y, label=f"Click ({x}, {y})")
+            self._emit_hud_cursor(x, y, kind="click", label=f"Click ({x}, {y})")
 
             self._user32.SetCursorPos(x, y)
             time.sleep(0.05)
@@ -425,6 +480,7 @@ class InputMixin:
             if len(parts) >= 2 and parts[1].isdigit():
                 steps = int(parts[1])
 
+            scroll_pos = None
             if len(parts) >= 4:
                 try:
                     px, py = float(parts[2]), float(parts[3])
@@ -435,6 +491,7 @@ class InputMixin:
                         primary_size=(pw, ph),
                         virtual_bounds=(vx, vy, vw, vh),
                     )
+                    scroll_pos = (mx, my)
                     self._user32.SetCursorPos(mx, my)
                     time.sleep(0.05)
                 except Exception:
@@ -450,6 +507,8 @@ class InputMixin:
                 except ValueError:
                     delta = -WHEEL_DELTA * 3
 
+            sx, sy = scroll_pos if scroll_pos is not None else self._get_visual_anchor()
+            self._emit_hud_cursor(sx, sy, kind="scroll", label=f"Scroll {direction}", duration=1.0)
             self._user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, delta, 0)
             logger.info(f"📜 Mouse scrolled: direction='{direction}', delta={delta}")
             return {"success": True, "message": f"Scrolled {direction}."}
@@ -485,6 +544,9 @@ class InputMixin:
             self._user32.keybd_event(VK_V, 0, KEYEVENTF_KEYUP, 0)
             self._user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
             time.sleep(0.05)
+
+            tx, ty = self._get_visual_anchor()
+            self._emit_hud_cursor(tx, ty, kind="type", label=self._format_typed_preview(text))
 
             if press_enter:
                 self._press_key(VK_RETURN)
@@ -555,6 +617,9 @@ class InputMixin:
             time.sleep(0.04)
             for vk in reversed(vk_list):
                 self._user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+
+            kx, ky = self._get_visual_anchor()
+            self._emit_hud_cursor(kx, ky, kind="hotkey", label=f"Key: {norm}", duration=1.0)
 
             logger.info(f"⌨️ Hotkey pressed: {norm}")
             return {"success": True, "message": f"Pressed hotkey {norm}."}
