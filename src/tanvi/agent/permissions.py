@@ -10,7 +10,57 @@ from typing import Optional
 from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
 
 
-def classify_confirmation(text: str, pending_action_type: str = "") -> Optional[str]:
+RECIPIENT_CONFIRM_RULE = "whatsapp.confirm_recipient"
+# Extra ways to say "yes, that contact" when TANVI asks "Is this the person you meant?"
+_RECIPIENT_YES_IDIOMS = {
+    "thats him", "thats her", "thats them", "thats the one", "thats right", "thats correct",
+    "same person", "yes same person", "yes thats him", "yes thats her", "yes its him", "yes its her",
+    "its him", "its her", "correct", "right", "yes correct", "yes right", "yes thats right",
+    "yes the same person", "yes same one", "same one",
+}
+_RECIPIENT_FILLERS = {"same", "person", "him", "her", "them", "thats", "its", "one", "right", "correct", "contact", "chat", "draft"}
+
+
+_PLURAL_SCOPE_WORDS = {"all", "them", "every", "everything", "both", "each", "of", "these", "those"}
+_DOCUMENT_WORDS = {
+    "document", "documents", "doc", "docs", "file", "files", "window", "windows", "tab", "tabs",
+    "workbook", "workbooks", "presentation", "presentations", "microsoft", "ms", "one",
+}
+
+
+def document_close_context(approval_target: str, window_count: int) -> dict:
+    """Context for confirming a document-closing approval: its app words and how many documents it covers."""
+    from tanvi.actions.app_registry import resolve_app
+
+    app = resolve_app(approval_target or "")
+    app_words = set()
+    for alias in ((app.key,) + app.aliases) if app else ((approval_target or "").lower(),):
+        app_words.update(re.findall(r"\w+", alias.lower()))
+    return {"context_words": frozenset(app_words | _DOCUMENT_WORDS), "plural_scope": window_count > 1}
+
+
+def classify_unsaved_choice(text: str) -> Optional[str]:
+    """'save' | 'dont_save' | 'cancel' for a Save / Don't Save / Cancel prompt, or None if unclear."""
+    t = (text or "").lower().replace("\u2019", "'").strip()
+    if not t or "?" in t:
+        return None
+    t = t.replace("'", "")
+    if re.search(r"\b(?:dont|do not|no|without|not)\s+(?:\w+\s+)?sav", t) or re.search(r"\bdiscard\b|\bthrow (?:it|them) away\b", t):
+        return "dont_save"
+    if re.search(r"\bcancel\b|\bkeep (?:it|them)? ?open\b|\bnever ?mind\b|\bleave it\b|\bstop\b", t):
+        return "cancel"
+    if re.search(r"\bsave\b", t):
+        return "save"
+    return None
+
+
+def classify_confirmation(
+    text: str,
+    pending_action_type: str = "",
+    pending_rule_id: str = "",
+    context_words: frozenset = frozenset(),
+    plural_scope: Optional[bool] = None,
+) -> Optional[str]:
     """
     Returns 'affirmative', 'negative', or None (unrelated / ambiguous).
     Accepts short pure confirmations or denials, optionally naming the pending action's own
@@ -87,6 +137,20 @@ def classify_confirmation(text: str, pending_action_type: str = "") -> Optional[
         exact_idioms = exact_idioms | {"run it"}
     if clean_lower.rstrip(".!?") in exact_idioms:
         return "affirmative"
+    if context_words:
+        # Replies may repeat the approved app / action / scope ("yes, close all the Word documents")
+        if plural_scope is False and word_set & _PLURAL_SCOPE_WORDS:
+            return None  # never silently widen a one-document approval to "all"
+        scope_words = _PLURAL_SCOPE_WORDS if plural_scope else set()
+        allowed_fillers = allowed_fillers | set(context_words) | scope_words
+        question_or_topic_words = question_or_topic_words - set(context_words)
+    is_recipient_confirm = pending_rule_id == RECIPIENT_CONFIRM_RULE
+    if is_recipient_confirm:
+        phrase = " ".join(words)
+        if phrase in _RECIPIENT_YES_IDIOMS:
+            return "affirmative"
+        allowed_fillers = allowed_fillers | _RECIPIENT_FILLERS
+        question_or_topic_words = question_or_topic_words - _RECIPIENT_FILLERS
 
     if len(words) > 7:
         return None

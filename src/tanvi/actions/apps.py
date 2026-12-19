@@ -18,6 +18,36 @@ import requests
 import win32process
 from tanvi.actions.registry import action
 from tanvi.actions.common import APP_LOOKUP, logger
+
+from tanvi.actions.app_registry import (  # noqa: E402
+    NEVER_CLOSE_PROCESSES as _NEVER_CLOSE_PROCESSES,
+    document_name_from_title,
+    process_names_for,
+    resolve_app,
+)
+
+DOCUMENT_CLOSE_RULE = "close_app.documents"
+SPOTIFY_WAIT_POLLS = 10
+
+
+def _pick_spotify_play_button(controls, query_words) -> Optional[str]:
+    """
+    Picks the Play control for the search's top result: a button named 'Play <title> ...' that mentions
+    the query words, else the first generic 'Play' button. Never the shuffle/queue/pause controls.
+    """
+    best = None
+    for c in controls or ():
+        name = (c.get("name") or "").strip()
+        low = name.casefold()
+        if not low.startswith("play") or any(k in low for k in ("playlist", "playback", "player", "shuffle", "queue")):
+            continue
+        if low == "play" and best is None:
+            best = name
+            continue
+        if low.startswith("play ") and all(w in low for w in query_words):
+            return name
+    return best
+UNSAVED_CHANGES_RULE = "close_app.unsaved_changes"
 from tanvi.safety.policy import (
     DANGEROUS_FILE_EXTENSIONS,
     DANGEROUS_SHELL_APPS,
@@ -216,7 +246,7 @@ class AppsMixin:
         key = (app_name or "").strip().lower().replace(".exe", "")
         if not key:
             return None
-        exact_exes = {f"{key}.exe", f"{key.replace(' ', '')}.exe"}
+        exact_exes = {f"{key}.exe", f"{key.replace(' ', '')}.exe"} | set(process_names_for(key))
         for cand in APP_LOOKUP.get(key) or []:
             base = os.path.basename((cand or "").strip().lower())
             if base and not base.endswith(":"):
@@ -282,7 +312,10 @@ class AppsMixin:
                 "message": f"I need your confirmation before launching '{app_name}'{arg_note}. Should I run it?",
             }
 
-        candidates = APP_LOOKUP.get(key)
+        reg_app = resolve_app(key)
+        candidates = APP_LOOKUP.get(key) or (
+            APP_LOOKUP.get(reg_app.key) or list(reg_app.launch_candidates) if reg_app else None
+        )
         if not candidates:
             candidates = [key, key.replace(" ", "")]
         candidates = [c for c in candidates if c]
@@ -407,6 +440,272 @@ class AppsMixin:
         logger.warning(f"❌ Could not find application: '{app_name}'")
         return {"success": False, "message": f"Sorry, I couldn't find '{app_name}' on your system."}
 
+    # ------------------------------------------------------------------
+    # Document-level closing (Word / Excel / PowerPoint)
+    # ------------------------------------------------------------------
+
+    def _document_windows(self, app) -> list:
+        """Top-level document windows of a document-based app, across all of its processes."""
+        if not (self.uia and self.uia.is_available()):
+            return []
+        try:
+            wins = self.uia.get_open_windows() or []
+        except Exception:
+            return []
+        docs = []
+        for w in wins:
+            proc = (w.get("process") or "").lower()
+            hwnd = w.get("hwnd")
+            title = w.get("title") or ""
+            if proc not in app.process_names or not isinstance(hwnd, int):
+                continue
+            if app.title_suffixes and not any(title.lower().endswith(s.lower()) for s in app.title_suffixes):
+                continue  # dialogs, splash and helper windows are not documents
+            docs.append({"hwnd": hwnd, "pid": w.get("pid"), "title": title, "name": document_name_from_title(title, app)})
+        return docs
+
+    @staticmethod
+    def _pid_ctime(pid) -> Optional[float]:
+        try:
+            ct = psutil.Process(int(pid)).create_time()
+            return round(float(ct), 3) if isinstance(ct, (int, float)) else None
+        except Exception:
+            return None
+
+    def _window_pid(self, hwnd) -> Optional[int]:
+        try:
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            return int(pid) if pid else None
+        except Exception:
+            return None
+
+    def _window_exists(self, hwnd) -> bool:
+        try:
+            res = self._user32.IsWindow(hwnd)
+            return bool(res) and res is not None
+        except Exception:
+            return False
+
+    def _find_unsaved_dialog(self, pids: set, exclude_hwnds: set) -> Optional[dict]:
+        """Finds a Save / Don't Save / Cancel prompt owned by one of the bound processes."""
+        if not (self.uia and self.uia.is_available()):
+            return None
+        try:
+            wins = self.uia.get_open_windows() or []
+        except Exception:
+            return None
+        for w in wins:
+            hwnd = w.get("hwnd")
+            if not isinstance(hwnd, int) or hwnd in exclude_hwnds or w.get("pid") not in pids:
+                continue
+            try:
+                names = {
+                    (c.get("name") or "").strip().lower().replace("\u2019", "'")
+                    for c in (self.uia.list_controls(hwnd) or [])
+                }
+            except Exception:
+                continue
+            if "save" in names and ("don't save" in names or "dont save" in names or "don't save " in names):
+                return {"hwnd": hwnd, "pid": w.get("pid"), "title": w.get("title") or ""}
+        return None
+
+    def _click_dialog_choice(self, dialog_hwnd: int, choice: str) -> dict:
+        labels = {
+            "save": ("Save",),
+            "dont_save": ("Don't Save", "Don\u2019t Save", "Don't save", "Dont Save"),
+            "cancel": ("Cancel",),
+        }[choice]
+        last = {"success": False, "message": "Button not found."}
+        for label in labels:
+            try:
+                last = self.uia.click_control(dialog_hwnd, label)
+            except Exception as e:
+                last = {"success": False, "message": str(e)}
+            if isinstance(last, dict) and last.get("success"):
+                return last
+        return last if isinstance(last, dict) else {"success": False, "message": "Could not press the dialog button."}
+
+    def _wait_window_gone(self, hwnd, timeout: float = 2.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not self._window_exists(hwnd):
+                return True
+            time.sleep(0.1)
+        return not self._window_exists(hwnd)
+
+    @staticmethod
+    def _join_names(names: list) -> str:
+        quoted = [f"'{n}'" for n in names]
+        if len(quoted) <= 1:
+            return "".join(quoted)
+        return ", ".join(quoted[:-1]) + " and " + quoted[-1]
+
+    def _documents_report(self, app, closed: list, notes: list) -> str:
+        n = len(closed)
+        label = "document" if n == 1 else "documents"
+        head = f"Closed {n} {app.display} {label}" + (f" ({self._join_names(closed)})." if n else ".")
+        if not n:
+            head = f"I didn't close any {app.display} documents."
+        return " ".join([head] + notes).strip()
+
+    def _close_app_documents(
+        self,
+        app,
+        raw_param: str,
+        doc_filter: str,
+        confirmed: bool,
+        expected_window_handles,
+        expected_process_pids,
+        expected_process_create_times,
+        unsaved_choice: Optional[str],
+        dialog_hwnd: Optional[int],
+        abort_check,
+    ) -> dict:
+        """
+        Closes individual documents of a document-based app. Before approval, the exact document
+        windows are enumerated and bound; after approval only those windows are closed, gracefully,
+        and each disappearance is verified. Unsaved-changes prompts are handed to the user; Word is
+        never force-killed and changes are never discarded without the user's explicit choice.
+        """
+        def _cancelled() -> bool:
+            return abort_check is not None and bool(abort_check())
+
+        bound = tuple(int(h) for h in (expected_window_handles or ()) if isinstance(h, int))
+        if not confirmed or not bound:
+            if not (self.uia and self.uia.is_available()):
+                return {"success": False, "message": f"I can't see {app.display}'s windows right now, so I won't close anything."}
+            docs = self._document_windows(app)
+            if doc_filter:
+                wanted = doc_filter.casefold()
+                docs = [d for d in docs if wanted in d["name"].casefold()]
+            if not docs:
+                open_names = [d["name"] for d in self._document_windows(app)]
+                extra = f" Open documents: {self._join_names(open_names)}." if (doc_filter and open_names) else ""
+                what = f"'{doc_filter}' in {app.display}" if doc_filter else f"open {app.display} documents"
+                return {"success": False, "message": f"I couldn't find any {what}.{extra}"}
+            pids = []
+            for d in docs:
+                if d["pid"] not in pids:
+                    pids.append(d["pid"])
+            ctimes = [self._pid_ctime(p) for p in pids]
+            names = [d["name"] for d in docs]
+            if len(docs) == 1:
+                question = f"Close the {app.display} document {self._join_names(names)}?"
+            else:
+                question = f"Close all {len(docs)} {app.display} documents: {self._join_names(names)}?"
+            return {
+                "success": False,
+                "requires_permission": True,
+                "rule_id": DOCUMENT_CLOSE_RULE,
+                "action_type": "close_app",
+                "target": app.display,
+                "param": raw_param,
+                "expected_window_handles": tuple(d["hwnd"] for d in docs),
+                "expected_process_pids": tuple(pids),
+                "expected_process_create_times": tuple(ctimes),
+                "document_names": tuple(names),
+                "message": question,
+            }
+
+        # ---- Approved: close exactly the bound document windows ----
+        bound_pids = {int(p) for p in (expected_process_pids or ()) if isinstance(p, int)}
+        ctime_map = {}
+        for p, ct in zip(expected_process_pids or (), expected_process_create_times or ()):
+            if isinstance(p, int) and isinstance(ct, (int, float)):
+                ctime_map[int(p)] = float(ct)
+        names_by_hwnd = {d["hwnd"]: d["name"] for d in self._document_windows(app)}
+
+        def _identity_ok(hwnd) -> bool:
+            pid = self._window_pid(hwnd)
+            if pid is None or pid not in bound_pids:
+                return False
+            if pid in ctime_map:
+                live = self._pid_ctime(pid)
+                if live is None or abs(live - ctime_map[pid]) > 0.5:
+                    return False
+            return True
+
+        closed, notes = [], []
+        queue = list(bound)
+
+        if unsaved_choice is not None:
+            if unsaved_choice not in ("save", "dont_save", "cancel"):
+                return {"success": False, "message": "I didn't understand whether to save, not save, or cancel."}
+            if not isinstance(dialog_hwnd, int) or not self._window_exists(dialog_hwnd) or self._window_pid(dialog_hwnd) not in bound_pids:
+                return {"success": False, "message": f"The {app.display} save prompt is no longer open, so I did nothing."}
+            doc_hwnd = queue.pop(0) if queue else None
+            doc_name = names_by_hwnd.get(doc_hwnd, "the document")
+            click = self._click_dialog_choice(dialog_hwnd, unsaved_choice)
+            if not click.get("success"):
+                return {"success": False, "message": f"I couldn't press that button in {app.display}'s prompt: {click.get('message', '')}".strip()}
+            if unsaved_choice == "cancel":
+                left = [names_by_hwnd.get(h, "a document") for h in queue]
+                rest = f" and left {self._join_names(left)} open too" if left else ""
+                return {
+                    "success": True, "verified": True, "closed_documents": [], "cancelled": True,
+                    "message": f"Okay, I kept '{doc_name}' open{rest}. Nothing else was closed.",
+                }
+            if doc_hwnd is not None and self._wait_window_gone(doc_hwnd):
+                closed.append(doc_name)
+            elif doc_hwnd is not None:
+                if unsaved_choice == "save":
+                    notes.append(f"{app.display} is asking where to save '{doc_name}'; please finish saving it there.")
+                else:
+                    notes.append(f"'{doc_name}' is still open.")
+                return {"success": False, "verified": False, "closed_documents": closed,
+                        "message": self._documents_report(app, closed, notes)}
+
+        for idx, hwnd in enumerate(list(queue)):
+            if _cancelled():
+                left = [names_by_hwnd.get(h, "a document") for h in queue[idx:]]
+                notes.append(f"Stopped before closing {self._join_names(left)}.")
+                return {"success": False, "aborted": True, "closed_documents": closed,
+                        "message": self._documents_report(app, closed, notes)}
+            name = names_by_hwnd.get(hwnd, "a document")
+            if not self._window_exists(hwnd):
+                notes.append(f"'{name}' was already closed.")
+                continue
+            if not _identity_ok(hwnd):
+                notes.append(f"I skipped '{name}' because its window changed since you approved.")
+                continue
+            try:
+                self.uia.close_window(hwnd)
+            except Exception:
+                pass
+            if self._wait_window_gone(hwnd):
+                closed.append(name)
+                continue
+            dialog = self._find_unsaved_dialog(bound_pids, set(bound))
+            if dialog is not None:
+                remaining = tuple([hwnd] + queue[idx + 1:])
+                prefix = self._documents_report(app, closed, notes) + " " if closed or notes else ""
+                pids = sorted(bound_pids)
+                return {
+                    "success": False,
+                    "requires_permission": True,
+                    "rule_id": UNSAVED_CHANGES_RULE,
+                    "action_type": "close_app",
+                    "target": app.display,
+                    "param": raw_param,
+                    "expected_window_handles": remaining,
+                    "expected_process_pids": tuple(pids),
+                    "expected_process_create_times": tuple(ctime_map.get(p) for p in pids),
+                    "dialog_hwnd": dialog["hwnd"],
+                    "closed_documents": closed,
+                    "message": (
+                        f"{prefix}'{name}' has unsaved changes. Should I save it, not save it, or cancel?"
+                    ).strip(),
+                }
+            notes.append(f"'{name}' didn't close.")
+
+        all_done = len(closed) == len(bound) or not [n for n in notes if "didn't close" in n or "skipped" in n]
+        return {
+            "success": bool(all_done),
+            "verified": bool(all_done),
+            "closed_documents": closed,
+            "message": self._documents_report(app, closed, notes),
+        }
+
     @action(
         name="close_app",
         aliases=["close_application", "close", "quit_app", "kill_app"],
@@ -428,6 +727,8 @@ class AppsMixin:
         expected_process_create_times=None,
         expected_window_handles=None,
         abort_check=None,
+        unsaved_choice=None,
+        dialog_hwnd=None,
     ) -> dict:
         """
         Safely closes a running application or active window:
@@ -456,6 +757,7 @@ class AppsMixin:
         raw_param = (param or "").strip()
         selected_pid = None
         allow_all = False
+        doc_filter = ""
         if "|" in raw_param:
             parts_p = [x.strip() for x in raw_param.split("|")]
             app_name = parts_p[0]
@@ -466,10 +768,26 @@ class AppsMixin:
                 elif mod_p.lower() in ("force", "kill"):
                     # Never derive force authorization from action text; force needs its own bound approval.
                     logger.info("🛡️ Ignored 'force' modifier in close_app text; force requires a separate approval.")
-                elif mod_p.lower() in ("all", "all_instances"):
+                elif mod_p.lower() in ("all", "all_instances", "all documents", "all of them", "everything"):
                     allow_all = True
+                elif mod_p:
+                    doc_filter = mod_p
         else:
             app_name = raw_param
+        doc_app = resolve_app(app_name)
+        if doc_app is not None and doc_app.document_based:
+            return self._close_app_documents(
+                doc_app,
+                raw_param,
+                doc_filter if not allow_all else "",
+                confirmed,
+                expected_window_handles,
+                expected_process_pids,
+                expected_process_create_times,
+                unsaved_choice,
+                dialog_hwnd,
+                abort_check,
+            )
         clean_name = app_name.lower().replace(".exe", "").strip()
 
         if not clean_name or clean_name in ("window", "this", "active", "current", "this window"):
@@ -502,28 +820,15 @@ class AppsMixin:
                 res["verified"] = True
             return res
 
-        proc_aliases = {
-            "antigravity": ["antigravity.exe", "antigravity ide.exe"],
-            "anti-gravity": ["antigravity.exe", "antigravity ide.exe"],
-            "whatsapp": ["whatsapp.exe", "whatsapp.root.exe"],
-            "chrome": ["chrome.exe"],
-            "edge": ["msedge.exe"],
-            "notepad": ["notepad.exe"],
-            "notepad++": ["notepad++.exe"],
-            "calc": ["calculatorapp.exe", "calc.exe"],
-            "calculator": ["calculatorapp.exe", "calc.exe"],
-            "vscode": ["code.exe"],
-            "vs code": ["code.exe"],
-            "spotify": ["spotify.exe"],
-            "terminal": ["windowsterminal.exe", "wt.exe"],
-        }
-        exact_targets = set()
-        if clean_name in proc_aliases:
-            exact_targets.update(t.lower() for t in proc_aliases[clean_name])
-        else:
-            raw_base = os.path.basename((app_name or "").strip().lower())
-            if raw_base:
-                exact_targets.add(raw_base if raw_base.endswith(".exe") else f"{raw_base}.exe")
+        exact_targets = set(process_names_for(app_name))
+        for cand in APP_LOOKUP.get(clean_name) or []:
+            base = os.path.basename((cand or "").strip().lower())
+            if base and not base.endswith(":"):
+                exact_targets.add(base if base.endswith(".exe") else f"{base}.exe")
+        # Never close the Windows shell (taskbar/desktop) through close_app
+        exact_targets -= _NEVER_CLOSE_PROCESSES
+        if not exact_targets:
+            return {"success": False, "message": f"I won't close '{app_name}' because it is part of Windows itself."}
 
         bound_pid_set = set(int(p) for p in expected_process_pids) if expected_process_pids else set()
         bound_ctime_map = {}
@@ -740,13 +1045,88 @@ class AppsMixin:
         }
 
     @action(
+        name="spotify_play",
+        aliases=["play_spotify", "spotify_search", "spotify"],
+        risk="medium",
+        read_only=False,
+        taint_sensitive=True,
+        open_world=True,
+        confirm_verbs=("play",),
+        description=(
+            "Searches the Spotify desktop app for a song, artist, album or playlist and plays the top result. "
+            "Use this (not play_youtube) whenever the user mentions Spotify."
+        ),
+        param_description="What to play, e.g. 'Alphas' or 'Alphas by <artist>'",
+    )
+    def spotify_play(self, query: str, abort_check=None) -> dict:
+        """Opens Spotify's own search for the query, presses the top result's Play button, and verifies playback."""
+        q = re.sub(r"\s+on\s+spotify\s*$", "", (query or "").strip(), flags=re.IGNORECASE).strip()
+        if not q:
+            return {"success": False, "message": "Tell me what to play on Spotify."}
+        if abort_check and abort_check():
+            return {"success": False, "aborted": True, "message": "Cancelled before opening Spotify."}
+        try:
+            os.startfile(f"spotify:search:{urllib.parse.quote(q)}")
+        except OSError as e:
+            return {"success": False, "message": f"I couldn't open Spotify's search ({e}). Is the Spotify app installed?"}
+
+        ident = None
+        for _ in range(SPOTIFY_WAIT_POLLS):
+            ident = self._foreground_launch_identity("spotify", attempts=1)
+            if ident:
+                break
+            self._bring_window_to_foreground("Spotify")
+            time.sleep(0.4)
+        if not ident:
+            return {"success": False, "searched": True,
+                    "message": f"I opened Spotify's search for '{q}', but Spotify didn't come to the front, so I didn't press play."}
+        if not (self.uia and self.uia.is_available()):
+            return {"success": False, "searched": True,
+                    "message": f"Spotify is showing results for '{q}', but I can't see its buttons right now. Press play on the top result."}
+
+        words = [w for w in re.findall(r"\w+", q.casefold()) if len(w) > 1]
+        play_name = None
+        for _ in range(SPOTIFY_WAIT_POLLS):
+            if abort_check and abort_check():
+                return {"success": False, "aborted": True, "message": "Cancelled before pressing play."}
+            try:
+                controls = self.uia.list_controls(ident["hwnd"], max_items=300) or []
+            except Exception:
+                controls = []
+            play_name = _pick_spotify_play_button(controls, words)
+            if play_name:
+                break
+            time.sleep(0.5)
+        if not play_name:
+            return {"success": False, "searched": True,
+                    "message": f"Spotify is showing results for '{q}', but I couldn't find a Play button for it. Press play on the top result."}
+
+        click = self.uia.click_control(ident["hwnd"], play_name)
+        if not isinstance(click, dict) or not click.get("success"):
+            return {"success": False, "searched": True,
+                    "message": f"I found '{play_name}' in Spotify but couldn't press it."}
+        now_playing = ""
+        for _ in range(SPOTIFY_WAIT_POLLS):
+            fg = self.get_foreground_window_info()
+            title = (fg.get("active_title") or "") if isinstance(fg, dict) else ""
+            if title and not title.lower().startswith("spotify"):
+                now_playing = title  # Spotify's window title becomes "Song - Artist" while playing
+                break
+            time.sleep(0.4)
+        if now_playing:
+            return {"success": True, "verified": True, "now_playing": now_playing,
+                    "message": f"Playing {now_playing} on Spotify."}
+        return {"success": True, "verified": False,
+                "message": f"I pressed play on '{q}' in Spotify, but I couldn't confirm it started playing."}
+
+    @action(
         name="play_youtube",
         aliases=["youtube", "play_video", "play_stream", "play_song", "play_music"],
         risk="medium",
         read_only=False,
         taint_sensitive=True,
         open_world=True,
-        description="Searches YouTube and opens the top video in the default or requested browser.",
+        description="Searches YouTube and opens the top video in the default or requested browser. Never use it when the user asks for Spotify.",
         param_description="Song, video query, optionally with 'on Chrome/Brave/Edge'",
     )
     def play_youtube(self, query: str) -> dict:

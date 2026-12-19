@@ -84,6 +84,23 @@ class PrivacyConfig(BaseModel):
     permission_ttl_seconds: int = Field(default=45, ge=10, le=300)
 
 
+class TasksConfig(BaseModel):
+    """Background task engine (multi-step goals)."""
+    enabled: bool = True
+    # Planner model for tasks; empty = same as llm.model. A stronger model plans better.
+    model: str = ""
+    temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+    # Document intelligence mode:
+    #   local  = Local Only: nothing leaves the computer
+    #   hybrid = local first; only uncertain, non-sensitive documents go to Gemini, after the user consents (default)
+    #   gemini = Gemini judges every candidate (still with consent, minimal redacted excerpts)
+    document_judge: str = "hybrid"
+    judge_model: str = ""  # local Ollama model (default llm.fallback_model)
+    cloud_judge_model: str = ""  # Gemini model (default tasks.model, then llm.model)
+    cloud_allow_sensitive: bool = False  # documents that look sensitive (IDs, bank, medical...) stay local
+    use_embeddings: bool = True
+
+
 class TanviConfig(BaseModel):
     user_name: str = ""
     multitasking_shield: bool = True
@@ -98,6 +115,7 @@ class TanviConfig(BaseModel):
     internet: InternetConfig = Field(default_factory=InternetConfig)
     local_vision: LocalVisionConfig = Field(default_factory=LocalVisionConfig)
     privacy: PrivacyConfig = Field(default_factory=PrivacyConfig)
+    tasks: TasksConfig = Field(default_factory=TasksConfig)
 
 
 def load_config(config_path: Optional[str] = None) -> TanviConfig:

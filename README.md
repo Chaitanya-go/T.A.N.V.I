@@ -24,6 +24,13 @@ T.A.N.V.I. is a Windows-first, voice-driven desktop AI assistant built in Python
   * **Dry-Run Preview Mode & Double-`Esc` Panic Switch:** Say `"Enable dry run"` to preview actions/highlights without side effects, or double-tap `Esc` anytime to abort mid-stream and release stuck modifier keys.
 * **Semantic Long-Term Memory (`src/tanvi/knowledge/memory.py`):**
   * Local `sqlite-vec` + `FastEmbed` (`BAAI/bge-small-en-v1.5`) vector storage with automatic contradiction replacement and `forget_memory` support.
+* **Background Task Engine (`src/tanvi/tasks/`):** one spoken goal becomes a planned, approved and verified multi-step task.
+  * The assistant hands multi-step goals to `start_task`. A planner model then works through general tools until `finish_task`: `find_files`, `scan_documents`, `classify_documents`, `extract_information`, `compute`, `move_files`, `copy_files`, `rename_files`, `undo_operation`, `ask_user`, plus every desktop action through ActionGate.
+  * Nothing is task-specific: the planner derives classification criteria and extraction fields from the user's words (resumes, papers on a topic, receipts and totals, exam deadlines…).
+  * **Every file accounted for:** each eligible document ends as read, empty, unreadable (with the reason) or skipped (with the reason). A summary that claims "all" while coverage was incomplete is rejected.
+  * **Task-scoped approvals:** one approval to read a folder for this task; one approval for the exact list of files to move or rename. Files are identity-checked, never overwritten, verified on disk, journaled and undoable.
+  * **Keeps working while you talk:** ask "how much is done?", say pause / continue / cancel, "also include Documents", "what did you find?" or "undo".
+  * Measure it with `python scripts/task_benchmark.py --mode local|hybrid|gemini|signals`, which uses a synthetic 90-document corpus with ground truth.
 
 ---
 
@@ -33,6 +40,15 @@ By default, T.A.N.V.I. uses a hybrid cloud + local architecture for speed on CPU
 * **Speech-to-Text (`src/tanvi/voice/stt.py`):** Captured mic audio is sent to **Groq Whisper** unless offline/missing key, in which case local `faster-whisper` runs on-device.
 * **Reasoning & Screen Vision (`src/tanvi/agent/llm.py`, `src/tanvi/perception/vision.py`):** Prompts, retrieved memory snippets, extracted file text, and explicit screen captures are sent to **Google Gemini** when `llm.provider: "gemini"` (or kept 100% local when set to `llm.provider: "ollama"`). Screen capture is triggered only on explicit screen queries or `capture_screen`.
 * **Text-to-Speech (`src/tanvi/voice/tts.py`):** Spoken replies are synthesized by **Microsoft Edge-TTS** (or optional Google Cloud TTS).
+* **Tasks over your documents (`src/tanvi/tasks/`):** Reading and OCR always run on this computer. Extracted text and decisions are cached in `data/tasks/`. How documents are judged depends on `tasks.document_judge`:
+  * `local` (Local Only): the local Ollama model and keyword signals. No document text leaves the computer.
+  * `hybrid` (default): local first. Only documents the local side is unsure about can go to Gemini, and only after TANVI asks you and you say yes (once per task). It sends short excerpts: the opening plus the lines carrying evidence, with emails, phone numbers, ID/PAN/Aadhaar/card/account numbers, UPI IDs and links removed. File names are not sent.
+  * `gemini`: Gemini judges every candidate, still with consent and the same minimal, redacted excerpts.
+
+  Under every mode:
+  * Documents that look sensitive (ID cards, bank or card details, passwords, medical, salary or tax records) never go to Gemini unless `tasks.cloud_allow_sensitive: true`.
+  * The task planner (a cloud model when `llm.provider` is `gemini`) gets file names, counts and redacted reasons. It never gets sensitive documents' contents or values; totals are computed locally.
+  * If a model is offline, TANVI keeps going and marks the affected documents "needs review" instead of guessing.
 * **Local Persistence (`data/`):** Vector memories (`data/memory.db`), rotating diagnostics (`data/logs/tanvi.log`), and conversation logs (`data/chat_history.jsonl`) are stored locally. Conversation logging and retention days are configurable in `settings.yaml` under `privacy.persist_chat_history` and `privacy.chat_history_retention_days`.
 
 ---
@@ -63,6 +79,11 @@ src/tanvi/
   voice/                    stt.py tts.py hotkey.py wake_word.py audio.py
   perception/               vision.py local_vision.py uia.py
   knowledge/                memory.py internet.py
+  tasks/                    Background task engine: engine.py manager.py tools.py state.py (loop, routing, tools)
+                            scanner.py extract.py doc_index.py scope.py (read every document, account for each)
+                            analyst.py (criteria-driven classify / extract; local / hybrid / gemini modes; cache)
+                            privacy.py (sensitivity detection, redaction, minimal excerpts) fileops.py (verified, undoable file ops)
+                            benchmark.py (synthetic corpus + scoring; scripts/task_benchmark.py runs it)
   ui/                       hud.py
   utils/                    config.py logger.py
 tests/                      pytest suites (`-m "not live"` runs offline in CI)

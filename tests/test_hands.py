@@ -279,11 +279,24 @@ class TestHandsModule(unittest.TestCase):
         self.hands.open_application = lambda app: {"success": True, "message": f"Opened {app}"}
         self.hands._bring_window_to_foreground = lambda name: 1234
         self.hands.get_active_window = lambda: {"active_hwnd": 1234, "active_title": "WhatsApp", "active_process": "WhatsApp.exe"}
+        orig_inspect = self.hands._inspect_whatsapp_chat_box
         try:
+            # Success is only reported when the open chat is verified to be the requested one
+            self.hands._inspect_whatsapp_chat_box = lambda: (
+                {"name": "Type a message to Jordan Smith", "center": (900, 900)}, "Jordan Smith", object(),
+            )
             res = self.hands.execute_action("whatsapp_open: Jordan Smith")
             self.assertTrue(res["success"])
+            self.assertTrue(res["verified"])
             self.assertIn("Jordan Smith", res["message"])
+
+            # Unverifiable chat: honest failure instead of claiming the chat opened
+            self.hands._inspect_whatsapp_chat_box = lambda: (None, "", None)
+            res_unverified = self.hands.execute_action("whatsapp_open: Jordan Smith")
+            self.assertFalse(res_unverified["success"])
+            self.assertFalse(res_unverified["verified"])
         finally:
+            self.hands._inspect_whatsapp_chat_box = orig_inspect
             self.hands.open_application = orig_open
             self.hands._bring_window_to_foreground = orig_fg
             self.hands.get_active_window = orig_win

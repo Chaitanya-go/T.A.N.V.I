@@ -65,6 +65,9 @@ class DesktopController(
         expected_process_pids=None,
         expected_process_create_times=None,
         expected_window_handles=None,
+        resume_verified_chat=None,
+        unsaved_choice=None,
+        dialog_hwnd=None,
     ) -> dict:
         """
         Routes an ActionCall or legacy '<ACTION>type: parameter</ACTION>' string
@@ -115,6 +118,12 @@ class DesktopController(
             kwargs["expected_process_create_times"] = expected_process_create_times
         if "expected_window_handles" in sig.parameters and expected_window_handles is not None:
             kwargs["expected_window_handles"] = expected_window_handles
+        if "resume_verified_chat" in sig.parameters and resume_verified_chat is not None:
+            kwargs["resume_verified_chat"] = resume_verified_chat
+        if "unsaved_choice" in sig.parameters and unsaved_choice is not None:
+            kwargs["unsaved_choice"] = unsaved_choice
+        if "dialog_hwnd" in sig.parameters and dialog_hwnd is not None:
+            kwargs["dialog_hwnd"] = dialog_hwnd
 
         if spec.param_name == "":
             return handler(**kwargs)

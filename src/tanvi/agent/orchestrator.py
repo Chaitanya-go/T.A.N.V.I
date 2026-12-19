@@ -40,6 +40,11 @@ from tanvi.safety.gate import ActionGate
 from tanvi.safety.judge import SafetyJudge
 from tanvi.safety.policy import normalize_hotkey
 from tanvi.safety.verdict import Decision, TurnContext, Verdict
+from tanvi.tasks.analyst import ClassificationCache, DocumentAnalyst, LocalEmbedder, gemini_judge, normalize_mode, ollama_judge
+from tanvi.tasks.doc_index import DocumentIndex
+from tanvi.tasks.engine import TASK_SYSTEM_PROMPT
+from tanvi.tasks.manager import TaskManager
+from tanvi.tasks.scanner import DocumentScanner
 from tanvi.ui.hud import TanviHUD
 from tanvi.utils.config import load_config
 from tanvi.utils.logger import get_logger, show_transcript
@@ -48,6 +53,36 @@ from tanvi.voice.stt import SpeechToText
 from tanvi.voice.tts import TextToSpeech
 
 logger = get_logger("Orchestrator")
+
+
+MAX_CONTINUATION_ROUNDS = 4
+_MULTI_STEP_RE = re.compile(r"\b(?:and|then|after that|afterwards|also|and then)\b|,", re.IGNORECASE)
+# Actions that finish a request on their own (their result is the answer), never auto-continued
+_TERMINAL_ACTIONS = frozenset({
+    "play_youtube", "spotify_play", "draft_email", "create_word_report", "whatsapp_draft",
+    "close_app", "delete_file", "write_file", "timer", "cancel_timer", "volume", "media", "desktop",
+})
+
+
+def _needs_more_steps(user_text: str, actions) -> bool:
+    """True when a multi-step request may still have work left after the actions just performed."""
+    if not _MULTI_STEP_RE.search(user_text or ""):
+        return False
+    names = {getattr(a, "name", "") for a in actions}
+    return not (names & _TERMINAL_ACTIONS)
+
+
+def continuation_prompt(user_text: str, done_actions, result_note: str) -> str:
+    done = "; ".join(done_actions)
+    note = f" Result: {result_note}" if result_note else ""
+    return (
+        f"System Note: Done so far: {done}.{note}\n"
+        f"The user's full request was: '{user_text}'.\n"
+        "If any part of that request is not finished yet, perform the NEXT step now with a tool call "
+        "(look at the screen first if you need to find something on it; prefer a dedicated tool such as "
+        "spotify_play when one fits). Do not repeat steps that are already done. If everything is done, "
+        "reply with one short sentence and call no tools."
+    )
 
 
 class TanviOrchestrator:
@@ -154,7 +189,72 @@ class TanviOrchestrator:
         self.action_gate.hands = self.hands
         self.action_runner = self._get_runner()
 
+        # 9. Background task engine (multi-step goals)
+        self.task_manager = self._build_task_manager() if self.config.tasks.enabled else None
+
         logger.info("All systems online and ready.")
+
+    # ------------------------------------------------------------------
+    # Background Task Engine wiring
+    # ------------------------------------------------------------------
+
+    def _build_task_manager(self) -> TaskManager:
+        try:
+            scanner = DocumentScanner(index=DocumentIndex())
+        except Exception as e:
+            logger.warning(f"Document cache unavailable ({type(e).__name__}); scanning without it.")
+            scanner = DocumentScanner()
+        return TaskManager(
+            llm_factory=self._make_task_llm,
+            notify=self._task_notify,
+            analyst_factory=self._make_task_analyst,
+            scanner=scanner,
+            run_desktop=self._task_run_desktop,
+        )
+
+    def _make_task_llm(self) -> LLMClient:
+        c = self.config
+        return LLMClient(
+            model_name=c.tasks.model or c.llm.model,
+            system_prompt=TASK_SYSTEM_PROMPT,
+            options={"temperature": c.tasks.temperature, "num_ctx": c.llm.num_ctx, "num_predict": max(2048, c.llm.num_predict)},
+            provider=c.llm.provider,
+            api_key=c.llm.api_key,
+            fallback_model=c.llm.fallback_model,
+            persist_chat_history=False,
+        )
+
+    def _make_task_analyst(self) -> DocumentAnalyst:
+        t, c = self.config.tasks, self.config
+        mode = normalize_mode(t.document_judge)
+        local = ollama_judge(model=t.judge_model or c.llm.fallback_model, host=c.local_vision.host) if mode != "gemini" else None
+        cloud = None
+        if mode in ("hybrid", "gemini") and c.llm.api_key and c.llm.provider == "gemini":
+            cloud = gemini_judge(c.llm.api_key, t.cloud_judge_model or t.model or c.llm.model)
+        try:
+            cache = ClassificationCache()
+        except Exception as e:
+            logger.warning(f"Classification cache unavailable ({type(e).__name__}).")
+            cache = None
+        return DocumentAnalyst(
+            judge=local, cloud_judge=cloud, mode=mode, cache=cache,
+            embedder=LocalEmbedder() if t.use_embeddings else None,
+            allow_sensitive_cloud=bool(t.cloud_allow_sensitive),
+        )
+
+    def _task_notify(self, text: str):
+        if not text or not text.strip():
+            return
+        tts = getattr(self, "tts", None)
+        if tts is not None:
+            tts.speak(text)
+        else:
+            show_transcript("TANVI", text)
+
+    def _task_run_desktop(self, call: ActionCall, state) -> StepResult:
+        return self._get_runner().run(
+            [call], state.goal, None, 1, tainted=bool(state.tainted), external_tainted=bool(state.tainted)
+        )
 
     # ------------------------------------------------------------------
     # Tool Schemas, Panic, Runtime Commands & Permission Gate
@@ -348,6 +448,7 @@ class TanviOrchestrator:
             ttl_seconds=float(getattr(self, "permission_ttl_seconds", 45.0)),
             speak_fn=speak_fn,
             default_say=lambda msg: (self.tts.speak(msg), self.tts.wait_until_finished()),
+            result_sink=tm.deliver_desktop_result if (tm := getattr(self, "task_manager", None)) and tm.owns_store_approval() else None,
         )
 
     def _resume_remaining_actions(
@@ -431,12 +532,31 @@ class TanviOrchestrator:
             i += 1
         self.llm.history = cleaned
 
+    def _active_whatsapp_chat(self) -> Optional[dict]:
+        probe = getattr(getattr(self, "hands", None), "_wa_active_chat_fresh", None)
+        try:
+            chat = probe() if callable(probe) else None
+        except Exception:
+            chat = None
+        return chat if isinstance(chat, dict) and isinstance(chat.get("recipient"), str) else None
+
     def _build_system_context(self, cached_memory: str = ""):
         now = datetime.datetime.now()
         system_bg = f"Current System Time: {now.strftime('%I:%M %p')} | Date: {now.strftime('%A, %B %d, %Y')}"
         full_system_context = f"{self.llm.system_prompt}\n\n[SYSTEM BACKGROUND]\n{system_bg}"
         if cached_memory:
             full_system_context += f"\n\n[RELEVANT USER MEMORIES]\n{cached_memory}"
+        active_chat = self._active_whatsapp_chat()
+        if active_chat:
+            full_system_context += (
+                "\n\n[ACTIVE WHATSAPP CHAT]\n"
+                f"The user's verified WhatsApp chat with '{active_chat['recipient']}' is open. If they ask to draft, "
+                "write or send a message without naming someone else, call whatsapp_draft with 'current | <message>' "
+                "instead of searching again."
+            )
+        tm = getattr(self, "task_manager", None)
+        if tm is not None:
+            full_system_context += "\n\n" + tm.context_section()
         if self.llm.history and self.llm.history[0]["role"] == "system":
             self.llm.history[0]["content"] = full_system_context
 
@@ -633,6 +753,14 @@ class TanviOrchestrator:
             if panic_monitor:
                 panic_monitor.clear()
 
+            tm = getattr(self, "task_manager", None)
+            if tm is not None:
+                task_reply = tm.route(effective_user_text)
+                if task_reply is not None:
+                    if task_reply and on_sentence:
+                        on_sentence(task_reply)
+                    return {"status": "complete", "speech": task_reply, "steps": 0, "actions": [], "interrupted": False}
+
             if self._execute_pending_permission(effective_user_text, speak_fn=on_sentence):
                 pending_obj = self._approval_store().peek()
                 if pending_obj is not None:
@@ -691,6 +819,8 @@ class TanviOrchestrator:
                 if op and op not in turn_skipped_dry_ops:
                     turn_skipped_dry_ops.append(op)
 
+        previous_action_sets: List[tuple] = []
+        continuation_rounds = 0
         while step_count < max_steps:
             if panic_monitor and panic_monitor.abort_event.is_set():
                 if hud:
@@ -749,6 +879,22 @@ class TanviOrchestrator:
                 _note_dry_skip(("speech speed change",))
             if mem_skipped_dry_run:
                 _note_dry_skip(("memory update",))
+
+            if reply.task_goal or reply.task_commands:
+                # Multi-step goal handed to the background task engine; it reports back by voice.
+                tm = getattr(self, "task_manager", None)
+                if tm is None:
+                    task_msgs = ["The task engine is turned off in settings, so I can't run that as a task."]
+                else:
+                    task_msgs = [tm.control(cmd, detail) for cmd, detail in reply.task_commands]
+                    if reply.task_goal:
+                        task_msgs.append(tm.start_task(reply.task_goal))
+                final_speech = " ".join(m for m in task_msgs if m).strip()
+                factual_answer = final_speech
+                if on_sentence and final_speech:
+                    on_sentence(final_speech)
+                turn_status = "complete"
+                break
 
             action_obs = ""
             search_obs = ""
@@ -813,6 +959,26 @@ class TanviOrchestrator:
                 else:
                     done_outcome = outcome
                     action_obs = outcome.verified_speech or "Action completed."
+                    action_set = tuple(a.as_legacy_string() for a in action_matches)
+                    repeated = action_set in previous_action_sets
+                    previous_action_sets.append(action_set)
+                    if (
+                        not repeated
+                        and step_count < max_steps
+                        and continuation_rounds < MAX_CONTINUATION_ROUNDS
+                        and _needs_more_steps(effective_user_text, action_matches)
+                    ):
+                        # Multi-step request (e.g. "open Spotify and play Alphas"): report what was done
+                        # and let the model take the next step instead of ending the turn after step one.
+                        continuation_rounds += 1
+                        speech.flush()
+                        needs_continue = True
+                        done_outcome = None
+                        action_obs = continuation_prompt(
+                            effective_user_text,
+                            [a.as_legacy_string() for a in action_matches],
+                            outcome.verified_speech or "",
+                        )
 
             if search_query:
                 logger.info(f"🔍 AI initiated web search (len={len(search_query)}).")
@@ -1034,6 +1200,35 @@ class TanviOrchestrator:
             return None
         return self._capture_push_to_talk_speech(combo_name, hud)
 
+    def _resolve_uncertain_speech(self, user_text: str) -> Optional[str]:
+        """
+        If speech recognition was uncertain, asks "Did you say ...?" instead of acting on it.
+        Returns the text to act on now, or None when TANVI asked a clarification question.
+        """
+        pending = getattr(self, "_pending_uncertain_speech", None)
+        self._pending_uncertain_speech = None
+        uncertain = getattr(getattr(self, "stt", None), "last_transcript_uncertain", False) is True
+        if pending and time.monotonic() < pending[1]:
+            if uncertain:
+                self._pending_uncertain_speech = pending
+                self.tts.speak(f'Sorry, I still didn\'t catch that. Did you say: "{pending[0]}"?')
+                return None
+            verdict = classify_confirmation(user_text)
+            if verdict == "affirmative":
+                return pending[0]
+            if verdict == "negative":
+                self.tts.speak("Okay, please say it again.")
+                return None
+            return user_text  # a fresh request replaces the unclear one
+        if uncertain:
+            self._pending_uncertain_speech = (user_text, time.monotonic() + 30.0)
+            self.tts.speak(f'I\'m not sure I heard that right. Did you say: "{user_text}"?')
+            return None
+        active_chat = self._active_whatsapp_chat()
+        if active_chat and hasattr(self.stt, "add_context_terms"):
+            self.stt.add_context_terms([active_chat["recipient"]])
+        return user_text
+
     def _capture_barge_in_prompt(self) -> Optional[str]:
         """Interrupts active TTS, captures push-to-talk speech, and returns a follow-up prompt (None to stop loop)."""
         int_data = self.tts.interrupt()
@@ -1083,6 +1278,10 @@ class TanviOrchestrator:
                 logger.info(f"User turn received (len={len(user_text.strip())}).")
                 show_transcript("You", user_text)
                 self.tts.reset_turn_tracking()
+                resolved_text = self._resolve_uncertain_speech(user_text)
+                if resolved_text is None:
+                    continue
+                user_text = resolved_text
 
                 def _emit_sentence(sent: str):
                     if not sent or not sent.strip():

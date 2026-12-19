@@ -22,7 +22,7 @@ from tanvi.agent.action_runner import (
     is_dry_run_active,
 )
 from tanvi.agent.approvals import ApprovalStore, PendingApproval
-from tanvi.agent.permissions import classify_confirmation
+from tanvi.agent.permissions import classify_confirmation, classify_unsaved_choice, document_close_context
 from tanvi.safety.gate import ActionGate
 from tanvi.safety.policy import is_protected_path
 from tanvi.safety.verdict import TurnContext
@@ -42,6 +42,7 @@ def execute_approved_through_gate(
     store: ApprovalStore,
     panic_monitor: Any = None,
     source_approval: Optional[PendingApproval] = None,
+    user_choice: Optional[str] = None,
 ) -> dict:
     """Issues a single-use ExecutionAuthorization and dispatches via ActionGate.execute()."""
     if gate is None:
@@ -83,6 +84,7 @@ def execute_approved_through_gate(
             ctx=ctx,
             now_fn=time.monotonic,
             abort_check=_abort_check,
+            user_choice=user_choice,
         )
     except Exception as e:
         logger.error(f"🛡️ ActionGate.execute error ({type(e).__name__}) for action={call.name}, id={call.tool_call_id or 'none'}")
@@ -146,24 +148,46 @@ def handle_reply(
     ttl_seconds: float,
     speak_fn: Optional[Callable[[str], None]] = None,
     default_say: Optional[Callable[[str], None]] = None,
+    result_sink: Optional[Callable[[Optional[dict]], None]] = None,
 ) -> bool:
     """
     Atomically takes the active PendingApproval from ApprovalStore, classifies the user's reply,
     and on explicit confirmation dispatches through ActionGate.execute().
+    `result_sink` (used by background tasks) receives the execution result, or None when the
+    approval was declined, expired, cleared or could not run.
     """
     approval, taken_gen = store.take_with_generation()
     if approval is None:
         return False
 
     say = speak_fn or default_say or (lambda _msg: None)
+    sink = result_sink or (lambda _res: None)
 
     if approval.expired(time.monotonic()):
         store.clear("expired", expected_generation=taken_gen)
         logger.info(f"⏱️ Pending approval expired after {approval.ttl_seconds:.0f}s; cleared.")
+        sink(None)
         return False
 
     pending_action_type = approval.raw_action_type if isinstance(approval.raw_action_type, str) else ""
-    resp_type = classify_confirmation(user_text, pending_action_type=pending_action_type)
+    user_choice = None
+    if approval.rule_id == "close_app.unsaved_changes":
+        # A three-way decision (save / don't save / cancel), not a yes/no; unclear replies change nothing.
+        user_choice = classify_unsaved_choice(user_text)
+        resp_type = "affirmative" if user_choice else None
+    else:
+        doc_ctx = (
+            document_close_context(approval.target, len(approval.expected_window_handles))
+            if approval.rule_id == "close_app.documents"
+            else {}
+        )
+        resp_type = classify_confirmation(
+            user_text,
+            pending_action_type=pending_action_type,
+            pending_rule_id=approval.rule_id or "",
+            context_words=doc_ctx.get("context_words", frozenset()),
+            plural_scope=doc_ctx.get("plural_scope"),
+        )
 
     if resp_type == "affirmative":
         user_goal = approval.user_goal
@@ -196,6 +220,7 @@ def handle_reply(
                 send_call, approval, send_ctx, taken_gen,
                 gate=gate, hands=hands, store=store, panic_monitor=panic_monitor,
             )
+            sink(res)
             if res.get("dry_run_block"):
                 if hud:
                     hud.set_state("dry_run", "send_message")
@@ -233,6 +258,7 @@ def handle_reply(
                 f"action_type_type={type(raw_act_type).__name__}, param_type={type(raw_param).__name__}, decision=rejected_malformed"
             )
             say("I couldn't execute that action because it isn't a valid registered command.")
+            sink(None)
             return True
         act_type = raw_act_type.lower()
 
@@ -251,6 +277,7 @@ def handle_reply(
                 f"action={act_type}, call_name={call_name}, id={call_id}, decision=rejected_mismatch"
             )
             say("I couldn't execute that action because the approval details didn't match.")
+            sink(None)
             return True
 
         active_approval = approval
@@ -328,8 +355,9 @@ def handle_reply(
         res = execute_approved_through_gate(
             approved_call, active_approval, exec_ctx, taken_gen,
             gate=gate, hands=hands, store=store, panic_monitor=panic_monitor,
-            source_approval=source_approval,
+            source_approval=source_approval, user_choice=user_choice,
         )
+        sink(res)
         if res.get("dry_run_block"):
             if hud:
                 hud.set_state("dry_run", approved_call.name)
@@ -419,6 +447,7 @@ def handle_reply(
 
     elif resp_type == "negative":
         store.clear("denied", expected_generation=taken_gen)
+        sink(None)
         denied_act = approval.raw_action_type if isinstance(approval.raw_action_type, str) else "unknown"
         logger.info(f"🛡️ User DENIED permission: action={denied_act}, decision=denied")
         if approval.is_send_message:
@@ -429,4 +458,5 @@ def handle_reply(
 
     store.clear("unrelated", expected_generation=taken_gen)
     logger.info("🛡️ Unrelated query received; clearing stale pending permission.")
+    sink(None)
     return False

@@ -1,0 +1,306 @@
+"""
+src/tanvi/tasks/manager.py — Owns the running task and routes the user's speech while it runs.
+
+  start_task(goal)            -> starts a TaskEngine in the background
+  route(text)                 -> handles answers to the task's questions/approvals, progress
+                                 questions, pause / resume / cancel, undo and "what did you find";
+                                 returns None for anything else (the normal assistant answers it,
+                                 with the task's status in its context, and can call task_control)
+  control(command, detail)    -> what the assistant's task_control tool calls
+  context_section()           -> the [ACTIVE TASK] / [TASK ENGINE] text for the system prompt
+
+Desktop actions requested by the planner run through the existing ActionRunner, so ActionGate
+rules, taint tracking and approval binding apply unchanged inside tasks.
+"""
+
+import re
+import threading
+import time
+from typing import Any, Callable, Optional
+
+from tanvi.actions.call import from_native_call
+from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
+from tanvi.agent.permissions import classify_confirmation
+from tanvi.tasks import fileops
+from tanvi.tasks.analyst import DocumentAnalyst
+from tanvi.tasks.engine import TaskEngine
+from tanvi.tasks.scanner import DocumentScanner
+from tanvi.tasks.state import TaskState
+from tanvi.tasks.tools import EXCLUDED_DESKTOP_ACTIONS, TASK_TOOL_NAMES, TaskToolbox, ToolOutcome, task_tool_declarations
+from tanvi.utils.logger import get_logger
+
+logger = get_logger("TaskManager")
+
+_STATUS_RE = re.compile(
+    r"\b(how (?:much|long|far|many)|progress|status|are you (?:done|finished|still)|what are you doing|"
+    r"where are you|how is it going|time (?:will|is) (?:it|this))\b", re.IGNORECASE)
+_PAUSE_RE = re.compile(r"^(?:please\s+)?(?:pause|hold on|wait a (?:minute|moment|sec(?:ond)?))\b(?: (?:the|this) task| it)?[.! ]*$", re.IGNORECASE)
+_RESUME_RE = re.compile(r"^(?:please\s+)?(?:resume|continue|carry on|go on|keep going)\b(?: (?:the|this) task| with it)?[.! ]*$", re.IGNORECASE)
+_CANCEL_RE = re.compile(r"^(?:please\s+)?(?:cancel|stop|abort)(?: (?:the|this) task| it| that| everything| working)?[.! ]*$", re.IGNORECASE)
+_UNDO_RE = re.compile(r"^(?:please\s+)?(?:undo|revert|reverse)(?: (?:it|that|this|the last(?: (?:change|move|operation|one))?|everything|what you did))?[.! ]*$", re.IGNORECASE)
+_SHOW_RE = re.compile(r"\b(?:(?:show|tell) me what you (?:found|did)|what did you (?:find|do)|which (?:ones|files) (?:did you|are they))\b", re.IGNORECASE)
+
+RECENT_TASK_SECONDS = 30 * 60
+
+
+class TaskManager:
+    def __init__(
+        self,
+        *,
+        llm_factory: Callable[[], Any],
+        notify: Callable[[str], None],
+        analyst_factory: Optional[Callable[[], DocumentAnalyst]] = None,
+        scanner: Optional[DocumentScanner] = None,
+        run_desktop: Optional[Callable[..., Any]] = None,
+        include_desktop_tools: bool = True,
+    ):
+        self.llm_factory = llm_factory
+        self.notify = notify
+        self.analyst_factory = analyst_factory or (lambda: DocumentAnalyst())
+        self.scanner = scanner
+        self.run_desktop = run_desktop
+        self.include_desktop_tools = include_desktop_tools
+        self.engine: Optional[TaskEngine] = None
+        self.finished_at: float = 0.0
+        self._pending_undo: Optional[tuple] = None  # (op_id, question, expires)
+        self._lock = threading.Lock()
+
+    # ── lifecycle ──
+    @property
+    def active(self) -> bool:
+        return bool(self.engine and self.engine.state.active and self.engine.alive)
+
+    @property
+    def state(self) -> Optional[TaskState]:
+        return self.engine.state if self.engine else None
+
+    def _tool_declarations(self):
+        decls = task_tool_declarations()
+        if self.include_desktop_tools and self.run_desktop is not None:
+            for d in GLOBAL_ACTION_REGISTRY.to_tool_declarations():
+                if d["name"] not in EXCLUDED_DESKTOP_ACTIONS and d["name"] not in TASK_TOOL_NAMES:
+                    decls.append(d)
+        return decls
+
+    def start_task(self, goal: str) -> str:
+        goal = (goal or "").strip()
+        if not goal:
+            return "What would you like me to do?"
+        with self._lock:
+            if self.active:
+                return (f"I'm still working on: {self.engine.state.goal}. Say cancel to stop it, "
+                        "or tell me how to change it.")
+            state = TaskState(goal=goal)
+            toolbox = TaskToolbox(state, scanner=self.scanner or DocumentScanner(), analyst=self.analyst_factory(),
+                                  desktop_executor=self._desktop_executor(state) if self.run_desktop else None)
+            self.engine = TaskEngine(state, self.llm_factory(), toolbox, self._tool_declarations(),
+                                     notify=self.notify, on_finish=self._on_finish)
+            self._pending_undo = None
+            self.engine.start()
+        logger.info(f"🧭 Task {state.task_id} started.")
+        return "On it. I'll work on that in the background and keep you posted."
+
+    def _on_finish(self, engine: TaskEngine):
+        self.finished_at = time.monotonic()
+
+    def _desktop_executor(self, state: TaskState):
+        def _run(name: str, args: dict) -> ToolOutcome:
+            try:
+                call = from_native_call({"name": name, "args": args})
+            except ValueError as e:
+                return ToolOutcome(f"Invalid call: {e}", ok=False)
+            if call.spec is None:
+                return ToolOutcome(f"Unknown tool '{name}'.", ok=False)
+            outcome = self.run_desktop(call, state)
+            status = getattr(getattr(outcome, "status", None), "value", "")
+            if outcome is None:
+                return ToolOutcome("The desktop controller is unavailable.", ok=False)
+            if getattr(outcome, "tainted", False):
+                state.tainted = True
+            if status == "permission":
+                return ToolOutcome(outcome.speech or "I need your permission for that.", desktop_pending=True)
+            if status in ("observe", "self_heal", "blind_click"):
+                return ToolOutcome(outcome.llm_prompt or "Observed.", image=outcome.active_image)
+            if status in ("error", "aborted"):
+                return ToolOutcome(outcome.speech or "That action failed.", ok=False)
+            text = outcome.verified_speech or outcome.speech or "Done."
+            state.record(name, text)
+            return ToolOutcome(text)
+        return _run
+
+    # ── speech routing ──
+    def owns_store_approval(self) -> bool:
+        return bool(self.engine and self.engine.awaiting_desktop and self.engine.alive)
+
+    def deliver_desktop_result(self, result: Optional[dict]):
+        if self.engine and self.engine.awaiting_desktop:
+            self.engine.deliver_desktop_result(result)
+
+    def status_text(self) -> str:
+        st = self.state
+        if st is None:
+            return "I'm not working on any task right now."
+        if st.status == "awaiting_user" and st.pending_question:
+            return f"I'm waiting for your answer: {st.pending_question}"
+        if st.status == "paused":
+            return f"The task is paused. Say continue to resume: {st.goal}."
+        if st.active:
+            prog = st.progress_text()
+            if prog:
+                return f"Still working. {prog}."
+            last = st.log[-1]["summary"] if st.log else ""
+            return f"Still working on it. Last step: {last}." if last else "Still working on it; I've just started."
+        return st.final_report or f"The last task is {st.status}."
+
+    def _recent(self) -> bool:
+        if self.engine is None:
+            return False
+        return self.active or time.time() - self.engine.state.updated_at < RECENT_TASK_SECONDS
+
+    def route(self, text: str) -> Optional[str]:
+        """Returns what to say if the task handled this utterance ("" = handled silently), else None."""
+        t = (text or "").strip()
+        if not t or not self._recent():
+            return None
+        eng = self.engine
+
+        if self._pending_undo:
+            op_id, question, expires = self._pending_undo
+            verdict = classify_confirmation(t, context_words=frozenset({"undo", "it", "revert", "go", "do"}))
+            if time.monotonic() < expires and verdict:
+                self._pending_undo = None
+                if verdict == "negative":
+                    return "Okay, I'll leave everything as it is."
+                ok, msg = fileops.undo_operation(op_id)
+                return msg
+            self._pending_undo = None
+
+        if self.active and eng.pending is not None:
+            req = eng.pending
+            if _STATUS_RE.search(t) and req.kind != "question":
+                return f"I'm waiting for your answer: {req.question}"
+            if _CANCEL_RE.match(t) and req.kind == "question":
+                eng.cancel()
+                return ""
+            if req.kind == "question":
+                eng.answer("answer", t)
+                return ""
+            verdict = classify_confirmation(t, context_words=req.context_words, plural_scope=True)
+            if verdict == "affirmative":
+                eng.answer("yes")
+                return ""
+            if verdict == "negative":
+                eng.answer("no")
+                return "Okay, I won't."
+            if _CANCEL_RE.match(t):
+                eng.cancel()
+                return ""
+            return None  # something else: the assistant answers it; the question stays pending
+
+        if self.active:
+            if eng.awaiting_desktop:
+                if _STATUS_RE.search(t):
+                    return self.status_text()
+                return None  # the normal approval flow handles yes/no and reports back to the task
+            if _CANCEL_RE.match(t):
+                eng.cancel()
+                return ""
+            if _PAUSE_RE.match(t):
+                eng.pause()
+                return "Paused. Say continue when you want me to carry on."
+            if _RESUME_RE.match(t):
+                eng.resume()
+                return "Continuing."
+            if _STATUS_RE.search(t):
+                return self.status_text()
+
+        st = self.state
+        if st is not None and _UNDO_RE.match(t):
+            if self.active:
+                eng.add_user_update("The user asked to undo the last file operation of this task.")
+                return "Okay, I'll undo the last change as part of the task."
+            undoable = [op for op in st.operations if (rec := fileops.load_operation(op)) and not rec.undone]
+            if not undoable:
+                return "There's nothing from the last task to undo."
+            rec = fileops.load_operation(undoable[-1])
+            n = sum(1 for i in rec.items if i.status == "done")
+            q = (f"Undo the last {rec.kind} of {n} file{'s' if n != 1 else ''}?" if rec.items else "Undo creating that folder?")
+            self._pending_undo = (rec.op_id, q, time.monotonic() + 60)
+            return q
+        if st is not None and _SHOW_RE.search(t):
+            return self.findings_text()
+        if _RESUME_RE.match(t) and self.active:
+            eng.resume()
+            return "Continuing."
+        return None
+
+    def findings_text(self) -> str:
+        st = self.state
+        if st is None:
+            return "I haven't done any task yet."
+        parts = []
+        for rs in st.result_sets.values():
+            if rs.kind == "classification":
+                matches = [it["path"] for it in rs.items if it.get("verdict") == "match"]
+                possible = [it["path"] for it in rs.items if it.get("verdict") == "possible"]
+                names = ", ".join(p.rsplit("\\", 1)[-1] for p in matches[:6])
+                parts.append(f"For {rs.meta.get('label', 'your request')}: {len(matches)} matches"
+                             + (f", including {names}" if names else "")
+                             + (f"; {len(possible)} possible" if possible else "") + ".")
+        if not parts:
+            return st.final_report or self.status_text()
+        return " ".join(parts)
+
+    # ── assistant-facing ──
+    def control(self, command: str, detail: str = "") -> str:
+        cmd = (command or "").strip().lower()
+        if cmd in ("start", "new"):
+            return self.start_task(detail)
+        if not self.active:
+            if cmd in ("status", "findings", "show"):
+                return self.findings_text() if cmd != "status" else self.status_text()
+            return "There's no task running right now."
+        eng = self.engine
+        if cmd in ("update", "change", "add", "modify"):
+            if detail.strip():
+                eng.add_user_update(detail.strip())
+                return "Got it, I'll take that into account."
+            return "What should I change?"
+        if cmd == "pause":
+            eng.pause()
+            return "Paused."
+        if cmd in ("resume", "continue"):
+            eng.resume()
+            return "Continuing."
+        if cmd in ("cancel", "stop"):
+            eng.cancel()
+            return "Cancelling the task."
+        if cmd in ("status", "progress"):
+            return self.status_text()
+        if cmd in ("findings", "show"):
+            return self.findings_text()
+        return "I can update, pause, resume, cancel or report on the task."
+
+    def context_section(self) -> str:
+        if self.active or (self.engine and self._recent()):
+            st = self.state
+            lines = [f"[ACTIVE TASK] Goal: {st.goal}", f"Status: {st.status}."]
+            prog = st.progress_text()
+            if prog:
+                lines.append(f"Progress: {prog}.")
+            if st.pending_question:
+                lines.append(f"Waiting for the user's answer to: {st.pending_question}")
+            if st.final_report and not st.active:
+                lines.append(f"Result: {st.final_report}")
+            lines.append(
+                "If the user's message changes or adds to this task (e.g. 'also include Documents', 'skip the "
+                "certificates'), call task_control with command 'update' and their words. For status, call "
+                "task_control 'status'. If the message is unrelated, just answer it normally."
+            )
+            return "\n".join(lines)
+        return (
+            "[TASK ENGINE] For any request that needs several steps or covers many files or apps — going through "
+            "documents to find, sort, summarize or total things by their content; organizing files; multi-app "
+            "workflows — call start_task with the user's goal in their own words, and do not attempt the steps "
+            "yourself. For a single simple action, use the normal tools."
+        )

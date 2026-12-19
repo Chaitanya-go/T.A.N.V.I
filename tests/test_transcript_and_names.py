@@ -198,7 +198,7 @@ def test_partial_name_asks_did_you_mean_then_drafts_to_exact_chat_on_yes():
     t1 = orch.process_text_turn("message Chaitanya hello there")
     assert t1["status"] == "awaiting_approval"
     pending = orch.approvals.peek()
-    assert "Did you mean Chaitanya Joshi?" in pending.reason
+    assert pending.reason == "I found Chaitanya Joshi. Is this the person you meant?"
     assert pending.call.param == "Chaitanya Joshi | hello there"
     assert state["draft"] == ""  # nothing typed into the chat yet
     assert searched == ["Chaitanya"]
@@ -206,12 +206,11 @@ def test_partial_name_asks_did_you_mean_then_drafts_to_exact_chat_on_yes():
     orch.llm.last_tool_calls = []
     reset_nav()
     orch.process_text_turn("yes")
-    assert searched == ["Chaitanya", "Chaitanya Joshi"]  # re-searched by the exact confirmed name
+    assert searched == ["Chaitanya"]  # the confirmed chat is re-verified, never searched again
     assert state["draft"] == "hello there"
     send_pending = orch.approvals.peek()
     assert send_pending is not None and send_pending.is_send_message
-    assert VK_RETURN in pressed and VK_DOWN in pressed  # chat opened; Enter in the message box NOT pressed yet
-    assert pressed.count(VK_RETURN) == 2  # one per chat-open, never a send
+    assert pressed.count(VK_RETURN) == 1 and VK_DOWN in pressed  # only the chat-open Enter, never a send
 
 
 def test_partial_name_declined_cancels_without_typing():

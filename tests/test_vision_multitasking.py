@@ -35,11 +35,18 @@ class TestVisionMultitasking(unittest.TestCase):
         self.assertEqual(self.local_vision.model_name, "moondream")
 
     def test_02_coordinate_parser_float_bbox(self):
-        """Verify extraction from standard VLM float bounding box [ymin, xmin, ymax, xmax]."""
-        # [0.42, 0.25, 0.58, 0.39] -> Center Y = 0.50 (500), Center X = 0.32 (320)
-        coords = self.local_vision._extract_coordinates("[0.42, 0.25, 0.58, 0.39]")
-        self.assertIsNotNone(coords)
-        self.assertEqual(coords, (320, 500))
+        """Moondream boxes are [x_min, y_min, x_max, y_max]; other detection models use [y_min, x_min, y_max, x_max]."""
+        orig = self.local_vision.model_name
+        try:
+            self.local_vision.model_name = "moondream"
+            # [0.42, 0.25, 0.58, 0.39] -> Center X = 0.50 (500), Center Y = 0.32 (320)
+            self.assertEqual(self.local_vision._extract_coordinates("[0.42, 0.25, 0.58, 0.39]"), (500, 320))
+            # The real moondream answer from the Send-button run: center x=0.615, y=0.23
+            self.assertEqual(self.local_vision._extract_coordinates("[0.45, 0.12, 0.78, 0.34]"), (615, 230))
+            self.local_vision.model_name = "paligemma"
+            self.assertEqual(self.local_vision._extract_coordinates("[0.42, 0.25, 0.58, 0.39]"), (320, 500))
+        finally:
+            self.local_vision.model_name = orig
 
     def test_03_coordinate_parser_integer_pairs(self):
         """Verify extraction from [x, y] integer arrays (0-1000 scale)."""

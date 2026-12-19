@@ -199,8 +199,26 @@ class LocalVisionEngine:
                 "message": str(e)
             }
 
+    def _bbox_order(self) -> str:
+        """
+        Order of 4-number boxes in this model's answers. Moondream answers [x_min, y_min, x_max, y_max];
+        Gemini/PaliGemma-style detection models answer [y_min, x_min, y_max, x_max].
+        """
+        name = (getattr(self, "model_name", "") or "").lower()
+        return "xyxy" if "moondream" in name else "yxyx"
+
+    def _bbox_center(self, v0: float, v1: float, v2: float, v3: float) -> Tuple[int, int]:
+        """Center of a 4-number box as (x, y) on the 0-1000 scale, honoring the model's box order."""
+        if self._bbox_order() == "xyxy":
+            cx, cy = (v0 + v2) / 2.0, (v1 + v3) / 2.0
+        else:
+            cy, cx = (v0 + v2) / 2.0, (v1 + v3) / 2.0
+        if all(0.0 <= v <= 1.0 for v in (v0, v1, v2, v3)):
+            cx, cy = cx * 1000.0, cy * 1000.0
+        return int(cx), int(cy)
+
     def _extract_coordinates(self, text: str) -> Optional[Tuple[int, int]]:
-        """Parses [x, y], bounding box [ymin, xmin, ymax, xmax], or JSON point from model output."""
+        """Parses [x, y], a 4-number bounding box (model-specific order), or a JSON point from model output."""
         if not text:
             return None
 
@@ -214,16 +232,8 @@ class LocalVisionEngine:
             data = json.loads(text)
             if isinstance(data, list):
                 if len(data) == 4:
-                    # Bounding box: [ymin, xmin, ymax, xmax] (standard VLM detection format)
                     v0, v1, v2, v3 = [float(x) for x in data]
-                    if all(0.0 <= x <= 1.0 for x in [v0, v1, v2, v3]):
-                        cy = ((v0 + v2) / 2.0) * 1000.0
-                        cx = ((v1 + v3) / 2.0) * 1000.0
-                        return int(cx), int(cy)
-                    else:
-                        cy = (v0 + v2) / 2.0
-                        cx = (v1 + v3) / 2.0
-                        return int(cx), int(cy)
+                    return self._bbox_center(v0, v1, v2, v3)
                 elif len(data) >= 2:
                     v0, v1 = float(data[0]), float(data[1])
                     if 0.0 <= v0 <= 1.0 and 0.0 <= v1 <= 1.0:
@@ -249,12 +259,7 @@ class LocalVisionEngine:
         if m4:
             try:
                 v0, v1, v2, v3 = [float(m4.group(i)) for i in range(1, 5)]
-                if all(0.0 <= x <= 1.0 for x in [v0, v1, v2, v3]):
-                    cy = ((v0 + v2) / 2.0) * 1000.0
-                    cx = ((v1 + v3) / 2.0) * 1000.0
-                    return int(cx), int(cy)
-                else:
-                    return int((v1 + v3) / 2.0), int((v0 + v2) / 2.0)
+                return self._bbox_center(v0, v1, v2, v3)
             except Exception:
                 pass
 

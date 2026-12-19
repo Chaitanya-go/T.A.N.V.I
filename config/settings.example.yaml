@@ -40,6 +40,19 @@ privacy:
   chat_history_retention_days: 30
   permission_ttl_seconds: 45
 
+# Background task engine: one spoken goal -> planned, approved, verified multi-step work
+tasks:
+  enabled: true
+  model: ""                 # planner model; empty = llm.model. A stronger Gemini model plans better.
+  temperature: 0.2
+  # Document intelligence: local (Local Only, nothing leaves the PC) | hybrid (local first; only UNCERTAIN,
+  # non-sensitive documents go to Gemini, after you say yes, as short redacted excerpts) | gemini
+  document_judge: "hybrid"
+  judge_model: ""           # local Ollama model (default llm.fallback_model)
+  cloud_judge_model: ""     # Gemini model (default tasks.model, then llm.model)
+  cloud_allow_sensitive: false  # documents that look like IDs, bank/card details, medical or salary records stay local
+  use_embeddings: true      # local FastEmbed similarity for screening
+
 llm:
   provider: "gemini"  # Options: "gemini" | "ollama"
   api_key: ""         # Set here or via GEMINI_API_KEY env var

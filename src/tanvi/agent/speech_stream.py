@@ -12,7 +12,7 @@ _SENTENCE_RE = re.compile(r"^(.*?[.!?])(?:\s+|\n+)(.*)$", re.DOTALL)
 _TAG_PAIR_RE = re.compile(r"<(\w+)[^>]*>.*?</\1>", re.DOTALL)
 _ANY_TAG_RE = re.compile(r"</?[^>]+>")
 _SPACES_RE = re.compile(r"[ \t]+")
-_TOOL_TAG_OPENERS = ("<action", "<search", "<screen")
+_TOOL_TAG_OPENERS = ("<action", "<search", "<screen", "<task")
 _LONGEST_OPENER = max(len(t) for t in _TOOL_TAG_OPENERS)
 CODE_NOTICE = "I have generated the code."
 

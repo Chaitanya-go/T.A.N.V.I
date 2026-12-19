@@ -328,6 +328,7 @@ def test_late_created_docx_and_embedded_pipes_preserved(tmp_path):
 
     target_docx = tmp_path / "notes.docx"
     hands = DesktopController(uia=None)
+    hands.open_file = MagicMock(return_value={"success": True})  # never open the report in real Word
     orch = _make_orchestrator(dry_run=False, hands=hands)
     orch.llm = MagicMock()
     orch.llm.system_prompt = "sys"
@@ -448,7 +449,7 @@ def test_phase5_review_1_native_tool_calling_enabled_and_passes_schemas():
     res = orch.process_text_turn("hello")
     assert res["status"] == "complete"
     assert isinstance(captured["tools"], list)
-    assert len(captured["tools"]) == 36
+    assert len(captured["tools"]) == 39  # includes spotify_play, start_task and task_control
 
 
 def test_phase5_review_2_authorization_non_reissuable_and_binds_metadata():
@@ -820,7 +821,7 @@ def test_phase6_review_4_delayed_denial_or_unrelated_reply_never_clears_newer_ap
         Verdict(Decision.NEEDS_APPROVAL, "high", "Open safe URL?", "taint.sensitive", newer)
     )
 
-    def _race_classify(text, pending_action_type=""):
+    def _race_classify(text, pending_action_type="", **_kwargs):
         # Concurrent newer approval arrives while older reply is being classified
         orch.approvals.set(newer_app)
         return "negative" if "no" in text.lower() else None
@@ -1071,11 +1072,12 @@ def test_whatsapp_self_chat_you_suffix_allowed_and_partial_name_suggests():
         return_value=({"name": "Type a message to Alex Kumar", "center": (900, 820)}, "Alex Kumar", None)
     )
     res = hands.whatsapp_draft("Alex | Hi")
-    # A partial name now asks for confirmation (bound to the exact chat name) instead of failing outright
+    # A partial name asks "is this the person you meant?" (bound to the exact chat) instead of failing
     assert res["success"] is False
     assert res.get("requires_permission") is True
-    assert "did you mean alex kumar?" in res["message"].lower()
+    assert res["message"] == "I found Alex Kumar. Is this the person you meant?"
     assert res["param"] == "Alex Kumar | Hi"
+    assert res["rule_id"] == "whatsapp.confirm_recipient"
     assert [c.args[0] for c in hands.type_text.call_args_list] == ["Alex"]  # only the search, never the message
 
 

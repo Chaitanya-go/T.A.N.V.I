@@ -1,0 +1,301 @@
+"""
+src/tanvi/tasks/fileops.py — Native file operations: plan -> approve -> execute -> verify -> undo.
+
+No shell commands. Every operation:
+  1. is PLANNED first (exact sources with their file identity, exact destinations, conflicts),
+  2. is executed only for the approved plan; a file that changed since approval is not touched,
+  3. never overwrites anything (an existing destination is a conflict, not a replacement),
+  4. is VERIFIED on disk afterwards (destination present with the same size; source gone for moves),
+  5. is written to a journal so it can be undone (undo also verifies before touching anything).
+"""
+
+import json
+import os
+import shutil
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from tanvi.actions.write_paths import get_file_identity
+from tanvi.tasks.scope import check_destination, display_path, is_sensitive_file
+from tanvi.tasks.storage import journal_dir
+from tanvi.utils.logger import get_logger
+
+logger = get_logger("FileOps")
+
+
+@dataclass
+class PlannedItem:
+    src: str
+    dest: str
+    identity: Optional[Tuple[int, int, int, int]]
+    status: str = "planned"  # planned | done | failed | skipped | undone
+    reason: str = ""
+
+
+@dataclass
+class TransferPlan:
+    kind: str  # move | copy | rename
+    destination: str
+    items: List[PlannedItem] = field(default_factory=list)
+    conflicts: List[Tuple[str, str]] = field(default_factory=list)  # (src, reason) — not part of the plan
+    create_destination: bool = False
+
+    def digest(self) -> str:
+        """What the user approves: kind, destination and each file's exact identity."""
+        body = json.dumps(
+            [self.kind, os.path.normcase(self.destination), [(os.path.normcase(i.src), os.path.normcase(i.dest), i.identity) for i in self.items]],
+            sort_keys=True,
+        )
+        import hashlib
+
+        return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+    def describe(self, max_names: int = 4) -> str:
+        n = len(self.items)
+        verb = {"move": "Move", "copy": "Copy", "rename": "Rename"}[self.kind]
+        names = ", ".join(os.path.basename(i.src) for i in self.items[:max_names])
+        more = f" and {n - max_names} more" if n > max_names else ""
+        if self.kind == "rename":
+            return f"{verb} {n} file{'s' if n != 1 else ''}: {names}{more}"
+        where = display_path(self.destination)
+        create = " (I'll create that folder)" if self.create_destination else ""
+        return f"{verb} {n} file{'s' if n != 1 else ''} into {where}{create}: {names}{more}"
+
+
+@dataclass
+class OperationRecord:
+    op_id: str
+    kind: str
+    destination: str
+    created_folder: bool
+    items: List[PlannedItem]
+    created_at: float
+    undone: bool = False
+
+    def counts(self) -> Dict[str, int]:
+        c: Dict[str, int] = {}
+        for i in self.items:
+            c[i.status] = c.get(i.status, 0) + 1
+        return c
+
+
+def _same_dir(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def plan_transfer(kind: str, sources: Sequence[str], destination: str) -> TransferPlan:
+    if kind not in ("move", "copy"):
+        raise ValueError("kind must be 'move' or 'copy'")
+    dest = os.path.abspath(destination)
+    plan = TransferPlan(kind=kind, destination=dest, create_destination=not os.path.isdir(dest))
+    bad_dest = check_destination(dest)
+    seen_dest = set()
+    for raw in sources:
+        src = os.path.abspath(raw)
+        if bad_dest:
+            plan.conflicts.append((src, bad_dest))
+            continue
+        if not os.path.isfile(src):
+            plan.conflicts.append((src, "the file no longer exists"))
+            continue
+        if is_sensitive_file(src) or check_destination(os.path.dirname(src)):
+            plan.conflicts.append((src, "protected file"))
+            continue
+        if _same_dir(os.path.dirname(src), dest):
+            plan.conflicts.append((src, "already in that folder"))
+            continue
+        target = os.path.join(dest, os.path.basename(src))
+        key = os.path.normcase(target)
+        if os.path.exists(target) or key in seen_dest:
+            plan.conflicts.append((src, f"a file named '{os.path.basename(src)}' is already there"))
+            continue
+        seen_dest.add(key)
+        plan.items.append(PlannedItem(src=src, dest=target, identity=get_file_identity(src)))
+    return plan
+
+
+def plan_rename(pairs: Sequence[Tuple[str, str]]) -> TransferPlan:
+    plan = TransferPlan(kind="rename", destination="")
+    seen = set()
+    for raw_src, new_name in pairs:
+        src = os.path.abspath(raw_src)
+        new_name = os.path.basename((new_name or "").strip())
+        if not new_name or new_name in (".", ".."):
+            plan.conflicts.append((src, "invalid new name"))
+            continue
+        if not os.path.isfile(src):
+            plan.conflicts.append((src, "the file no longer exists"))
+            continue
+        if is_sensitive_file(src) or check_destination(os.path.dirname(src)):
+            plan.conflicts.append((src, "protected file"))
+            continue
+        if os.path.splitext(new_name)[1] == "" and os.path.splitext(src)[1]:
+            new_name += os.path.splitext(src)[1]  # keep the extension unless a new one is given
+        target = os.path.join(os.path.dirname(src), new_name)
+        key = os.path.normcase(target)
+        if os.path.exists(target) or key in seen:
+            plan.conflicts.append((src, f"'{new_name}' already exists"))
+            continue
+        seen.add(key)
+        plan.items.append(PlannedItem(src=src, dest=target, identity=get_file_identity(src)))
+    return plan
+
+
+def _journal_path(op_id: str) -> str:
+    return str(journal_dir() / f"{op_id}.json")
+
+
+def _save(record: OperationRecord):
+    data = asdict(record)
+    tmp = _journal_path(record.op_id) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=1)
+    os.replace(tmp, _journal_path(record.op_id))
+
+
+def load_operation(op_id: str) -> Optional[OperationRecord]:
+    try:
+        with open(_journal_path(op_id), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    items = [PlannedItem(**{**i, "identity": tuple(i["identity"]) if i.get("identity") else None}) for i in data.pop("items", [])]
+    return OperationRecord(items=items, **data)
+
+
+def _move_noreplace(src: str, dest: str):
+    if os.path.exists(dest):
+        raise FileExistsError(dest)
+    try:
+        os.rename(src, dest)  # atomic and never replaces on Windows; fails across drives
+    except OSError as e:
+        if os.path.exists(dest) or getattr(e, "winerror", None) != 17:  # 17 = different drive
+            raise
+        tmp = dest + f".tanvi-{uuid.uuid4().hex[:6]}.part"
+        shutil.copy2(src, tmp)
+        os.rename(tmp, dest)
+        os.remove(src)
+
+
+def _copy_noreplace(src: str, dest: str):
+    if os.path.exists(dest):
+        raise FileExistsError(dest)
+    tmp = dest + f".tanvi-{uuid.uuid4().hex[:6]}.part"
+    shutil.copy2(src, tmp)
+    try:
+        os.rename(tmp, dest)
+    except OSError:
+        os.remove(tmp)
+        raise
+
+
+def execute_plan(plan: TransferPlan, abort_check=None) -> OperationRecord:
+    """Executes exactly the planned items, verifying each one. Never overwrites."""
+    op_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+    created_folder = False
+    if plan.kind in ("move", "copy") and not os.path.isdir(plan.destination):
+        bad = check_destination(plan.destination)
+        if bad:
+            for item in plan.items:
+                item.status, item.reason = "failed", bad
+            record = OperationRecord(op_id, plan.kind, plan.destination, False, plan.items, time.time())
+            _save(record)
+            return record
+        os.makedirs(plan.destination, exist_ok=True)
+        created_folder = True
+    record = OperationRecord(op_id, plan.kind, plan.destination, created_folder, plan.items, time.time())
+    for item in plan.items:
+        if abort_check and abort_check():
+            item.status, item.reason = "skipped", "stopped before this file"
+            continue
+        if get_file_identity(item.src) != item.identity:
+            item.status, item.reason = "skipped", "the file changed or moved after you approved"
+            continue
+        try:
+            if plan.kind == "copy":
+                _copy_noreplace(item.src, item.dest)
+            else:
+                _move_noreplace(item.src, item.dest)
+        except FileExistsError:
+            item.status, item.reason = "failed", "a file with that name appeared in the destination"
+            continue
+        except OSError as e:
+            item.status, item.reason = "failed", f"Windows refused ({type(e).__name__}); the file may be open"
+            continue
+        # Verify on disk
+        size_ok = os.path.isfile(item.dest) and (item.identity is None or os.path.getsize(item.dest) == item.identity[2])
+        src_ok = plan.kind == "copy" or not os.path.exists(item.src)
+        if size_ok and src_ok:
+            item.status = "done"
+        else:
+            item.status, item.reason = "failed", "verification failed after the operation"
+    _save(record)
+    c = record.counts()
+    logger.info(f"🗂️ {plan.kind} op={op_id}: {c}")
+    return record
+
+
+def create_folder(path: str) -> Tuple[bool, str, Optional[str]]:
+    """(ok, message, op_id). Creating an existing folder is fine and is not journaled."""
+    target = os.path.abspath(path)
+    bad = check_destination(target)
+    if bad:
+        return False, bad, None
+    if os.path.isdir(target):
+        return True, f"The folder {display_path(target)} already exists.", None
+    if os.path.exists(target):
+        return False, f"{display_path(target)} exists but is a file, not a folder.", None
+    try:
+        os.makedirs(target)
+    except OSError as e:
+        return False, f"Couldn't create the folder ({type(e).__name__}).", None
+    op_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+    _save(OperationRecord(op_id, "create_folder", target, True, [], time.time()))
+    return True, f"Created the folder {display_path(target)}.", op_id
+
+
+def undo_operation(op_id: str) -> Tuple[bool, str]:
+    """Reverses a journaled operation where it is still safe to do so; reports anything it couldn't."""
+    record = load_operation(op_id)
+    if record is None:
+        return False, "I couldn't find that operation in the journal."
+    if record.undone:
+        return False, "That operation was already undone."
+    restored, problems = 0, []
+    for item in record.items:
+        if item.status != "done":
+            continue
+        if not os.path.isfile(item.dest):
+            problems.append(f"{os.path.basename(item.dest)} is no longer where I put it")
+            continue
+        if item.identity and os.path.getsize(item.dest) != item.identity[2]:
+            problems.append(f"{os.path.basename(item.dest)} was changed since, so I left it")
+            continue
+        try:
+            if record.kind == "copy":
+                os.remove(item.dest)
+            else:
+                if os.path.exists(item.src):
+                    problems.append(f"something new is at the original place of {os.path.basename(item.src)}")
+                    continue
+                os.makedirs(os.path.dirname(item.src), exist_ok=True)
+                _move_noreplace(item.dest, item.src)
+            item.status = "undone"
+            restored += 1
+        except OSError as e:
+            problems.append(f"{os.path.basename(item.dest)}: {type(e).__name__}")
+    if record.created_folder and os.path.isdir(record.destination):
+        try:
+            if not os.listdir(record.destination):
+                os.rmdir(record.destination)
+        except OSError:
+            pass
+    record.undone = True
+    _save(record)
+    verb = {"move": "moved back", "copy": "removed copies of", "rename": "restored names of", "create_folder": "removed"}.get(record.kind, "reverted")
+    msg = f"Undone: {verb} {restored} file{'s' if restored != 1 else ''}." if record.items else "Undone."
+    if problems:
+        msg += " Not undone: " + "; ".join(problems[:5]) + ("." if len(problems) <= 5 else f"; and {len(problems) - 5} more.")
+    return not problems, msg

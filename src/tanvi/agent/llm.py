@@ -62,6 +62,32 @@ def build_builtin_orchestrator_tools() -> List[Dict[str, Any]]:
             },
         },
         {
+            "name": "start_task",
+            "description": (
+                "Hands a multi-step goal to T.A.N.V.I.'s background task engine, which plans it, uses every tool "
+                "needed, asks the user for approvals, verifies the result and reports back. Use it for requests "
+                "that cover many files or several steps: finding/sorting/summarizing documents by their content, "
+                "totals from receipts, deadlines from forms, organizing folders, multi-app workflows."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"goal": {"type": "string", "description": "The user's goal in their own words, with every detail they gave"}},
+                "required": ["goal"],
+            },
+        },
+        {
+            "name": "task_control",
+            "description": "Controls the running background task: update (the user changed or added to it), status, findings, pause, resume or cancel.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "update | status | findings | pause | resume | cancel"},
+                    "detail": {"type": "string", "description": "For update: the user's words"},
+                },
+                "required": ["command"],
+            },
+        },
+        {
             "name": "set_speech_speed",
             "description": "Adjusts T.A.N.V.I.'s voice speaking speed ('faster', 'slower', 'normal', or multiplier like '1.25').",
             "parameters": {

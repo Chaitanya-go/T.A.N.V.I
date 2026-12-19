@@ -12,6 +12,12 @@ from tanvi.paths import PROJECT_ROOT  # noqa: E402  (single anchor)
 DEFAULT_LOG_FILE = PROJECT_ROOT / "data" / "logs" / "tanvi.log"
 
 
+def _log_file_path() -> Path:
+    """TANVI_LOG_FILE overrides the log location (the test suite uses it to keep tests out of the real log)."""
+    override = os.getenv("TANVI_LOG_FILE", "").strip()
+    return Path(override) if override else DEFAULT_LOG_FILE
+
+
 def is_diagnostic_logging_enabled() -> bool:
     """Explicit opt-in for verbose transcript/payload logging."""
     return os.getenv("TANVI_DIAGNOSTIC_LOGGING", "").strip().lower() in ("1", "true", "yes", "on")
@@ -94,9 +100,10 @@ class ColoredFormatter(logging.Formatter):
 def _get_shared_file_handler() -> logging.Handler:
     global _FILE_HANDLER
     if _FILE_HANDLER is None:
-        DEFAULT_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        log_file = _log_file_path()
+        log_file.parent.mkdir(parents=True, exist_ok=True)
         handler = RotatingFileHandler(
-            str(DEFAULT_LOG_FILE),
+            str(log_file),
             maxBytes=2 * 1024 * 1024,
             backupCount=3,
             encoding="utf-8",

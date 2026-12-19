@@ -18,6 +18,7 @@ from typing import Callable, Optional, Tuple, TYPE_CHECKING, Union
 from tanvi.actions.call import ActionCall, parse_action, parse_ui_target_param
 from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
 from tanvi.actions.write_paths import get_file_identity, plan_write_action
+from tanvi.actions.app_registry import is_document_app_close
 import tanvi.actions.controller  # noqa: F401 — ensure all @action specs are registered
 from tanvi.safety.policy import (
     DANGEROUS_FILE_EXTENSIONS,
@@ -310,7 +311,9 @@ class ActionGate:
                 triggered_reason = f"Dangerous shortcut '{norm_hotkey}' requires explicit confirmation."
                 triggered_risk = "high"
 
-            elif (canonical == "close_app" and not tainted) or (canonical == "hotkey" and norm_hotkey in WINDOW_CLOSE_HOTKEYS):
+            elif (canonical == "close_app" and not tainted and not is_document_app_close(param)) or (
+                canonical == "hotkey" and norm_hotkey in WINDOW_CLOSE_HOTKEYS
+            ):
                 triggered_rule = "window.close"
                 close_target = param or norm_hotkey or "active window"
                 triggered_reason = f"Closing window/application '{close_target}' requires confirmation."
@@ -388,9 +391,9 @@ class ActionGate:
             triggered_risk = "high"
 
         # 4e. Scoped taint check
-        is_taint_sensitive = bool(spec.taint_sensitive) or (
+        is_taint_sensitive = (bool(spec.taint_sensitive) or (
             canonical == "desktop" and param_lower in ("sleep", "suspend", "sleep_pc")
-        )
+        )) and not (canonical == "close_app" and is_document_app_close(param))
         if triggered_rule is None and tainted and is_taint_sensitive and not confirmed:
             triggered_rule = "taint.sensitive"
             detail = f" ({param})" if param else ""
@@ -478,6 +481,7 @@ class ActionGate:
         now: Optional[float] = None,
         now_fn: Optional[Callable[[], float]] = None,
         abort_check: Optional[Callable[[], Optional[str]]] = None,
+        user_choice: Optional[str] = None,
     ) -> dict:
         """
         Single authorized dispatch path for DesktopController.
@@ -855,6 +859,31 @@ class ActionGate:
                 exec_kwargs["allow_overwrite"] = allow_overwrite
             if "expected_file_identity" in exec_params and approval.expected_file_identity is not None:
                 exec_kwargs["expected_file_identity"] = approval.expected_file_identity
+        if approval.rule_id == "whatsapp.confirm_recipient" and call.name in ("whatsapp_draft", "whatsapp_open"):
+            # The user confirmed WHO the open chat is: resume in that exact chat (same window, same chat
+            # header, same message box) without a new search. Sending still needs its own approval.
+            if approval.expected_hwnd is None or not approval.expected_recipient or "resume_verified_chat" not in exec_params:
+                return {"success": False, "denied": True, "rule_id": "fail_closed.recipient_unbound",
+                        "message": "The confirmed contact wasn't bound to a verified chat; cancelled."}
+            exec_kwargs["resume_verified_chat"] = {
+                "hwnd": approval.expected_hwnd,
+                "pid": approval.expected_pid,
+                "recipient": approval.expected_recipient,
+                "control_name": approval.expected_control_name,
+            }
+        if call.name == "close_app" and approval.rule_id in ("close_app.documents", "close_app.unsaved_changes"):
+            # Document closing: only the bound document windows, never force; the unsaved-changes
+            # decision is the user's explicit choice for the bound prompt window.
+            if not approval.expected_window_handles or "expected_window_handles" not in exec_params:
+                return {"success": False, "denied": True, "rule_id": "fail_closed.documents_unbound",
+                        "message": "The approved documents weren't bound to specific windows; nothing was closed."}
+            exec_kwargs["expected_window_handles"] = tuple(approval.expected_window_handles)
+            if approval.rule_id == "close_app.unsaved_changes":
+                if user_choice not in ("save", "dont_save", "cancel") or approval.dialog_hwnd is None:
+                    return {"success": False, "denied": True, "rule_id": "fail_closed.unsaved_choice_missing",
+                            "message": "I need you to say save, don't save, or cancel."}
+                exec_kwargs["unsaved_choice"] = user_choice
+                exec_kwargs["dialog_hwnd"] = approval.dialog_hwnd
         if call.name == "close_app":
             if "expected_process_pids" in exec_params and approval.expected_process_pids:
                 exec_kwargs["expected_process_pids"] = approval.expected_process_pids

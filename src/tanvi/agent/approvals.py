@@ -85,6 +85,8 @@ class PendingApproval:
     expected_window_handles: Tuple[int, ...] = ()
     # True only for the separate force-close approval issued by close_application itself (never from text)
     force_close: bool = False
+    # Unsaved-changes prompt window bound to a document-closing approval (Save / Don't Save / Cancel)
+    dialog_hwnd: Optional[int] = None
     active_window_title: str = ""
     active_process: str = ""
     active_conversation: str = ""
@@ -146,6 +148,7 @@ class PendingApproval:
             "expected_process_create_times": list(self.expected_process_create_times),
             "expected_window_handles": list(self.expected_window_handles),
             "force_close": self.force_close,
+            "dialog_hwnd": self.dialog_hwnd,
             "active_window_title": self.active_window_title,
             "active_process": self.active_process,
             "active_conversation": self.active_conversation,
@@ -333,10 +336,19 @@ class PendingApproval:
             and bound is not None
             and bound.name == "close_app"
         )
+        keeps_windows = force_close or (
+            call.name == "close_app" and result.get("rule_id") in ("close_app.documents", "close_app.unsaved_changes")
+        )
         win_handles = tuple(
             int(h) for h in (result.get("expected_window_handles") or ())
             if isinstance(h, int) and not isinstance(h, bool)
-        ) if force_close else ()
+        ) if keeps_windows else ()
+        raw_dialog = result.get("dialog_hwnd")
+        dialog_hwnd = (
+            int(raw_dialog)
+            if result.get("rule_id") == "close_app.unsaved_changes" and isinstance(raw_dialog, int) and not isinstance(raw_dialog, bool)
+            else None
+        )
         return cls(
             call=bound,
             reason=str(result.get("message") or "I need your permission before proceeding."),
@@ -362,6 +374,7 @@ class PendingApproval:
             expected_process_create_times=tuple(result.get("expected_process_create_times") or expected_process_create_times or ()),
             expected_window_handles=win_handles,
             force_close=force_close,
+            dialog_hwnd=dialog_hwnd,
             active_window_title=str(result.get("active_window_title") or active_window_title or ""),
             active_process=str(result.get("active_process") or active_process or ""),
             active_conversation=str(result.get("active_conversation") or active_conversation or ""),

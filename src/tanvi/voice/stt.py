@@ -11,6 +11,15 @@ from tanvi.utils.logger import get_logger
 logger = get_logger("STT")
 
 DEFAULT_GENERIC_PROMPT = "T.A.N.V.I., desktop, screen, timer, WhatsApp, email, message, file."
+# Always appended to the recognition prompt so command words and spoken usernames are transcribed reliably.
+COMMAND_VOCABULARY = (
+    "Draft a message. Send it. Yes, same person. That's him. "
+    "WhatsApp username @chaitanya_joshi31 (at sign, underscore, digits)."
+)
+# Whisper confidence heuristics: below this average log-probability, or above this no-speech
+# probability, the transcript is treated as uncertain and TANVI asks before acting on it.
+UNCERTAIN_AVG_LOGPROB = -1.0
+UNCERTAIN_NO_SPEECH_PROB = 0.6
 
 
 class SpeechToText:
@@ -36,6 +45,8 @@ class SpeechToText:
         self.offline_model_size = offline_model_size
         self._local_whisper = None
         self.prompt_context = (prompt_context or "").strip() or DEFAULT_GENERIC_PROMPT
+        self._context_terms = []  # recent contact names / handles to bias recognition
+        self.last_transcript_uncertain = False
 
         # Always-open rolling pre-roll mic ring buffer (prevents clipping first 100-200ms)
         self.always_open_mic = always_open_mic
@@ -99,6 +110,37 @@ class SpeechToText:
         with self._audio_lock:
             self._ring_buffer.clear()
 
+    def add_context_terms(self, terms) -> None:
+        """Remembers up to 8 recent names (e.g. the verified WhatsApp contact) to bias recognition."""
+        for term in terms or ():
+            t = str(term or "").strip()
+            if not t or len(t) > 60:
+                continue
+            if t in self._context_terms:
+                self._context_terms.remove(t)
+            self._context_terms.append(t)
+        self._context_terms = self._context_terms[-8:]
+
+    def recognition_prompt(self) -> str:
+        """Base prompt + command vocabulary + recent contact names (kept short for Whisper)."""
+        parts = [self.prompt_context, COMMAND_VOCABULARY]
+        if self._context_terms:
+            parts.append("Contacts: " + ", ".join(self._context_terms) + ".")
+        return " ".join(p for p in parts if p)[:800]
+
+    @staticmethod
+    def _segments_uncertain(segments) -> bool:
+        """True when any segment has low confidence or looks like non-speech."""
+        for seg in segments or ():
+            get = seg.get if isinstance(seg, dict) else (lambda k, _s=seg: getattr(_s, k, None))
+            avg_lp = get("avg_logprob")
+            no_speech = get("no_speech_prob")
+            if isinstance(avg_lp, (int, float)) and avg_lp < UNCERTAIN_AVG_LOGPROB:
+                return True
+            if isinstance(no_speech, (int, float)) and no_speech > UNCERTAIN_NO_SPEECH_PROB:
+                return True
+        return False
+
     def _transcribe_offline(self, audio_data: np.ndarray) -> str:
         """Offline fallback transcription using local faster-whisper when Groq is unreachable."""
         try:
@@ -115,10 +157,12 @@ class SpeechToText:
             segments, _ = self._local_whisper.transcribe(
                 audio_data.astype(np.float32),
                 language=self.language if self.language else "en",
-                initial_prompt=self.prompt_context,
+                initial_prompt=self.recognition_prompt(),
                 beam_size=2,
                 vad_filter=True,
             )
+            segments = list(segments)
+            self.last_transcript_uncertain = self._segments_uncertain(segments)
             text = " ".join(seg.text.strip() for seg in segments if seg.text).strip()
             from tanvi.utils.logger import redact_sensitive_text
             logger.info(f"Offline Whisper transcribed: {redact_sensitive_text(text, 'transcript')}")
@@ -254,6 +298,7 @@ class SpeechToText:
         if not np.all(np.isfinite(audio_data)):
             return ""
 
+        self.last_transcript_uncertain = False
         rms = float(np.sqrt(np.mean(audio_data ** 2)))
         if rms < 0.003:
             return ""
@@ -276,9 +321,11 @@ class SpeechToText:
                 "model": self.model_size,
                 "language": self.language,
                 "temperature": 0.0,
+                "response_format": "verbose_json",
             }
-            if self.prompt_context:
-                data_payload["prompt"] = self.prompt_context
+            prompt = self.recognition_prompt()
+            if prompt:
+                data_payload["prompt"] = prompt
 
             response = requests.post(
                 "https://api.groq.com/openai/v1/audio/transcriptions",
@@ -288,7 +335,9 @@ class SpeechToText:
                 timeout=10,
             )
             response.raise_for_status()
-            text = response.json().get("text", "").strip()
+            payload = response.json()
+            text = (payload.get("text") or "").strip()
+            self.last_transcript_uncertain = self._segments_uncertain(payload.get("segments"))
             return self._filter_hallucinations(text)
 
         except Exception as e:

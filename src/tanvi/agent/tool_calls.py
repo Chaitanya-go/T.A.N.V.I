@@ -13,6 +13,26 @@ from tanvi.utils.logger import get_logger
 logger = get_logger("ToolCalls")
 
 
+def split_task_calls(tool_calls: List[dict]):
+    """Pulls start_task / task_control calls out of native calls: (other_calls, task_goal, task_commands)."""
+    rest, goal, commands = [], None, []
+    for tc in tool_calls or []:
+        name = tc.get("name", "").strip().lower() if isinstance(tc, dict) and isinstance(tc.get("name"), str) else ""
+        args = tc.get("args") if isinstance(tc, dict) and isinstance(tc.get("args"), dict) else {}
+        if name == "start_task":
+            g = args.get("goal")
+            if isinstance(g, str) and g.strip():
+                goal = g.strip()
+        elif name == "task_control":
+            cmd = args.get("command")
+            if isinstance(cmd, str) and cmd.strip():
+                detail = args.get("detail")
+                commands.append((cmd.strip().lower(), detail.strip() if isinstance(detail, str) else ""))
+        else:
+            rest.append(tc)
+    return rest, goal, commands
+
+
 def split_native_tool_calls(tool_calls: List[dict], registry=GLOBAL_ACTION_REGISTRY):
     """Returns (action_calls, search_query, screen_focus, memories_to_save, memories_to_forget, speed_val)."""
     action_calls: List[ActionCall] = []
@@ -22,6 +42,7 @@ def split_native_tool_calls(tool_calls: List[dict], registry=GLOBAL_ACTION_REGIS
     memories_to_forget = []
     speed_val = None
 
+    tool_calls, _, _ = split_task_calls(tool_calls)
     for tc in tool_calls:
         if not isinstance(tc, dict):
             logger.warning(f"Rejected malformed native tool call (expected dict, got {type(tc).__name__}).")
@@ -57,7 +78,7 @@ def split_native_tool_calls(tool_calls: List[dict], registry=GLOBAL_ACTION_REGIS
 
 _TAG_RE = {
     name: re.compile(rf"<{name}>(.*?)</{name}>", re.IGNORECASE | re.DOTALL)
-    for name in ("ACTION", "SEARCH", "SCREEN", "MEMORY", "SPEED")
+    for name in ("ACTION", "SEARCH", "SCREEN", "MEMORY", "SPEED", "TASK")
 }
 
 
@@ -71,6 +92,8 @@ class ParsedReply:
     speed: Optional[str] = None
     memories_to_save: List[str] = field(default_factory=list)
     memories_to_forget: List[str] = field(default_factory=list)
+    task_goal: Optional[str] = None
+    task_commands: List[tuple] = field(default_factory=list)  # (command, detail)
 
 
 def _first(tag: str, text: str) -> Optional[str]:
@@ -82,6 +105,7 @@ def parse_reply(full_response: str, native_calls: List[dict], registry=GLOBAL_AC
     """Native tool calls take precedence; XML tags in the text are used only when no native call was made."""
     calls = list(native_calls) if isinstance(native_calls, (list, tuple)) else []
     if calls:
+        _, task_goal, task_commands = split_task_calls(calls)
         n_actions, n_search, n_screen, n_save, n_forget, n_speed = split_native_tool_calls(calls, registry)
         return ParsedReply(
             actions=n_actions,
@@ -90,9 +114,25 @@ def parse_reply(full_response: str, native_calls: List[dict], registry=GLOBAL_AC
             speed=n_speed,
             memories_to_save=n_save,
             memories_to_forget=n_forget,
+            task_goal=task_goal,
+            task_commands=task_commands,
         )
+    tag_actions, task_goal, task_commands = [], _first("TASK", full_response) or None, []
+    for raw in _TAG_RE["ACTION"].findall(full_response):
+        name, _, param = raw.partition(":")
+        key = name.strip().lower()
+        if key == "start_task" and param.strip():
+            task_goal = task_goal or param.strip()
+        elif key == "task_control":
+            cmd, _, detail = param.strip().partition("|")
+            if cmd.strip():
+                task_commands.append((cmd.strip().lower(), detail.strip()))
+        else:
+            tag_actions.append(parse_action(raw, source="tag", registry=registry))
     return ParsedReply(
-        actions=[parse_action(a, source="tag", registry=registry) for a in _TAG_RE["ACTION"].findall(full_response)],
+        task_goal=task_goal,
+        task_commands=task_commands,
+        actions=tag_actions,
         search_query=_first("SEARCH", full_response),
         screen_focus=_first("SCREEN", full_response),
         speed=_first("SPEED", full_response),

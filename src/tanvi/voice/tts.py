@@ -24,6 +24,16 @@ except ImportError:
 logger = get_logger("TTS")
 
 
+def playback_timeout(duration_s: float, text: str) -> float:
+    """
+    How long to let one audio clip play before giving up on a stuck player.
+    Uses the clip's real length when known (plus a margin); otherwise ~12 characters per second.
+    """
+    if duration_s and duration_s > 0:
+        return duration_s + 2.5
+    return max(5.0, len(text or "") / 12.0 + 4.0)
+
+
 def split_speech_chunks(text: str, max_len: int = 320):
     """Splits long speech into natural sentence/clause chunks instead of truncating text."""
     clean = (text or "").strip()
@@ -307,9 +317,17 @@ class TextToSpeech:
 
                     open_res = mci(f'open "{output_file}" alias {alias}', None, 0, None)
                     if open_res == 0:
+                        mci(f"set {alias} time format milliseconds", None, 0, None)
+                        len_buf = ctypes.create_unicode_buffer(32)
+                        duration_s = 0.0
+                        if mci(f"status {alias} length", len_buf, 32, None) == 0:
+                            try:
+                                duration_s = int(len_buf.value) / 1000.0
+                            except ValueError:
+                                duration_s = 0.0
                         mci(f"play {alias}", None, 0, None)
                         play_start = time.time()
-                        max_play_time = max(12.0, len(text) * 0.25)
+                        max_play_time = playback_timeout(duration_s, text)
 
                         while True:
                             with self._state_lock:
