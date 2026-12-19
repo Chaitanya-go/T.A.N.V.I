@@ -21,6 +21,7 @@ from tanvi.actions.common import (
     send_to_recycle_bin,
 )
 from tanvi.actions.write_paths import (
+    atomic_overwrite_if_unchanged,
     atomic_write_new_file,
     get_file_identity,
     resolve_folder_path,
@@ -492,7 +493,13 @@ class FilesMixin:
         description="Writes text or Word (.docx) content to a file under protected-path shield and confirmation.",
         param_description="'filepath | content'",
     )
-    def write_file(self, param: str, confirmed: bool = False, allow_overwrite: bool = False) -> dict:
+    def write_file(
+        self,
+        param: str,
+        confirmed: bool = False,
+        allow_overwrite: bool = False,
+        expected_file_identity=None,
+    ) -> dict:
         """Writes content to a file with Safety Shield protection and atomic race-safe overwrite checks."""
         parts = param.partition("|")
         raw_path = parts[0].strip().strip('"').strip("'")
@@ -524,6 +531,7 @@ class FilesMixin:
                 "content": content,
                 "allow_overwrite": exists_now,
                 "allow_overwrite_path": os.path.abspath(filepath) if exists_now else None,
+                "expected_file_identity": get_file_identity(filepath) if exists_now else None,
                 "message": (
                     f"'{file_basename}' already exists and will be overwritten. Do you approve?"
                     if (confirmed and exists_now)
@@ -536,9 +544,22 @@ class FilesMixin:
             try:
                 if filepath.lower().endswith(".docx"):
                     title = os.path.splitext(file_basename)[0].replace("_", " ")
-                    self._save_docx(filepath, title, content, allow_overwrite=allow_overwrite)
+                    try:
+                        self._save_docx(
+                            filepath,
+                            title,
+                            content,
+                            allow_overwrite=allow_overwrite,
+                            expected_file_identity=expected_file_identity,
+                        )
+                    except ValueError as ov_err:
+                        return {"success": False, "verified": False, "message": str(ov_err)}
                 elif not allow_overwrite:
                     atomic_write_new_file(filepath, content)
+                elif expected_file_identity is not None:
+                    ok, ov_err = atomic_overwrite_if_unchanged(filepath, content, expected_file_identity)
+                    if not ok:
+                        return {"success": False, "verified": False, "message": ov_err}
                 else:
                     with open(filepath, "w", encoding="utf-8") as f:
                         f.write(content)
@@ -552,6 +573,7 @@ class FilesMixin:
                     "content": content,
                     "allow_overwrite": True,
                     "allow_overwrite_path": os.path.abspath(filepath),
+                    "expected_file_identity": get_file_identity(filepath),
                     "message": f"'{file_basename}' now exists and will be overwritten. Do you approve?",
                 }
             if not os.path.isfile(filepath):

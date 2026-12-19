@@ -258,3 +258,45 @@ def atomic_write_new_file(filepath: str, data: Union[bytes, str]) -> None:
             os.unlink(tmp_path)
         except OSError:
             pass
+
+
+def atomic_overwrite_if_unchanged(
+    filepath: str,
+    data: Union[bytes, str],
+    expected_file_identity: Optional[Tuple[int, int, int, int]],
+) -> Tuple[bool, str]:
+    """
+    Opens an existing file without O_TRUNC, validates fstat identity against approved
+    expected_file_identity, and only then truncates and rewrites through the open descriptor.
+    """
+    if expected_file_identity is None:
+        return False, "Missing approved file identity for overwrite."
+    abs_path = os.path.abspath(filepath)
+    flags = os.O_RDWR | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(abs_path, flags)
+    except FileNotFoundError:
+        return False, f"Approved overwrite target '{os.path.basename(abs_path)}' no longer exists."
+    except OSError as e:
+        return False, f"Could not open '{os.path.basename(abs_path)}' for overwrite: {e}"
+    try:
+        st = os.fstat(fd)
+        live_id = (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+        if live_id != tuple(expected_file_identity):
+            return False, f"File '{os.path.basename(abs_path)}' was modified or replaced after approval; overwrite cancelled."
+        payload = bytes(data) if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        view = memoryview(payload)
+        written = 0
+        while written < len(payload):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("Short write while updating file.")
+            written += n
+        return True, ""
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass

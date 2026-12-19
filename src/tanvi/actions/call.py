@@ -11,6 +11,34 @@ from typing import Optional
 from tanvi.actions.registry import ActionSpec, GLOBAL_ACTION_REGISTRY
 
 ACTION_NAME_RE = re.compile(r"^[a-z0-9_]+$")
+_UI_REF_RE = re.compile(r"^@?e\d+$", re.IGNORECASE)
+
+
+def parse_ui_target_param(action_name: str, param: str) -> tuple[str, str, str]:
+    """
+    Canonical UI target parser shared across ActionGate, ActionRunner, PendingApproval, and InputMixin.
+    Returns (window_name, target_control_or_ref, text_payload).
+    Supports:
+      - uia_type: '@e1 | a | b', 'Window | @e1 | a | b', 'Window | Edit | a | b', or 'Edit | text'
+      - uia_click / click / grounded_click: '@e1', 'Window | @e1', or 'Window | Control'
+    """
+    act = (action_name or "").strip().lower()
+    raw = (param or "").strip()
+    if act == "uia_type":
+        first, sep, rest = raw.partition("|")
+        if not sep:
+            return "", raw, ""
+        f_s = first.strip()
+        if _UI_REF_RE.fullmatch(f_s):
+            return "", f_s, rest.strip()
+        if "|" in rest:
+            second, _, third = rest.partition("|")
+            return f_s, second.strip(), third.strip()
+        return "", f_s, rest.strip()
+    head, sep, tail = raw.partition("|")
+    if sep:
+        return head.strip(), tail.strip(), ""
+    return "", head.strip(), ""
 
 
 def is_valid_action_name(name: str) -> bool:
@@ -108,6 +136,10 @@ def from_native_call(tc: dict, registry=GLOBAL_ACTION_REGISTRY) -> ActionCall:
                 )
         else:
             param = ""
+        if spec.param_required and not param.strip():
+            raise ValueError(
+                f"Missing required argument '{spec.param_name or 'param'}' for action '{canonical}'."
+            )
     else:
         raw_val = args.get("param", next(iter(args.values()), None))
         if raw_val is None:

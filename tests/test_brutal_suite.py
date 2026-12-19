@@ -49,7 +49,18 @@ class TestBrutalSuite(unittest.TestCase):
         )
         fake_user32 = MagicMock()
         fake_user32.GetSystemMetrics.side_effect = lambda idx: 1920 if idx == 0 else 1080
-        fake_user32.GetCursorPos.return_value = True
+        _cur = [0, 0]
+
+        def _set_pos(cx, cy):
+            _cur[0], _cur[1] = cx, cy
+            return True
+
+        def _get_pos(ptr):
+            ptr._obj.x, ptr._obj.y = _cur[0], _cur[1]
+            return True
+
+        fake_user32.SetCursorPos.side_effect = _set_pos
+        fake_user32.GetCursorPos.side_effect = _get_pos
         fake_user32.MapVirtualKeyW.return_value = 0
         cls.hands._user32 = fake_user32
         cls.vision = ScreenVision()
@@ -224,7 +235,7 @@ class TestBrutalSuite(unittest.TestCase):
         # Empty / whitespace-only
         res_empty = self.hands.execute_action("type:    ")
         self.assertFalse(res_empty["success"])
-        self.assertIn("No text provided", res_empty["message"])
+        self.assertTrue("No text provided" in res_empty["message"] or "Missing required parameter" in res_empty["message"])
 
     # =========================================================================
     # TIER 4: HOTKEY ENGINE (EASY -> COMPLEX -> ADVERSARIAL)

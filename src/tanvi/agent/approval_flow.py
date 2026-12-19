@@ -12,10 +12,12 @@ from typing import Any, Callable, List, Optional
 
 from tanvi.actions.call import ActionCall, parse_action
 from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
+from tanvi.actions.write_paths import get_file_identity
 from tanvi.agent.action_runner import (
     ActionRunner,
     StepStatus,
     arm_pending_permission,
+    dependent_input_blocked_reason,
     is_dry_run_active,
 )
 from tanvi.agent.approvals import ApprovalStore, PendingApproval
@@ -286,6 +288,7 @@ def handle_reply(
                         reason=overwrite_msg,
                         rule_id="overwrite.rerouted_destination",
                         overwrite_confirmed_path=new_path,
+                        expected_file_identity=get_file_identity(new_path),
                         created_at=time.monotonic(),
                     )
                     if arm_pending_permission(
@@ -392,6 +395,10 @@ def handle_reply(
                 skip_permission_and_commands=True,
             )
         elif remaining and res.get("success"):
+            blocked_reason = dependent_input_blocked_reason(approved_call, res, remaining, hands=hands)
+            if blocked_reason:
+                say(blocked_reason)
+                return True
             resume_remaining_actions(
                 remaining,
                 user_goal or user_text,

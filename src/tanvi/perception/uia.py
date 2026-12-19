@@ -158,6 +158,7 @@ class WindowsUIAutomation:
                         pname = ""
                     windows.append({
                         "hwnd": hwnd,
+                        "pid": pid,
                         "title": title,
                         "class": cls_name,
                         "process": pname
@@ -881,19 +882,32 @@ class WindowsUIAutomation:
         if is_sensitive_ui_control(ctrl.get("name", ""), ctrl.get("automation_id", ""), is_password=(raw_pw is True or raw_pw == 1)):
             return {"success": False, "rejected": True, "error_code": "sensitive", "message": f"Refusing to enter text into sensitive or password control '{ctrl['name']}'."}
 
-        # 1. Try ValuePattern (100% background input); separate mutation from readback verification
+        # 1. Try ValuePattern (100% background input); acquire pattern BEFORE mutation, mark mutation_attempted BEFORE SetValue
         val_pat = None
-        mutated = False
         try:
             punk = el.GetCurrentPattern(uia_client.UIA_ValuePatternId)
             if punk:
                 val_pat = punk.QueryInterface(uia_client.IUIAutomationValuePattern)
-                val_pat.SetValue(text)
-                mutated = True
         except Exception as e:
-            logger.debug(f"ValuePattern.SetValue failed before mutation for '{target_name}': {e}")
+            logger.debug(f"ValuePattern lookup unavailable for '{target_name}': {type(e).__name__}")
+            val_pat = None
 
-        if mutated and val_pat is not None:
+        if val_pat is not None:
+            mutation_attempted = True
+            try:
+                val_pat.SetValue(text)
+            except Exception as e:
+                logger.warning(f"ValuePattern.SetValue failed after mutation attempt for '{ctrl['name']}': {type(e).__name__}")
+                return {
+                    "success": False,
+                    "verified": False,
+                    "uncertain": mutation_attempted,
+                    "error_code": "uncertain_mutation",
+                    "method": "value_pattern",
+                    "control": ctrl["name"],
+                    "center": ctrl["center"],
+                    "message": f"Setting text on '{ctrl['name']}' failed ({type(e).__name__}); not retrying via focus/clipboard.",
+                }
             try:
                 readback = val_pat.CurrentValue
             except Exception:
@@ -901,6 +915,7 @@ class WindowsUIAutomation:
                     "success": False,
                     "verified": False,
                     "uncertain": True,
+                    "error_code": "uncertain_mutation",
                     "method": "value_pattern",
                     "control": ctrl["name"],
                     "center": ctrl["center"],
@@ -910,10 +925,12 @@ class WindowsUIAutomation:
                 return {
                     "success": False,
                     "verified": False,
+                    "uncertain": True,
+                    "error_code": "uncertain_verification_mismatch",
                     "method": "value_pattern",
                     "control": ctrl["name"],
                     "center": ctrl["center"],
-                    "message": f"Verification failed after setting text on '{ctrl['name']}'.",
+                    "message": f"Verification failed after setting text on '{ctrl['name']}' (not retrying).",
                 }
             logger.info(f"⚡ UIA background text set for '{ctrl['name']}' (len={len(text)})")
             return {

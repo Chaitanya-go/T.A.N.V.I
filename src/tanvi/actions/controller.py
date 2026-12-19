@@ -54,12 +54,25 @@ class DesktopController(
 
         logger.info("Desktop Controller (Hands) online with UIA, Focus Shield, Local Vision & Recycle Bin Safety Net.")
 
-    def execute_action(self, action_string, confirmed: bool = False, allow_overwrite: bool = False) -> dict:
+    def execute_action(
+        self,
+        action_string,
+        confirmed: bool = False,
+        allow_overwrite: bool = False,
+        abort_check=None,
+        expected_file_identity=None,
+        force=None,
+        expected_process_pids=None,
+        expected_process_create_times=None,
+    ) -> dict:
         """
         Routes an ActionCall or legacy '<ACTION>type: parameter</ACTION>' string
         through GLOBAL_ACTION_REGISTRY to the matching domain handler.
         """
         from tanvi.actions.call import ActionCall, parse_action
+
+        if abort_check and abort_check():
+            return {"success": False, "aborted": True, "message": "Action cancelled before dispatch."}
 
         call = action_string if isinstance(action_string, ActionCall) else parse_action(action_string)
         action_type = call.name
@@ -76,6 +89,8 @@ class DesktopController(
         spec = call.spec
         if not spec:
             return {"success": False, "message": f"Unknown action type '{action_type}'."}
+        if spec.param_required and not param.strip():
+            return {"success": False, "message": f"Missing required parameter for action '{spec.name}'."}
 
         handler = getattr(self, spec.handler_name, None)
         if not handler:
@@ -87,6 +102,16 @@ class DesktopController(
             kwargs["confirmed"] = confirmed
         if "allow_overwrite" in sig.parameters:
             kwargs["allow_overwrite"] = allow_overwrite
+        if "abort_check" in sig.parameters and abort_check is not None:
+            kwargs["abort_check"] = abort_check
+        if "expected_file_identity" in sig.parameters and expected_file_identity is not None:
+            kwargs["expected_file_identity"] = expected_file_identity
+        if "force" in sig.parameters and force is not None:
+            kwargs["force"] = force
+        if "expected_process_pids" in sig.parameters and expected_process_pids is not None:
+            kwargs["expected_process_pids"] = expected_process_pids
+        if "expected_process_create_times" in sig.parameters and expected_process_create_times is not None:
+            kwargs["expected_process_create_times"] = expected_process_create_times
 
         if spec.param_name == "":
             return handler(**kwargs)

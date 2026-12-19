@@ -365,23 +365,53 @@ class AppsMixin:
         param_description="Application name or 'window'",
         param_required=False,
     )
-    def close_application(self, param: str, confirmed: bool = False, force: bool = False) -> dict:
+    def close_application(
+        self,
+        param: str,
+        confirmed: bool = False,
+        force: bool = False,
+        expected_process_pids=None,
+        expected_process_create_times=None,
+        abort_check=None,
+    ) -> dict:
         """
         Safely closes a running application or active window:
-        - Requires disambiguation when multiple exact process instances exist.
-        - Prefers graceful UIA Close / WM_CLOSE before forceful termination.
+        - Requires disambiguation when multiple exact process instances exist unless a specific PID or 'all' is selected.
+        - Binds process PID and creation time cleanly across graceful close and force-close.
+        - Prefers graceful UIA Close / WM_CLOSE on the selected PID's windows before forceful termination.
         - Preserves unsaved-work dialogs cleanly without killing the process.
         """
+        def _cancelled() -> bool:
+            return abort_check is not None and bool(abort_check())
+
+        def _proc_ctime(proc_obj) -> object:
+            try:
+                ct = proc_obj.info.get("create_time") if isinstance(getattr(proc_obj, "info", None), dict) else None
+                if ct is None and callable(getattr(proc_obj, "create_time", None)):
+                    ct = proc_obj.create_time()
+                if isinstance(ct, (int, float)) and not isinstance(ct, bool):
+                    return round(float(ct), 3)
+            except Exception:
+                pass
+            return None
+
+        if _cancelled():
+            return {"success": False, "aborted": True, "message": "Cancelled application close."}
+
         raw_param = (param or "").strip()
         selected_pid = None
+        allow_all = False
         if "|" in raw_param:
-            head_p, tail_p = [x.strip() for x in raw_param.split("|", 1)]
-            m_pid = re.search(r"pid\s*[:=]\s*(\d+)", tail_p, re.IGNORECASE)
-            if m_pid:
-                selected_pid = int(m_pid.group(1))
-            if tail_p.lower() in ("force", "kill"):
-                force = True
-            app_name = head_p
+            parts_p = [x.strip() for x in raw_param.split("|")]
+            app_name = parts_p[0]
+            for mod_p in parts_p[1:]:
+                m_pid = re.search(r"pid\s*[:=]\s*(\d+)", mod_p, re.IGNORECASE)
+                if m_pid:
+                    selected_pid = int(m_pid.group(1))
+                elif mod_p.lower() in ("force", "kill"):
+                    force = True
+                elif mod_p.lower() in ("all", "all_instances"):
+                    allow_all = True
         else:
             app_name = raw_param
         clean_name = app_name.lower().replace(".exe", "").strip()
@@ -439,8 +469,16 @@ class AppsMixin:
             if raw_base:
                 exact_targets.add(raw_base if raw_base.endswith(".exe") else f"{raw_base}.exe")
 
+        bound_pid_set = set(int(p) for p in expected_process_pids) if expected_process_pids else set()
+        bound_ctime_map = {}
+        if expected_process_pids and expected_process_create_times and len(expected_process_pids) == len(expected_process_create_times):
+            for bp, bct in zip(expected_process_pids, expected_process_create_times):
+                if bp is not None and bct is not None:
+                    bound_ctime_map[int(bp)] = float(bct)
+
         matched_procs = []
         matched_names = []
+        matched_ctimes = []
         for proc in psutil.process_iter(["pid", "name"]):
             try:
                 p_name = (proc.info.get("name") or "").lower()
@@ -448,8 +486,14 @@ class AppsMixin:
                 if p_name and p_name in exact_targets:
                     if selected_pid is not None and p_pid != selected_pid:
                         continue
+                    if bound_pid_set and p_pid not in bound_pid_set:
+                        continue
+                    pct = _proc_ctime(proc)
+                    if p_pid in bound_ctime_map and pct is not None and abs(pct - bound_ctime_map[p_pid]) > 0.5:
+                        continue
                     matched_procs.append(proc)
                     matched_names.append(p_name)
+                    matched_ctimes.append(pct)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
 
@@ -457,7 +501,7 @@ class AppsMixin:
             return {"success": False, "message": f"Could not find running exact process for '{app_name}'."}
 
         matched_pids = tuple(getattr(p, "pid", None) for p in matched_procs if getattr(p, "pid", None) is not None)
-        if len(matched_procs) > 1 and selected_pid is None and not confirmed:
+        if len(matched_procs) > 1 and selected_pid is None and not allow_all and not bound_pid_set:
             return {
                 "success": False,
                 "requires_permission": True,
@@ -467,13 +511,16 @@ class AppsMixin:
                 "param": app_name,
                 "expected_process_pids": matched_pids,
                 "expected_process_names": tuple(sorted(set(matched_names))),
+                "expected_process_create_times": tuple(ct for ct in matched_ctimes if ct is not None),
                 "message": (
                     f"Found {len(matched_procs)} running instances of '{app_name}' "
-                    f"(PIDs: {', '.join(str(p) for p in matched_pids[:5])}). Should I close them?"
+                    f"(PIDs: {', '.join(str(p) for p in matched_pids[:5])}). Specify which PID or confirm closing all."
                 ),
             }
 
-        # Step 1: Attempt graceful UIA / WM_CLOSE on windows belonging to matched processes
+        target_pid_set = {selected_pid} if selected_pid is not None else (bound_pid_set if bound_pid_set else set(matched_pids))
+
+        # Step 1: Attempt graceful UIA / WM_CLOSE ONLY on windows belonging to the selected/bound PID(s)
         graceful_attempted = False
         if self.uia and self.uia.is_available():
             try:
@@ -481,35 +528,49 @@ class AppsMixin:
             except Exception:
                 open_wins = []
             for w in open_wins:
+                if _cancelled():
+                    return {"success": False, "aborted": True, "message": "Cancelled application close during graceful window shutdown."}
                 w_hwnd = w.get("hwnd")
+                w_pid = w.get("pid")
                 w_proc = (w.get("process") or "").lower()
-                if w_hwnd and w_proc in exact_targets:
-                    graceful_attempted = True
-                    close_res = self.uia.close_window(w_hwnd)
-                    if isinstance(close_res, dict) and close_res.get("success") is False:
-                        return {
-                            "success": False,
-                            "verified": False,
-                            "pending_dialog": True,
-                            "message": close_res.get("message") or f"'{app_name}' opened a dialog or stayed open after graceful close.",
-                        }
+                if not w_hwnd or w_proc not in exact_targets:
+                    continue
+                if w_pid is not None and target_pid_set and w_pid not in target_pid_set:
+                    continue
+                if w_pid is None and (selected_pid is not None or len(matched_procs) > 1):
+                    continue
+                graceful_attempted = True
+                close_res = self.uia.close_window(w_hwnd)
+                if isinstance(close_res, dict) and close_res.get("success") is False:
+                    return {
+                        "success": False,
+                        "verified": False,
+                        "pending_dialog": True,
+                        "message": close_res.get("message") or f"'{app_name}' opened a dialog or stayed open after graceful close.",
+                    }
 
         if graceful_attempted:
             psutil.wait_procs(matched_procs, timeout=0.6)
             still_alive = []
             still_procs = []
+            still_ctimes = []
             for proc in psutil.process_iter(["pid", "name"]):
                 try:
                     p_name = (proc.info.get("name") or "").lower()
                     p_pid = proc.info.get("pid") or getattr(proc, "pid", None)
-                    if p_name and p_name in exact_targets and (selected_pid is None or p_pid == selected_pid):
+                    if p_name and p_name in exact_targets and (not target_pid_set or p_pid in target_pid_set):
+                        pct = _proc_ctime(proc)
+                        if p_pid in bound_ctime_map and pct is not None and abs(pct - bound_ctime_map[p_pid]) > 0.5:
+                            continue
                         still_alive.append(p_name)
                         still_procs.append(proc)
+                        still_ctimes.append(pct)
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     continue
         else:
             still_procs = list(matched_procs)
             still_alive = [((p.info.get("name") or "").lower()) for p in still_procs]
+            still_ctimes = list(matched_ctimes)
 
         if not still_procs:
             return {
@@ -520,22 +581,30 @@ class AppsMixin:
                 "message": f"Closed {app_name} gracefully.",
             }
 
-        # Step 2: Require explicit force confirmation before forceful psutil.terminate() when graceful didn't finish
+        # Step 2: Require explicit separate force confirmation before forceful psutil.terminate()
         if not force:
+            pid_suffix = f" | pid={selected_pid}" if selected_pid is not None else (" | all" if allow_all else "")
             return {
                 "success": False,
                 "requires_permission": True,
                 "needs_force_close": True,
                 "action_type": "close_app",
                 "target": app_name,
-                "param": f"{app_name} | force",
+                "param": f"{app_name}{pid_suffix} | force",
                 "expected_process_pids": tuple(getattr(p, "pid", None) for p in still_procs if getattr(p, "pid", None) is not None),
                 "expected_process_names": tuple(sorted(set(still_alive))),
+                "expected_process_create_times": tuple(ct for ct in still_ctimes if ct is not None),
                 "message": f"'{app_name}' is still running cleanly after graceful close. Should I force-close it?",
             }
 
         for proc in still_procs:
+            if _cancelled():
+                return {"success": False, "aborted": True, "message": "Cancelled application termination."}
             try:
+                p_pid = getattr(proc, "pid", None)
+                pct = _proc_ctime(proc)
+                if p_pid in bound_ctime_map and pct is not None and abs(pct - bound_ctime_map[p_pid]) > 0.5:
+                    continue
                 proc.terminate()
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
@@ -545,7 +614,10 @@ class AppsMixin:
             try:
                 p_name = (proc.info.get("name") or "").lower()
                 p_pid = proc.info.get("pid") or getattr(proc, "pid", None)
-                if p_name and p_name in exact_targets and (selected_pid is None or p_pid == selected_pid):
+                if p_name and p_name in exact_targets and (not target_pid_set or p_pid in target_pid_set):
+                    pct = _proc_ctime(proc)
+                    if p_pid in bound_ctime_map and pct is not None and abs(pct - bound_ctime_map[p_pid]) > 0.5:
+                        continue
                     remaining.append(p_name)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue

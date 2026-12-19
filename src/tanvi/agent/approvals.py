@@ -81,6 +81,7 @@ class PendingApproval:
     expected_file_identity: Optional[Tuple[int, int, int, int]] = None
     expected_process_pids: Tuple[int, ...] = ()
     expected_process_names: Tuple[str, ...] = ()
+    expected_process_create_times: Tuple[float, ...] = ()
     active_window_title: str = ""
     active_process: str = ""
     active_conversation: str = ""
@@ -139,6 +140,7 @@ class PendingApproval:
             "expected_file_identity": list(self.expected_file_identity) if self.expected_file_identity is not None else None,
             "expected_process_pids": list(self.expected_process_pids),
             "expected_process_names": list(self.expected_process_names),
+            "expected_process_create_times": list(self.expected_process_create_times),
             "active_window_title": self.active_window_title,
             "active_process": self.active_process,
             "active_conversation": self.active_conversation,
@@ -179,6 +181,7 @@ class PendingApproval:
             call=new_call,
             target=new_path,
             overwrite_confirmed_path=keep_overwrite,
+            expected_file_identity=self.expected_file_identity if keep_overwrite else None,
             raw_action_type=new_call.name,
             raw_param=new_param,
         )
@@ -197,6 +200,8 @@ class PendingApproval:
         external_tainted: bool = False,
         has_typed: bool = False,
         is_messaging_turn: bool = False,
+        expected_recipient: str = "",
+        expected_draft: str = "",
         expected_hwnd: Optional[int] = None,
         expected_pid: Optional[int] = None,
         expected_control_name: str = "",
@@ -206,6 +211,7 @@ class PendingApproval:
         expected_file_identity: Optional[Tuple[int, int, int, int]] = None,
         expected_process_pids: Tuple[int, ...] = (),
         expected_process_names: Tuple[str, ...] = (),
+        expected_process_create_times: Tuple[float, ...] = (),
         active_window_title: str = "",
         active_process: str = "",
         active_conversation: str = "",
@@ -247,6 +253,8 @@ class PendingApproval:
             kind="send_message" if is_send else "action",
             expected_hwnd=expected_hwnd,
             expected_pid=expected_pid,
+            expected_recipient=expected_recipient,
+            expected_draft=expected_draft,
             expected_control_name=expected_control_name,
             expected_automation_id=expected_automation_id,
             expected_ui_ref=expected_ui_ref,
@@ -254,6 +262,7 @@ class PendingApproval:
             expected_file_identity=tuple(expected_file_identity) if expected_file_identity is not None else None,
             expected_process_pids=tuple(expected_process_pids or ()),
             expected_process_names=tuple(expected_process_names or ()),
+            expected_process_create_times=tuple(expected_process_create_times or ()),
             active_window_title=active_window_title,
             active_process=active_process,
             active_conversation=active_conversation,
@@ -287,6 +296,7 @@ class PendingApproval:
         expected_file_identity: Optional[Tuple[int, int, int, int]] = None,
         expected_process_pids: Tuple[int, ...] = (),
         expected_process_names: Tuple[str, ...] = (),
+        expected_process_create_times: Tuple[float, ...] = (),
         active_window_title: str = "",
         active_process: str = "",
         active_conversation: str = "",
@@ -334,6 +344,7 @@ class PendingApproval:
             expected_file_identity=tuple(result["expected_file_identity"]) if result.get("expected_file_identity") is not None else (tuple(expected_file_identity) if expected_file_identity is not None else None),
             expected_process_pids=tuple(result.get("expected_process_pids") or expected_process_pids or ()),
             expected_process_names=tuple(result.get("expected_process_names") or expected_process_names or ()),
+            expected_process_create_times=tuple(result.get("expected_process_create_times") or expected_process_create_times or ()),
             active_window_title=str(result.get("active_window_title") or active_window_title or ""),
             active_process=str(result.get("active_process") or active_process or ""),
             active_conversation=str(result.get("active_conversation") or active_conversation or ""),
@@ -366,6 +377,7 @@ class PendingApproval:
         expected_file_identity: Optional[Tuple[int, int, int, int]] = None,
         expected_process_pids: Tuple[int, ...] = (),
         expected_process_names: Tuple[str, ...] = (),
+        expected_process_create_times: Tuple[float, ...] = (),
         active_window_title: str = "",
         active_process: str = "",
         active_conversation: str = "",
@@ -422,6 +434,7 @@ class PendingApproval:
             expected_file_identity=tuple(perm_dict["expected_file_identity"]) if perm_dict.get("expected_file_identity") is not None else (tuple(expected_file_identity) if expected_file_identity is not None else None),
             expected_process_pids=tuple(perm_dict.get("expected_process_pids") or expected_process_pids or ()),
             expected_process_names=tuple(perm_dict.get("expected_process_names") or expected_process_names or ()),
+            expected_process_create_times=tuple(perm_dict.get("expected_process_create_times") or expected_process_create_times or ()),
             active_window_title=str(perm_dict.get("active_window_title") or active_window_title or ""),
             active_process=str(perm_dict.get("active_process") or active_process or ""),
             active_conversation=str(perm_dict.get("active_conversation") or active_conversation or ""),

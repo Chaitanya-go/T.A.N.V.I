@@ -9,14 +9,24 @@ import zipfile
 from tanvi.actions.registry import action
 from tanvi.actions.common import logger
 from tanvi.actions.write_paths import (
+    atomic_overwrite_if_unchanged,
     atomic_write_new_file,
+    get_file_identity,
     plan_word_report,
 )
 from tanvi.safety.policy import is_protected_path
 
 
 class DocumentsMixin:
-    def _save_docx(self, filepath: str, title: str, content: str, *, allow_overwrite: bool = True) -> str:
+    def _save_docx(
+        self,
+        filepath: str,
+        title: str,
+        content: str,
+        *,
+        allow_overwrite: bool = True,
+        expected_file_identity=None,
+    ) -> str:
         """Writes valid, formatted Word (.docx) documents atomically without close-then-reopen TOCTOU races."""
         import docx
         doc = docx.Document()
@@ -55,6 +65,10 @@ class DocumentsMixin:
         os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
         if not allow_overwrite:
             atomic_write_new_file(filepath, data)
+        elif expected_file_identity is not None:
+            ok, ov_err = atomic_overwrite_if_unchanged(filepath, data, expected_file_identity)
+            if not ok:
+                raise ValueError(ov_err)
         else:
             with open(filepath, "wb") as f:
                 f.write(data)
@@ -83,7 +97,13 @@ class DocumentsMixin:
         description="Creates a formatted Microsoft Word (.docx) report and opens it.",
         param_description="'topic_or_path | title | content' or 'title | content'",
     )
-    def create_word_report(self, param: str, confirmed: bool = False, allow_overwrite: bool = False) -> dict:
+    def create_word_report(
+        self,
+        param: str,
+        confirmed: bool = False,
+        allow_overwrite: bool = False,
+        expected_file_identity=None,
+    ) -> dict:
         """Creates a formatted Microsoft Word document (.docx) and opens it in Word."""
         doc_path, title, content = self._plan_word_report(param)
 
@@ -103,12 +123,19 @@ class DocumentsMixin:
                 "param": f"{doc_path} | {title} | {content}",
                 "allow_overwrite": True,
                 "allow_overwrite_path": os.path.abspath(doc_path),
+                "expected_file_identity": get_file_identity(doc_path),
                 "message": f"'{os.path.basename(doc_path)}' already exists and will be overwritten. Do you approve?",
             }
 
         try:
             try:
-                self._save_docx(doc_path, title, content, allow_overwrite=allow_overwrite)
+                self._save_docx(
+                    doc_path,
+                    title,
+                    content,
+                    allow_overwrite=allow_overwrite,
+                    expected_file_identity=expected_file_identity,
+                )
             except FileExistsError:
                 return {
                     "success": False,
@@ -118,6 +145,7 @@ class DocumentsMixin:
                     "param": f"{doc_path} | {title} | {content}",
                     "allow_overwrite": True,
                     "allow_overwrite_path": os.path.abspath(doc_path),
+                    "expected_file_identity": get_file_identity(doc_path),
                     "message": f"'{os.path.basename(doc_path)}' now exists and will be overwritten. Do you approve?",
                 }
             except ValueError as ve:

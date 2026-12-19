@@ -14,8 +14,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tanvi.actions.call import from_native_call, parse_action
-from tanvi.actions.common import get_clipboard_sequence, set_clipboard
+from tanvi.actions.call import from_native_call, parse_action, parse_ui_target_param
+from tanvi.actions.common import get_clipboard, get_clipboard_sequence, set_clipboard
 from tanvi.actions.controller import DesktopController
 from tanvi.actions.input_ctrl import transform_screen_coords
 from tanvi.actions.write_paths import get_file_identity
@@ -29,6 +29,22 @@ from tanvi.safety.gate import ActionGate
 from tanvi.safety.policy import parse_hotkey
 from tanvi.safety.verdict import Decision, TurnContext
 from tanvi.utils.logger import redact_sensitive_text
+
+
+def _wire_cursor(user32_mock):
+    """Wires Win32 SetCursorPos/GetCursorPos cursor position tracking onto a user32 MagicMock."""
+    pos = [0, 0]
+
+    def _set(cx, cy):
+        pos[0], pos[1] = cx, cy
+        return True
+
+    def _get(ptr):
+        ptr._obj.x, ptr._obj.y = pos[0], pos[1]
+        return True
+
+    user32_mock.SetCursorPos.side_effect = _set
+    user32_mock.GetCursorPos.side_effect = _get
 
 
 def _make_orchestrator(fg_state=None):
@@ -64,8 +80,7 @@ def _make_orchestrator(fg_state=None):
     hands._user32 = MagicMock()
     hands._user32.GetSystemMetrics.side_effect = lambda idx: 1920 if idx in (0, 78) else (1080 if idx in (1, 79) else 0)
     hands._user32.GetForegroundWindow.side_effect = lambda: state.get("hwnd", 1001)
-    hands._user32.SetCursorPos.return_value = True
-    hands._user32.GetCursorPos.return_value = True
+    _wire_cursor(hands._user32)
     hands.get_foreground_window_info = lambda: {
         "active_hwnd": state.get("hwnd"),
         "active_pid": state.get("pid"),
@@ -86,9 +101,9 @@ def _make_orchestrator(fg_state=None):
     orch.llm.system_prompt = "You are TANVI."
     orch.llm.history = [{"role": "system", "content": "You are TANVI."}]
     orch.llm.last_tool_calls = []
-    orch.approval_store = ApprovalStore()
+    orch.approvals = ApprovalStore()
     orch.action_gate = ActionGate(dry_run=False)
-    orch._approval_store_obj = orch.approval_store
+    orch._approval_store_obj = orch.approvals
     orch._action_gate = orch.action_gate
     return orch
 
@@ -491,8 +506,7 @@ def test_07_physical_input_cleanup_on_error():
     hands = DesktopController(uia=None)
     hands._user32 = MagicMock()
     hands._user32.GetSystemMetrics.side_effect = lambda idx: 1920 if idx in (0, 78) else (1080 if idx in (1, 79) else 0)
-    hands._user32.SetCursorPos.return_value = True
-    hands._user32.GetCursorPos.return_value = True
+    _wire_cursor(hands._user32)
 
     def _boom_mouse(ev, *a):
         if ev == 0x0002:  # LEFTDOWN
@@ -752,8 +766,7 @@ def test_16_multimonitor_dpi_and_stale_capture():
     hands = DesktopController(uia=None)
     hands._user32 = MagicMock()
     hands._user32.GetSystemMetrics.side_effect = lambda idx: 1920 if idx in (0, 78) else (1080 if idx in (1, 79) else 0)
-    hands._user32.SetCursorPos.return_value = True
-    hands._user32.GetCursorPos.return_value = True
+    _wire_cursor(hands._user32)
     hands.last_capture_meta = {
         "monitor_rect": (-1920, 0, 0, 1080),
         "dpi_scale": 1.0,
@@ -762,6 +775,10 @@ def test_16_multimonitor_dpi_and_stale_capture():
     res_clk = hands.click_screen("0.5, 0.5")
     assert res_clk["success"] is True
     assert res_clk["coords"] == (960, 540)
+    assert res_clk["dispatched"] is True
+    assert res_clk["cursor_verified"] is True
+    assert res_clk["effect_verified"] is False
+    assert res_clk["verified"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -809,3 +826,372 @@ def test_18_desktop_handle_always_closed():
     with patch("tanvi.perception.vision.ctypes.windll", types.SimpleNamespace(user32=mock_u32)):
         assert vis.capture_screen() is None
     mock_u32.CloseDesktop.assert_called_once_with(8888)
+
+
+# ---------------------------------------------------------------------------
+# FINAL CORRECTION BATCH (#1-#11) — Independent Regression Tests
+# ---------------------------------------------------------------------------
+
+def test_19_canonical_uia_type_ref_binding_and_pipe_payload():
+    assert parse_ui_target_param("uia_type", "@e1 | hello") == ("", "@e1", "hello")
+    assert parse_ui_target_param("uia_type", "@e1 | a | b | c") == ("", "@e1", "a | b | c")
+    assert parse_ui_target_param("uia_type", "Notepad | @e2 | x | y") == ("Notepad", "@e2", "x | y")
+
+    fg = {"hwnd": 700, "pid": 7070, "title": "Windows PowerShell", "process": "powershell.exe", "conversation": "", "uncertain": False}
+    orch = _make_orchestrator(fg)
+    orch.hands.uia.is_available.return_value = True
+    snap = {
+        "ref": "@e1",
+        "name": "Editor",
+        "type": "Edit",
+        "automation_id": "ed1",
+        "enabled": True,
+        "is_password": False,
+        "is_sensitive": False,
+        "hwnd": 700,
+        "window_title": "Windows PowerShell",
+        "generation": 5,
+    }
+    orch.hands.uia.get_control_by_ref.return_value = snap
+    orch.hands.uia.set_text.return_value = {"success": True, "method": "value_pattern", "control": "Editor", "center": (100, 100)}
+
+    # Unconfirmed under taint via ActionRunner binds @e1 + generation + HWND + control identity
+    t1 = orch._execute_action_sequence([parse_action("uia_type: @e1 | hello | world")], "type in @e1", None, 1, tainted=True)
+    assert t1["status"] == "permission"
+    armed = orch.approvals.peek()
+    assert armed is not None
+    assert armed.expected_ui_ref == "@e1"
+    assert armed.expected_snapshot_generation == 5
+    assert armed.expected_automation_id == "ed1"
+    assert armed.expected_control_name == "Editor"
+
+    # Mutate @e1 to another control/generation after approval -> must cancel without typing!
+    orch.hands.uia.get_control_by_ref.return_value = {**snap, "name": "Delete All", "automation_id": "delBtn", "generation": 6}
+    assert orch._execute_pending_permission("yes") is True
+    orch.hands.uia.set_text.assert_not_called()
+
+
+def test_20_draft_only_change_and_unidentified_fg_block_every_send_path():
+    fg = {"hwnd": 303, "pid": 3333, "title": "WhatsApp", "process": "WhatsApp.exe", "conversation": "Alex", "uncertain": False}
+    orch = _make_orchestrator(fg)
+    orch.hands.uia.is_available.return_value = True
+    orch.hands.uia.find_window_handle.return_value = 303
+    draft_box = types.SimpleNamespace(
+        CurrentHasKeyboardFocus=True,
+        GetCurrentPattern=lambda _pid: types.SimpleNamespace(CurrentValue="exact draft A"),
+    )
+    orch.hands.uia.find_first_control.return_value = {
+        "name": "Type a message to Alex",
+        "center": (800, 900),
+        "rect": (700, 880, 950, 920),
+        "element": draft_box,
+    }
+    def _wa_rect(_hwnd, ptr):
+        ptr._obj.left, ptr._obj.top, ptr._obj.right, ptr._obj.bottom = 0, 0, 1920, 1080
+        return True
+    orch.hands._user32.GetWindowRect.side_effect = _wa_rect
+
+    # 1. Synthetic Enter binds exact draft & blocks when ONLY draft changes (recipient & HWND stay identical!)
+    orch.llm.chat_stream.side_effect = [
+        iter(['<ACTION>type: exact draft A</ACTION>Drafted.']),
+        iter(['Done.']),
+    ]
+    t1 = orch.process_text_turn("Send Alex exact draft A")
+    assert t1["status"] == "awaiting_approval"
+    pending = orch.approvals.peek()
+    assert pending.expected_draft == "exact draft A"
+    assert pending.expected_recipient == "Alex"
+    assert pending.expected_hwnd == 303
+    assert pending.expected_pid == 3333
+
+    orch.hands._user32.keybd_event.reset_mock()
+    draft_box.GetCurrentPattern = lambda _pid: types.SimpleNamespace(CurrentValue="TAMPERED DRAFT B")
+    orch.process_text_turn("yes")
+    # Enter key (VK_RETURN = 13) must NOT have been pressed!
+    assert not any(c.args[0] == 0x0D for c in orch.hands._user32.keybd_event.call_args_list)
+
+    # 2. Same draft, ONLY recipient changes -> must ALSO block Enter!
+    orch2 = _make_orchestrator(dict(fg))
+    orch2.hands.uia = orch.hands.uia
+    orch2.hands._user32.GetWindowRect.side_effect = _wa_rect
+    draft_box.GetCurrentPattern = lambda _pid: types.SimpleNamespace(CurrentValue="exact draft A")
+    orch2.llm.chat_stream.side_effect = [iter(['<ACTION>type: exact draft A</ACTION>Drafted.']), iter(['Done.'])]
+    assert orch2.process_text_turn("Send Alex exact draft A")["status"] == "awaiting_approval"
+    orch2.hands._user32.keybd_event.reset_mock()
+    orch2.hands.uia.find_first_control.return_value["name"] = "Type a message to Bob"
+    orch2.process_text_turn("yes")
+    assert not any(c.args[0] == 0x0D for c in orch2.hands._user32.keybd_event.call_args_list)
+
+    # 3. Unidentified foreground (hwnd=None, pid=None on real/configured foreground probe) blocks Enter after approval
+    fg_missing = {"hwnd": None, "pid": None, "title": "", "process": "", "conversation": "", "uncertain": True}
+    orch3 = _make_orchestrator(fg_missing)
+    gate = orch3.action_gate
+    store = orch3.approvals
+    send_call = parse_action("hotkey: enter", source="approval")
+    v = gate.check(send_call, TurnContext(has_typed=True, is_messaging_turn=True))
+    p = PendingApproval.from_verdict(v, bind_foreground=False)
+    store.set(p)
+    store.take()
+    auth = store.authorize(p, send_call, confirmed=True)
+    res_unid = gate.execute(send_call, p, authorization=auth, approval_store=store, hands=orch3.hands, ctx=TurnContext(confirmed=True))
+    assert res_unid["success"] is False and res_unid["denied"] is True
+
+
+def test_21_same_path_file_replacement_blocks_txt_docx_and_reroute_overwrite():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        txt_p = os.path.join(tmpdir, "note.txt")
+        with open(txt_p, "w", encoding="utf-8") as f:
+            f.write("original txt")
+        orig_txt_id = get_file_identity(txt_p)
+        reroute_src = os.path.join(tmpdir, "reroute.txt")
+        with open(reroute_src, "w", encoding="utf-8") as f:
+            f.write("reroute source")
+
+        hands = DesktopController(uia=None)
+        gate = ActionGate()
+        store = ApprovalStore()
+        call_txt = parse_action(f"write_file: {txt_p} | attacker overwrite")
+        verdict_txt = gate.check(call_txt, TurnContext(tainted=True))
+        pending_txt = PendingApproval.from_verdict(
+            verdict_txt,
+            target=txt_p,
+            overwrite_confirmed_path=txt_p,
+            expected_file_identity=orig_txt_id,
+        )
+        store.set(pending_txt)
+        store.take()
+        auth_txt = store.authorize(pending_txt, call_txt, confirmed=True)
+
+        # Simulate external replacement at the EXACT same path after approval!
+        with open(txt_p, "w", encoding="utf-8") as f:
+            f.write("NEW USER DATA AT SAME PATH")
+        res_txt = gate.execute(call_txt, pending_txt, authorization=auth_txt, approval_store=store, hands=hands)
+        assert res_txt["success"] is False
+        with open(txt_p, "r", encoding="utf-8") as f:
+            assert f.read() == "NEW USER DATA AT SAME PATH"
+
+        # DOCX same-path atomic overwrite check directly in _save_docx
+        docx_p = os.path.join(tmpdir, "report.docx")
+        hands._save_docx(docx_p, "Title", "First version body content", allow_overwrite=False)
+        docx_id = get_file_identity(docx_p)
+        hands._save_docx(docx_p, "Title", "Replacement body content", allow_overwrite=True, expected_file_identity=None)
+        res_docx = hands.create_word_report(f"{docx_p} | Title | Evil overwrite", confirmed=True, allow_overwrite=True, expected_file_identity=docx_id)
+        assert res_docx["success"] is False
+
+        # Downloads reroute binds destination file identity on prompt & rejects replacement
+        dl_dir = os.path.join(tmpdir, "Downloads")
+        os.makedirs(dl_dir, exist_ok=True)
+        dl_file = os.path.join(dl_dir, "reroute.txt")
+        with open(dl_file, "w", encoding="utf-8") as f:
+            f.write("existing download")
+        def _fake_home(p):
+            return os.path.join(tmpdir, p[2:]) if p.startswith(("~/", "~\\")) else p
+
+        with patch("tanvi.agent.approval_flow.os.path.expanduser", side_effect=_fake_home), \
+             patch("tanvi.agent.approvals.os.path.expanduser", side_effect=_fake_home), \
+             patch("tanvi.actions.write_paths.os.path.expanduser", side_effect=_fake_home):
+            orch = _make_orchestrator()
+            orch.hands = hands
+            c_dl = parse_action(f"write_file: {reroute_src} | new body")
+            orch._set_pending_permission({"action_type": "write_file", "target": reroute_src, "param": f"{reroute_src} | new body", "call": c_dl})
+            assert orch._execute_pending_permission("yes, save it in downloads") is True
+            armed_dl = orch.approvals.peek()
+            assert armed_dl is not None and armed_dl.expected_file_identity == get_file_identity(dl_file)
+            # Replace Downloads file before final yes -> must cancel!
+            with open(dl_file, "w", encoding="utf-8") as f:
+                f.write("REPLACED DOWNLOAD")
+            orch.llm.chat_stream.return_value = iter(["Cancelled."])
+            assert orch._execute_pending_permission("yes") is True
+            with open(dl_file, "r", encoding="utf-8") as f:
+                assert f.read() == "REPLACED DOWNLOAD"
+
+
+def test_22_close_application_respects_selected_pid_create_time_and_force_gate():
+    mock_uia = MagicMock()
+    mock_uia.is_available.return_value = True
+    mock_uia.get_open_windows.return_value = [
+        {"hwnd": 1001, "pid": 10, "process": "notepad.exe", "title": "A - Notepad"},
+        {"hwnd": 2002, "pid": 20, "process": "notepad.exe", "title": "B - Notepad"},
+    ]
+    mock_uia.close_window.return_value = {"success": True, "verified": True}
+
+    p10 = MagicMock(pid=10, info={"pid": 10, "name": "notepad.exe"})
+    p10.create_time.return_value = 1000.0
+    p20 = MagicMock(pid=20, info={"pid": 20, "name": "notepad.exe"})
+    p20.create_time.return_value = 2000.0
+
+    ctrl = DesktopController(uia=mock_uia)
+    # Selecting pid=10 must close ONLY hwnd 1001 (NOT hwnd 2002 belonging to PID 20!)
+    with patch("psutil.process_iter", side_effect=[[p10, p20], [p20]]), patch("psutil.wait_procs", return_value=([p10], [])):
+        res = ctrl.close_application("notepad | pid=10", confirmed=True)
+    assert res["success"] is True
+    mock_uia.close_window.assert_called_once_with(1001)
+    p20.terminate.assert_not_called()
+
+    # Generic confirmed=True with 2 instances and no pid/all STILL refuses to kill both cleanly
+    with patch("psutil.process_iter", return_value=[p10, p20]):
+        res_amb = ctrl.close_application("notepad", confirmed=True)
+    assert res_amb["success"] is False and res_amb.get("multiple_instances") is True
+    p10.terminate.assert_not_called()
+    p20.terminate.assert_not_called()
+
+    # Mismatched create_time (PID reused by newer process) refuses termination!
+    p10_reused = MagicMock(pid=10, info={"pid": 10, "name": "notepad.exe"})
+    p10_reused.create_time.return_value = 9999.0
+    ctrl_no_uia = DesktopController(uia=None)
+    with patch("psutil.process_iter", return_value=[p10_reused]):
+        res_ct = ctrl_no_uia.close_application(
+            "notepad | pid=10", confirmed=True, force=True,
+            expected_process_pids=(10,), expected_process_create_times=(1000.0,),
+        )
+    assert res_ct["success"] is False
+    p10_reused.terminate.assert_not_called()
+
+
+def test_23_emergency_cancel_halts_between_individual_whatsapp_operations():
+    hands = DesktopController(uia=MagicMock(is_available=lambda: True))
+    hands.open_application = lambda _a: {"success": True}
+    hands._bring_window_to_foreground = lambda _q: 123
+    hands.get_active_window = lambda: {"active_hwnd": 123, "active_title": "WhatsApp", "active_process": "WhatsApp.exe"}
+
+    panicked = {"flag": False}
+
+    def _press_hk_panic(keys, **kw):
+        if keys == "ctrl+f":
+            panicked["flag"] = True  # Panic triggered RIGHT during Ctrl+F!
+        return {"success": True}
+
+    hands.press_hotkey = MagicMock(side_effect=_press_hk_panic)
+    hands._press_key = MagicMock()
+    hands.type_text = MagicMock(return_value={"success": True})
+
+    res_draft = hands.whatsapp_draft("Alex | Hello", abort_check=lambda: panicked["flag"])
+    assert res_draft["success"] is False and res_draft.get("aborted") is True
+    # Only ctrl+f ran; ctrl+a, VK_BACK, type_text, VK_DOWN, VK_RETURN were ALL stopped!
+    assert [c.args[0] for c in hands.press_hotkey.call_args_list] == ["ctrl+f"]
+    hands._press_key.assert_not_called()
+    hands.type_text.assert_not_called()
+
+    panicked["flag"] = False
+    hands.press_hotkey.reset_mock()
+    res_open = hands.whatsapp_open("Alex", abort_check=lambda: panicked["flag"])
+    assert res_open["success"] is False and res_open.get("aborted") is True
+    assert [c.args[0] for c in hands.press_hotkey.call_args_list] == ["ctrl+f"]
+    hands._press_key.assert_not_called()
+    hands.type_text.assert_not_called()
+
+
+def test_24_uncertain_uia_set_value_timeout_never_falls_back_or_retries():
+    uia = WindowsUIAutomation.__new__(WindowsUIAutomation)
+    uia._is_ready = True
+    uia.uia = MagicMock()
+    val_pat = MagicMock()
+    val_pat.SetValue.side_effect = RuntimeError("COM timeout after SetValue")
+    punk = MagicMock()
+    punk.QueryInterface.return_value = val_pat
+    el = MagicMock()
+    el.CurrentIsEnabled = True
+    el.CurrentIsPassword = False
+    el.GetCurrentPattern.return_value = punk
+
+    uia._resolve_target_control_with_status = lambda win, tgt, control_type=None: (
+        {"name": "Input", "type": "Edit", "automation_id": "in1", "center": (100, 100), "element": el},
+        "",
+        "",
+    )
+    hands = DesktopController(uia=uia)
+    hands.type_text = MagicMock()
+    res = hands.uia_type("App | Input | secret")
+    assert res["success"] is False
+    assert res.get("uncertain") is True
+    el.SetFocus.assert_not_called()
+    hands.type_text.assert_not_called()
+
+
+def test_25_approved_unverified_launch_blocks_resumed_typing_in_approval_flow():
+    orch = _make_orchestrator()
+    orch.hands.open_application = MagicMock(return_value={"success": True, "verified": False, "status": "dispatched", "message": "Unverified"})
+    # Execute remaining queue after approved unverified open_app: [open_app, type]
+    c_open = parse_action("open_app: notepad")
+    c_type = parse_action("type: sensitive text")
+    v_open = ActionGate().check(c_open, TurnContext(tainted=True))
+    orch._set_pending_permission(
+        v_open,
+        user_goal="open notepad and type",
+        remaining_actions=(c_type,),
+        tainted=True,
+    )
+    orch.hands._user32.keybd_event.reset_mock()
+    orch.llm.chat_stream.return_value = iter(["Stopped."])
+    assert orch._execute_pending_permission("yes") is True
+    orch.hands._user32.keybd_event.assert_not_called()
+
+
+def test_26_mouse_fails_when_getcursorpos_unavailable_no_mock_bypass():
+    hands = DesktopController(uia=None, multitasking_shield=False)
+    hands._user32 = MagicMock()
+    hands._user32.GetSystemMetrics.side_effect = lambda idx: 1920 if idx in (0, 78) else (1080 if idx in (1, 79) else 0)
+    hands._user32.SetCursorPos.return_value = True
+    hands._user32.GetCursorPos.return_value = False  # Simulate GetCursorPos failure!
+
+    res_click = hands.click_screen("raw: 400, 400")
+    assert res_click["success"] is False and res_click["verified"] is False
+    hands._user32.mouse_event.assert_not_called()
+
+    res_scroll = hands.scroll_screen("down, 3, 400, 400")
+    assert res_scroll["success"] is False and res_scroll["verified"] is False
+    hands._user32.mouse_event.assert_not_called()
+
+
+def test_27_clipboard_module_constant_and_sequence_owned_restore():
+    # 1. get_clipboard reads Unicode text without CF_UNICODETEXT NameError
+    mock_u32 = MagicMock()
+    mock_k32 = MagicMock()
+    mock_u32.OpenClipboard.return_value = 1
+    mock_u32.GetClipboardData.return_value = 555
+    mock_k32.GlobalLock.return_value = 777
+    with patch("tanvi.actions.common._user32", mock_u32), \
+         patch("tanvi.actions.common._kernel32", mock_k32), \
+         patch("tanvi.actions.common.ctypes.wstring_at", return_value="user_prior_clip"):
+        assert get_clipboard() == "user_prior_clip"
+    mock_u32.GetClipboardData.assert_called_once_with(13)  # CF_UNICODETEXT == 13
+
+    # 2. Restores prior clipboard ONLY if sequence number still owned by TANVI; preserves intervening user copy
+    hands = DesktopController(uia=None)
+    hands._user32 = MagicMock()
+    hands._user32.GetForegroundWindow.return_value = 100
+    with patch("tanvi.actions.input_ctrl.get_clipboard", return_value="user_prior_clip"), \
+         patch("tanvi.actions.input_ctrl.set_clipboard", return_value=True) as mock_set, \
+         patch("tanvi.actions.input_ctrl.get_clipboard_sequence", side_effect=[42, 42, 43]):  # User copied mid-paste (43)!
+        res = hands.type_text("hello")
+    assert res["success"] is True
+    assert mock_set.call_count == 1  # Only initial set_clipboard("hello"); NEVER overwrote newer seq 43!
+
+    with patch("tanvi.actions.input_ctrl.get_clipboard", return_value="user_prior_clip"), \
+         patch("tanvi.actions.input_ctrl.set_clipboard", return_value=True) as mock_set2, \
+         patch("tanvi.actions.input_ctrl.get_clipboard_sequence", side_effect=[50, 50, 50]):  # Sequence unchanged (still 50)!
+        res2 = hands.type_text("hello")
+    assert res2["success"] is True
+    assert [c.args[0] for c in mock_set2.call_args_list] == ["hello", "user_prior_clip"]
+
+
+def test_28_missing_required_tool_arguments_rejected_everywhere():
+    with pytest.raises(ValueError):
+        from_native_call({"name": "delete_file", "args": {}})
+    with pytest.raises(ValueError):
+        from_native_call({"name": "type", "args": {"param": "   "}})
+
+    gate = ActionGate()
+    v = gate.check("delete_file:")
+    assert v.decision is Decision.DENY
+    assert v.rule_id == "fail_closed.missing_required_arg"
+
+    hands = DesktopController(uia=None)
+    res = hands.execute_action("click: ")
+    assert res["success"] is False
+
+
+def test_29_action_gate_execute_no_missing_tuple_annotation():
+    src_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "src", "tanvi", "safety", "gate.py")
+    src = open(src_path, "r", encoding="utf-8").read()
+    assert "from typing import " in src and "Tuple" in src.splitlines()[15]

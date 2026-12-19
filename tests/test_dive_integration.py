@@ -296,7 +296,9 @@ def test_tanvi_virtual_cursor_visualizes_clicks_uia_typing_scroll_and_redaction(
     ctrl._user32 = MagicMock()
     ctrl._user32.GetSystemMetrics.side_effect = lambda idx: {0: 1920, 1: 1080, 76: -1920, 77: 0, 78: 3840, 79: 1080}[idx]
     ctrl._user32.GetForegroundWindow.return_value = 0
-    ctrl._user32.GetCursorPos.return_value = False
+    _cur = [0, 0]
+    ctrl._user32.SetCursorPos.side_effect = lambda cx, cy: (_cur.__setitem__(0, cx), _cur.__setitem__(1, cy), True)[-1]
+    ctrl._user32.GetCursorPos.side_effect = lambda ptr: (setattr(ptr._obj, "x", _cur[0]), setattr(ptr._obj, "y", _cur[1]), True)[-1]
     ctrl.get_active_window = lambda: {"success": True, "active_title": "Notepad", "active_process": "notepad.exe"}
 
     # Background UIA click renders virtual cursor at control center
@@ -616,9 +618,9 @@ def test_multi_monitor_normalized_edge_stays_on_captured_monitor_in_click_and_sc
     # Virtual screen spans two 1920x1080 monitors: 0..3840
     metrics = {0: 1920, 1: 1080, 76: 0, 77: 0, 78: 3840, 79: 1080}
     ctrl._user32.GetSystemMetrics.side_effect = lambda idx: metrics[idx]
-    ctrl._user32.SetCursorPos.return_value = 1
-    ctrl._user32.GetCursorPos.side_effect = None
-    ctrl._user32.GetCursorPos.return_value = False
+    _cur = [0, 0]
+    ctrl._user32.SetCursorPos.side_effect = lambda cx, cy: (_cur.__setitem__(0, cx), _cur.__setitem__(1, cy), True)[-1]
+    ctrl._user32.GetCursorPos.side_effect = lambda ptr: (setattr(ptr._obj, "x", _cur[0]), setattr(ptr._obj, "y", _cur[1]), True)[-1]
     ctrl.last_capture_meta = {"monitor_rect": (0, 0, 1920, 1080), "dpi_scale": 1.0}
 
     res_click = ctrl.click_screen("1000, 1000")

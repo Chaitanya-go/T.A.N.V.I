@@ -163,6 +163,18 @@ class TestTanviHUDAndHighlight(unittest.TestCase):
         ctrl.uia = None
         ctrl._user32 = MagicMock()
         ctrl._user32.GetSystemMetrics.side_effect = [1920, 1080]
+        _cur = [0, 0]
+
+        def _set_pos(cx, cy):
+            _cur[0], _cur[1] = cx, cy
+            return True
+
+        def _get_pos(ptr):
+            ptr._obj.x, ptr._obj.y = _cur[0], _cur[1]
+            return True
+
+        ctrl._user32.SetCursorPos.side_effect = _set_pos
+        ctrl._user32.GetCursorPos.side_effect = _get_pos
 
         res = ctrl.click_screen("raw: 420, 280")
 

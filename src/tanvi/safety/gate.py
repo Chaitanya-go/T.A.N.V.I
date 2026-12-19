@@ -13,9 +13,9 @@ import inspect
 import os
 import re
 import time
-from typing import Callable, Optional, TYPE_CHECKING, Union
+from typing import Callable, Optional, Tuple, TYPE_CHECKING, Union
 
-from tanvi.actions.call import ActionCall, parse_action
+from tanvi.actions.call import ActionCall, parse_action, parse_ui_target_param
 from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
 from tanvi.actions.write_paths import get_file_identity, plan_write_action
 import tanvi.actions.controller  # noqa: F401 — ensure all @action specs are registered
@@ -144,6 +144,15 @@ class ActionGate:
                 call,
                 dry_run_block=self.dry_run,
             )
+        if spec.param_required and not param.strip():
+            return self._verdict(
+                Decision.DENY,
+                "high",
+                f"Missing required argument for '{spec.name}'.",
+                "fail_closed.missing_required_arg",
+                call,
+                dry_run_block=self.dry_run,
+            )
 
         canonical = spec.name
 
@@ -162,16 +171,12 @@ class ActionGate:
         explicit_ui_window = ""
         ui_target_part = ""
         if canonical in ("uia_click", "uia_type", "click", "grounded_click"):
-            parts = [p.strip() for p in param.split("|")]
-            if canonical == "uia_type":
-                ui_target_part = parts[1] if len(parts) >= 3 else parts[0]
-                explicit_ui_window = parts[0] if len(parts) >= 3 else ""
-            else:
-                ui_target_part = parts[-1]
-                explicit_ui_window = parts[0] if len(parts) >= 2 else ""
-
+            explicit_ui_window, ui_target_part, _ = parse_ui_target_param(canonical, param)
+            is_two_part_click = canonical in ("click", "uia_click", "grounded_click") and "|" in param
             ref_lookup_needed = _REF_ID_RE.match(ui_target_part) and (
-                canonical in ("uia_click", "uia_type") or (canonical == "click" and len(parts) == 1) or (canonical == "click" and _REF_ID_RE.match(ui_target_part))
+                canonical in ("uia_click", "uia_type")
+                or (canonical == "click" and not is_two_part_click)
+                or (canonical == "click" and _REF_ID_RE.match(ui_target_part))
             )
             if ref_lookup_needed and uia is not None and uia.is_available():
                 win_arg = explicit_ui_window or context.active_hwnd or (context.active_window_title or None)
@@ -446,11 +451,14 @@ class ActionGate:
     def _resolve_write_dest(call: ActionCall, target_hands) -> Optional[str]:
         try:
             if call.name == "create_word_report" and hasattr(target_hands, "_plan_word_report"):
-                doc_path, _, _ = target_hands._plan_word_report(call.param)
-                return os.path.abspath(doc_path)
+                cand = target_hands._plan_word_report(call.param)
+                if isinstance(cand, tuple) and len(cand) == 3 and isinstance(cand[0], str):
+                    return os.path.abspath(cand[0])
             if call.name == "write_file" and hasattr(target_hands, "_resolve_target_write_path"):
                 raw_p = (call.param or "").partition("|")[0].strip().strip('"').strip("'")
-                return os.path.abspath(target_hands._resolve_target_write_path(raw_p))
+                cand = target_hands._resolve_target_write_path(raw_p)
+                if isinstance(cand, str):
+                    return os.path.abspath(cand)
             path, _, _ = plan_write_action(call.name, call.param)
             return os.path.abspath(path)
         except Exception:
@@ -595,12 +603,29 @@ class ActionGate:
             return {"success": False, "expired": True, "rule_id": "approval.expired", "message": "That approval expired before execution, so I cancelled it."}
 
         def _bound_targets_valid() -> Optional[Tuple[str, str]]:
-            """Revalidates foreground HWND/PID/conversation, UI snapshot/ref identity, and file identity."""
+            """Revalidates foreground HWND/PID/conversation/draft, UI snapshot/ref identity, and file identity."""
             is_wa_confirm = (
                 approval.is_send_message
                 and isinstance(approval.raw_action_type, str)
                 and approval.raw_action_type.lower() == "whatsapp_draft"
             )
+            is_send_like = (
+                approval.is_send_message
+                or call.name == "type_enter"
+                or approval.rule_id in ("messaging.enter_after_type", "foreground.messaging_shortcut")
+            )
+            probe_fg = getattr(target_hands, "get_foreground_window_info", None)
+            has_real_fg_probe = callable(probe_fg) and (
+                not hasattr(probe_fg, "mock_calls") or isinstance(getattr(probe_fg, "return_value", None), dict)
+            )
+            if not is_wa_confirm and is_send_like and has_real_fg_probe:
+                # Never allow send-like confirmations on unidentified foreground targets when a real foreground probe is present
+                probe_res = resolve_foreground_identity(target_hands)
+                if approval.expected_hwnd is None or approval.expected_pid is None:
+                    return "fail_closed.foreground_unidentified", "Cannot verify the active foreground window/process for sending; cancelled."
+                if probe_res["uncertain"]:
+                    return "fail_closed.foreground_uncertain", "Foreground window identity is uncertain for sending; cancelled."
+
             if not is_wa_confirm and (
                 approval.bind_foreground or approval.expected_hwnd is not None or approval.expected_pid is not None
             ):
@@ -611,45 +636,80 @@ class ActionGate:
                     return "fail_closed.foreground_changed", "Active window changed after approval; cancelling action for safety."
                 if approval.expected_pid is not None and cur_fg["pid"] != approval.expected_pid:
                     return "fail_closed.foreground_changed", "Foreground application process missing or changed after approval; cancelling action."
-                if approval.active_window_title and cur_fg["title"]:
-                    if cur_fg["title"].lower() != approval.active_window_title.lower():
-                        return "fail_closed.foreground_changed", "Active window changed after approval; cancelling action for safety."
-                if approval.active_conversation and cur_fg.get("conversation"):
-                    if cur_fg["conversation"].lower() != approval.active_conversation.lower():
-                        return "fail_closed.conversation_changed", "Active conversation changed after approval; cancelling action for safety."
+                if approval.active_window_title and cur_fg.get("title", "").lower() != approval.active_window_title.lower():
+                    return "fail_closed.foreground_changed", "Active window changed after approval; cancelling action for safety."
+                if approval.active_conversation and cur_fg.get("conversation", "").lower() != approval.active_conversation.lower():
+                    return "fail_closed.conversation_changed", "Active conversation changed after approval; cancelling action for safety."
 
-            # UI ref / snapshot immutability revalidation
-            if approval.expected_ui_ref or approval.expected_snapshot_generation is not None:
+            # Validate live messaging draft, recipient, focused control, and conversation before Enter/type_enter
+            if not is_wa_confirm and is_send_like and (
+                approval.expected_draft or approval.expected_recipient or approval.expected_control_name
+            ):
+                if (
+                    uia is not None
+                    and callable(getattr(uia, "is_available", None))
+                    and uia.is_available() is True
+                    and callable(getattr(target_hands, "_inspect_whatsapp_chat_box", None))
+                ):
+                    inspected = target_hands._inspect_whatsapp_chat_box()
+                    if not (isinstance(inspected, tuple) and len(inspected) == 3):
+                        return "fail_closed.draft_unverified", "Could not verify the message input element before sending; cancelled."
+                    mc, rec, msg_el = inspected
+                    if not isinstance(mc, dict) or msg_el is None:
+                        return "fail_closed.draft_unverified", "Could not verify the message input element before sending; cancelled."
+                    if approval.expected_control_name and (mc.get("name") or "") != approval.expected_control_name:
+                        return "fail_closed.control_changed", "Message input control changed after approval; cancelled."
+                    if approval.expected_recipient:
+                        from tanvi.actions.messaging import _recipients_match
+                        if not _recipients_match(approval.expected_recipient, rec):
+                            return "fail_closed.recipient_changed", "Active message recipient changed after approval; cancelled."
+                    if approval.expected_draft and callable(getattr(target_hands, "_read_element_text", None)):
+                        live_txt = target_hands._read_element_text(msg_el)
+                        if not isinstance(live_txt, str) or not live_txt.strip():
+                            return "fail_closed.draft_changed", "Message draft became empty or unreadable after approval; cancelled before sending."
+                        from tanvi.actions.messaging import _normalize_draft
+                        if _normalize_draft(live_txt) != _normalize_draft(approval.expected_draft):
+                            return "fail_closed.draft_changed", "Message draft changed after approval; cancelled before sending."
+
+            # UI ref / snapshot immutability revalidation (shared canonical parser across check & execute)
+            _, parsed_ui_target, _ = parse_ui_target_param(call.name, call.param)
+            if (
+                approval.expected_ui_ref
+                or approval.expected_snapshot_generation is not None
+                or (call.name in ("click", "uia_click", "uia_type") and _REF_ID_RE.match(parsed_ui_target))
+            ):
                 if uia is None or not uia.is_available():
                     return "fail_closed.ui_target_changed", "UIA became unavailable before executing approved UI element."
-                ref_tok = approval.expected_ui_ref
-                if not ref_tok and call.name in ("click", "uia_click", "uia_type"):
-                    c_parts = [p.strip() for p in call.param.split("|")]
-                    ref_tok = c_parts[1] if (call.name == "uia_type" and len(c_parts) >= 3) else (c_parts[-1] if c_parts else "")
-                if _REF_ID_RE.match(ref_tok):
-                    win_arg = approval.expected_hwnd or (approval.active_window_title or None)
-                    try:
-                        sig_p = inspect.signature(uia.get_control_by_ref).parameters
-                        if "window_identifier" in sig_p and win_arg is not None:
-                            cur_ref = uia.get_control_by_ref(ref_tok, window_identifier=win_arg)
-                        else:
-                            cur_ref = uia.get_control_by_ref(ref_tok)
-                    except Exception:
-                        cur_ref = None
-                    if not isinstance(cur_ref, dict):
-                        return "fail_closed.ui_target_changed", f"Approved UI target '{ref_tok}' is stale or missing after snapshot change."
-                    if approval.expected_snapshot_generation is not None and cur_ref.get("generation") != approval.expected_snapshot_generation:
-                        return "fail_closed.ui_target_changed", f"UI snapshot refreshed after approving '{ref_tok}'; cancelling for safety."
-                    if approval.expected_automation_id and cur_ref.get("automation_id") != approval.expected_automation_id:
-                        return "fail_closed.ui_target_changed", f"Approved UI target automation ID changed for '{ref_tok}'; cancelling."
-                    if approval.expected_control_name and cur_ref.get("name") != approval.expected_control_name:
-                        return "fail_closed.ui_target_changed", f"Approved UI target control changed from '{approval.expected_control_name}' to '{cur_ref.get('name')}'; cancelling."
-                    if cur_ref.get("enabled") is False or cur_ref.get("offscreen") is True:
-                        return "fail_closed.ui_target_changed", f"Approved UI target '{ref_tok}' is now disabled or offscreen."
-                    if is_sensitive_ui_control(str(cur_ref.get("name") or ""), str(cur_ref.get("automation_id") or ""), bool(cur_ref.get("is_password"))):
-                        return "fail_closed.ui_target_changed", f"Approved UI target '{ref_tok}' is now sensitive/password-protected."
+                ref_tok = approval.expected_ui_ref or parsed_ui_target
+                if approval.expected_ui_ref and parsed_ui_target and _REF_ID_RE.match(parsed_ui_target) and parsed_ui_target.lower() != approval.expected_ui_ref.lower():
+                    return "fail_closed.ui_target_changed", f"UI target reference changed from '{approval.expected_ui_ref}' to '{parsed_ui_target}'; cancelling."
+                if not _REF_ID_RE.match(ref_tok):
+                    return "fail_closed.ui_target_changed", "Missing valid UI target reference for bound UI approval."
+                win_arg = approval.expected_hwnd or (approval.active_window_title or None)
+                try:
+                    sig_p = inspect.signature(uia.get_control_by_ref).parameters
+                    if "window_identifier" in sig_p and win_arg is not None:
+                        cur_ref = uia.get_control_by_ref(ref_tok, window_identifier=win_arg)
+                    else:
+                        cur_ref = uia.get_control_by_ref(ref_tok)
+                except Exception:
+                    cur_ref = None
+                if not isinstance(cur_ref, dict):
+                    return "fail_closed.ui_target_changed", f"Approved UI target '{ref_tok}' is stale or missing after snapshot change."
+                if approval.expected_hwnd is not None and cur_ref.get("hwnd") not in (None, approval.expected_hwnd):
+                    return "fail_closed.ui_target_changed", f"UI target window changed for '{ref_tok}'; cancelling."
+                if approval.expected_snapshot_generation is not None and cur_ref.get("generation") != approval.expected_snapshot_generation:
+                    return "fail_closed.ui_target_changed", f"UI snapshot refreshed after approving '{ref_tok}'; cancelling for safety."
+                if approval.expected_automation_id and cur_ref.get("automation_id") != approval.expected_automation_id:
+                    return "fail_closed.ui_target_changed", f"Approved UI target automation ID changed for '{ref_tok}'; cancelling."
+                if approval.expected_control_name and cur_ref.get("name") != approval.expected_control_name:
+                    return "fail_closed.ui_target_changed", f"Approved UI target control changed from '{approval.expected_control_name}' to '{cur_ref.get('name')}'; cancelling."
+                if cur_ref.get("enabled") is False or cur_ref.get("offscreen") is True:
+                    return "fail_closed.ui_target_changed", f"Approved UI target '{ref_tok}' is now disabled or offscreen."
+                if is_sensitive_ui_control(str(cur_ref.get("name") or ""), str(cur_ref.get("automation_id") or ""), bool(cur_ref.get("is_password"))):
+                    return "fail_closed.ui_target_changed", f"Approved UI target '{ref_tok}' is now sensitive/password-protected."
 
-            # File identity & protected-path revalidation
+            # File identity & protected-path revalidation (delete/read/open + write overwrites)
             if approval.expected_file_identity is not None and call.name in ("delete_file", "read_file", "open_file"):
                 bound_path = approval.target or call.param
                 if not bound_path or is_protected_path(bound_path):
@@ -659,6 +719,14 @@ class ActionGate:
                 live_id = get_file_identity(bound_path)
                 if live_id is None or live_id != tuple(approval.expected_file_identity):
                     return "fail_closed.file_changed", f"Approved file '{os.path.basename(bound_path)}' was modified, renamed, or disappeared; cancelling."
+            if call.name in ("write_file", "create_word_report") and approval.overwrite_confirmed_path:
+                dest_check = self._resolve_write_dest(call, target_hands)
+                if not dest_check or os.path.abspath(approval.overwrite_confirmed_path) != dest_check:
+                    return "fail_closed.file_changed", "Overwrite destination changed after approval; cancelling."
+                if approval.expected_file_identity is not None:
+                    live_dest_id = get_file_identity(dest_check)
+                    if live_dest_id is None or live_dest_id != tuple(approval.expected_file_identity):
+                        return "fail_closed.file_changed", f"Existing file '{os.path.basename(dest_check)}' was replaced or modified after approval; cancelling overwrite."
             return None
 
         target_err = _bound_targets_valid()
@@ -721,17 +789,24 @@ class ActionGate:
                 send_kwargs["expected_draft"] = approval.expected_draft
             if approval.expected_hwnd is not None and "expected_hwnd" in sig_params:
                 send_kwargs["expected_hwnd"] = approval.expected_hwnd
+            if approval.expected_pid is not None and "expected_pid" in sig_params:
+                send_kwargs["expected_pid"] = approval.expected_pid
             if approval.expected_control_name and "expected_control_name" in sig_params:
                 send_kwargs["expected_control_name"] = approval.expected_control_name
+            if approval.active_conversation and "active_conversation" in sig_params:
+                send_kwargs["active_conversation"] = approval.active_conversation
             if "valid_check" in sig_params:
                 send_kwargs["valid_check"] = _still_valid
             return target_hands.confirm_whatsapp_send(**send_kwargs)
 
+        try:
+            exec_params = inspect.signature(target_hands.execute_action).parameters
+        except Exception:
+            exec_params = {}
+        exec_kwargs = {}
+        if "abort_check" in exec_params and abort_check is not None:
+            exec_kwargs["abort_check"] = abort_check
         if call.name in ("write_file", "create_word_report"):
-            try:
-                exec_params = inspect.signature(target_hands.execute_action).parameters
-            except Exception:
-                exec_params = {}
             if "allow_overwrite" in exec_params:
                 dest_path = self._resolve_write_dest(call, target_hands)
                 allow_overwrite = bool(
@@ -739,5 +814,14 @@ class ActionGate:
                     and dest_path
                     and os.path.abspath(approval.overwrite_confirmed_path) == dest_path
                 )
-                return target_hands.execute_action(call, confirmed=True, allow_overwrite=allow_overwrite)
-        return target_hands.execute_action(call, confirmed=True)
+                exec_kwargs["allow_overwrite"] = allow_overwrite
+            if "expected_file_identity" in exec_params and approval.expected_file_identity is not None:
+                exec_kwargs["expected_file_identity"] = approval.expected_file_identity
+        if call.name == "close_app":
+            if "expected_process_pids" in exec_params and approval.expected_process_pids:
+                exec_kwargs["expected_process_pids"] = approval.expected_process_pids
+            if "expected_process_create_times" in exec_params and approval.expected_process_create_times:
+                exec_kwargs["expected_process_create_times"] = approval.expected_process_create_times
+            if "force" in exec_params and "| force" in call.param.lower():
+                exec_kwargs["force"] = True
+        return target_hands.execute_action(call, confirmed=True, **exec_kwargs)

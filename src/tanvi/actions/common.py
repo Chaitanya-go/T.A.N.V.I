@@ -49,6 +49,9 @@ VK_LEFT = 0x25
 VK_RIGHT = 0x27
 
 # 64-bit safe Win32 API signatures for Unicode clipboard operations
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+
 _kernel32 = ctypes.windll.kernel32
 _user32 = ctypes.windll.user32
 _kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
@@ -81,8 +84,6 @@ _user32.SetThreadDesktop.restype = ctypes.c_int
 
 def set_clipboard(text: str) -> bool:
     """Sets unicode string to Windows clipboard (supports full emoji & international characters)."""
-    CF_UNICODETEXT = 13
-    GMEM_MOVEABLE = 0x0002
     opened = False
     for _ in range(6):
         if _user32.OpenClipboard(None):

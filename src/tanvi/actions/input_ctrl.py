@@ -7,6 +7,7 @@ import math
 import re
 import time
 from typing import Optional
+from tanvi.actions.call import parse_ui_target_param
 from tanvi.actions.registry import action
 from tanvi.actions.common import (
     FocusShield,
@@ -243,18 +244,29 @@ class InputMixin:
         description="Clicks a UI element silently via Windows UI Automation by '@eN' ref or 'window | control'.",
         param_description="'@eN' reference ID or 'window_title | control_name'",
     )
+    def _verify_cursor_position(self, x: int, y: int, label: str = "cursor") -> Optional[str]:
+        """Strictly verifies cursor landing position via Win32 GetCursorPos; fails if unavailable or mismatched."""
+        from ctypes import wintypes
+        cur_pt = wintypes.POINT()
+        get_pos_fn = getattr(self._user32, "GetCursorPos", None)
+        if not callable(get_pos_fn) or not get_pos_fn(__import__("ctypes").byref(cur_pt)):
+            return f"Could not verify {label} position after SetCursorPos({x}, {y})."
+        if isinstance(cur_pt.x, int) and isinstance(cur_pt.y, int):
+            if abs(cur_pt.x - x) > 2 or abs(cur_pt.y - y) > 2:
+                return f"{label.capitalize()} position verification failed: expected ({x}, {y}), got ({cur_pt.x}, {cur_pt.y})."
+        return None
+
     def uia_click(self, param: str) -> dict:
         """Executes a background click on a named UI control via Windows UI Automation."""
         if not self.uia or not self.uia.is_available():
             return {"success": False, "message": "Windows UI Automation is not available."}
 
-        parts = [p.strip() for p in param.split("|", 1)]
-        if len(parts) == 2:
-            win_name, target = parts[0], parts[1]
+        win_part, target, _ = parse_ui_target_param("uia_click", param)
+        if win_part:
+            win_name = win_part
         else:
             hwnd = self._user32.GetForegroundWindow()
             win_name = hwnd if hwnd else ""
-            target = parts[0]
 
         res = self.uia.click_control(win_name, target)
         if not res.get("success"):
@@ -285,21 +297,15 @@ class InputMixin:
         if not self.uia or not self.uia.is_available():
             return {"success": False, "message": "Windows UI Automation is not available."}
 
-        # Bounded split preserves any '|' characters inside text payload
-        first, sep, rest = param.partition("|")
-        if not sep:
+        # Bounded canonical UI target parse preserving any '|' characters inside text payload
+        win_part, target, text = parse_ui_target_param("uia_type", param)
+        if not target or not text:
             return {"success": False, "message": "UIA type requires target control and text."}
-        if first.strip().startswith("@"):
-            hwnd = self._user32.GetForegroundWindow()
-            win_name = hwnd if hwnd else ""
-            target, text = first.strip(), rest.strip()
-        elif "|" in rest:
-            second, _, third = rest.partition("|")
-            win_name, target, text = first.strip(), second.strip(), third.strip()
+        if win_part:
+            win_name = win_part
         else:
             hwnd = self._user32.GetForegroundWindow()
             win_name = hwnd if hwnd else ""
-            target, text = first.strip(), rest.strip()
 
         res = self.uia.set_text(win_name, target, text)
         if not res.get("success"):
@@ -409,9 +415,11 @@ class InputMixin:
         description="Clicks coordinates ('x, y' or 'raw: x, y') or routes descriptive targets via UIA / Local Vision.",
         param_description="'x, y', 'raw: x, y', or 'window | control'",
     )
-    def click_screen(self, param: str, preserve_cursor: bool = True) -> dict:
+    def click_screen(self, param: str, preserve_cursor: bool = True, abort_check=None) -> dict:
         """Moves the mouse and clicks at specified screen coordinates with Focus Shield."""
         try:
+            if abort_check and abort_check():
+                return {"success": False, "aborted": True, "verified": False, "message": "Click cancelled before execution."}
             param = param.strip()
             is_raw_forced = False
             if param.lower().startswith(("raw:", "pixel:", "pixels:")):
@@ -507,23 +515,16 @@ class InputMixin:
             try:
                 move_ok = self._user32.SetCursorPos(x, y)
                 if move_ok is False or move_ok == 0:
-                    return {"success": False, "verified": False, "message": f"Cursor movement to ({x}, {y}) failed."}
+                    return {"success": False, "verified": False, "cursor_verified": False, "message": f"Cursor movement to ({x}, {y}) failed."}
                 time.sleep(0.05)
 
-                # Verify actual cursor landing position when Win32 GetCursorPos returns real/mocked coordinates
-                from ctypes import wintypes
-                cur_pt = wintypes.POINT()
-                get_pos_fn = getattr(self._user32, "GetCursorPos", None)
-                if callable(get_pos_fn) and get_pos_fn(__import__("ctypes").byref(cur_pt)):
-                    is_unconfigured_mock = hasattr(get_pos_fn, "side_effect") and get_pos_fn.side_effect is None
-                    if not is_unconfigured_mock and (abs(cur_pt.x - x) > 2 or abs(cur_pt.y - y) > 2):
-                        return {
-                            "success": False,
-                            "verified": False,
-                            "message": f"Cursor position verification failed: expected ({x}, {y}), got ({cur_pt.x}, {cur_pt.y}).",
-                        }
+                pos_err = self._verify_cursor_position(x, y, "cursor")
+                if pos_err:
+                    return {"success": False, "verified": False, "cursor_verified": False, "message": pos_err}
 
                 for _ in range(clicks):
+                    if abort_check and abort_check():
+                        return {"success": False, "aborted": True, "verified": False, "message": "Click cancelled before mouse event."}
                     button_down = True
                     self._user32.mouse_event(down_event, 0, 0, 0, 0)
                     time.sleep(0.04)
@@ -535,7 +536,10 @@ class InputMixin:
                 logger.info(f"🖱️ Clicked at ({x}, {y}) [button={button}, clicks={clicks}] (cursor restored={orig_cursor is not None})")
                 return {
                     "success": True,
-                    "verified": True,
+                    "dispatched": True,
+                    "cursor_verified": True,
+                    "effect_verified": False,
+                    "verified": False,
                     "coords": (x, y),
                     "message": f"Clicked at ({x}, {y}).",
                     "button": button,
@@ -564,6 +568,7 @@ class InputMixin:
         read_only=False,
         description="Scrolls the mouse wheel ('up', 'down', 'down, 5', or 'down, 5, x, y').",
         param_description="Direction and optional steps/coords",
+        param_required=False,
     )
     def scroll_screen(self, param: str) -> dict:
         """Scrolls the mouse wheel up or down."""
@@ -617,15 +622,11 @@ class InputMixin:
                 scroll_pos = (mx, my)
                 move_ok = self._user32.SetCursorPos(mx, my)
                 if move_ok is False or move_ok == 0:
-                    return {"success": False, "verified": False, "message": f"Failed to position cursor at ({mx}, {my}) for scroll."}
+                    return {"success": False, "verified": False, "cursor_verified": False, "message": f"Failed to position cursor at ({mx}, {my}) for scroll."}
                 time.sleep(0.05)
-                from ctypes import wintypes
-                cur_pt = wintypes.POINT()
-                get_pos_fn = getattr(self._user32, "GetCursorPos", None)
-                if callable(get_pos_fn) and get_pos_fn(__import__("ctypes").byref(cur_pt)):
-                    is_unconfigured_mock = hasattr(get_pos_fn, "side_effect") and get_pos_fn.side_effect is None
-                    if not is_unconfigured_mock and (abs(cur_pt.x - mx) > 2 or abs(cur_pt.y - my) > 2):
-                        return {"success": False, "verified": False, "message": f"Scroll cursor position mismatch: expected ({mx}, {my}), got ({cur_pt.x}, {cur_pt.y})."}
+                pos_err = self._verify_cursor_position(mx, my, "scroll cursor")
+                if pos_err:
+                    return {"success": False, "verified": False, "cursor_verified": False, "message": pos_err}
 
             if direction in ("down", "d", "scroll_down"):
                 delta = -WHEEL_DELTA * steps
@@ -641,7 +642,14 @@ class InputMixin:
             self._emit_hud_cursor(sx, sy, kind="scroll", label=f"Scroll {direction}", duration=1.0)
             self._user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, delta, 0)
             logger.info(f"📜 Mouse scrolled: direction='{direction}', delta={delta}")
-            return {"success": True, "message": f"Scrolled {direction}."}
+            return {
+                "success": True,
+                "dispatched": True,
+                "cursor_verified": scroll_pos is not None,
+                "effect_verified": False,
+                "verified": False,
+                "message": f"Scrolled {direction}.",
+            }
         except Exception as e:
             logger.error(f"Error scrolling screen with '{param}': {e}")
             return {"success": False, "message": f"Scroll failed: {e}"}
@@ -656,13 +664,16 @@ class InputMixin:
         description="Types Unicode/emoji text into the active input box without pressing Enter.",
         param_description="Text string to type",
     )
-    def type_text(self, text: str, press_enter: bool = False) -> dict:
+    def type_text(self, text: str, press_enter: bool = False, abort_check=None) -> dict:
         """Types text into the currently focused window via Unicode clipboard paste."""
         text = text.strip()
         if not text:
             return {"success": False, "message": "No text provided to type."}
+        if abort_check and abort_check():
+            return {"success": False, "aborted": True, "message": "Typing cancelled before execution."}
 
         prev_clipboard = None
+        seq_before = 0
         ctrl_down = False
         v_down = False
         try:
@@ -677,6 +688,8 @@ class InputMixin:
 
             seq_before = get_clipboard_sequence()
             time.sleep(0.05)
+            if abort_check and abort_check():
+                return {"success": False, "aborted": True, "message": "Typing cancelled before paste."}
             seq_now = get_clipboard_sequence()
             if seq_before and seq_now and seq_now != seq_before:
                 return {"success": False, "verified": False, "message": "Clipboard changed unexpectedly before paste; aborted typing."}
@@ -701,11 +714,13 @@ class InputMixin:
             self._emit_hud_cursor(tx, ty, kind="type", label=self._format_typed_preview(text))
 
             if press_enter:
+                if abort_check and abort_check():
+                    return {"success": False, "aborted": True, "message": "Cancelled before pressing Enter."}
                 self._press_key(VK_RETURN)
                 logger.info(f"⌨️ Typed text and pressed Enter (len={len(text)})")
-                return {"success": True, "message": "Typed text and submitted."}
+                return {"success": True, "dispatched": True, "message": "Typed text and submitted."}
             logger.info(f"⌨️ Typed text (len={len(text)})")
-            return {"success": True, "message": "Typed text."}
+            return {"success": True, "dispatched": True, "message": "Typed text."}
         except Exception as e:
             logger.error(f"Error typing text ({type(e).__name__})")
             return {"success": False, "message": f"Typing failed: {e}"}
@@ -720,9 +735,11 @@ class InputMixin:
                     self._user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
                 except Exception:
                     pass
-            if prev_clipboard is not None:
+            if prev_clipboard is not None and seq_before > 0:
                 try:
-                    set_clipboard(prev_clipboard)
+                    # Only restore previous clipboard if TANVI still owns the clipboard sequence number
+                    if get_clipboard_sequence() == seq_before:
+                        set_clipboard(prev_clipboard)
                 except Exception:
                     pass
 
@@ -735,8 +752,10 @@ class InputMixin:
         description="Presses a keyboard shortcut such as 'ctrl+c', 'alt+tab', 'enter'. Dangerous shortcuts like 'win+r' or 'ctrl+enter' require confirmation.",
         param_description="Hotkey combination like 'ctrl+c' or 'enter'",
     )
-    def press_hotkey(self, keys: str, confirmed: bool = False) -> dict:
+    def press_hotkey(self, keys: str, confirmed: bool = False, abort_check=None) -> dict:
         """Simulates keyboard hotkey combinations while gating dangerous combos."""
+        if abort_check and abort_check():
+            return {"success": False, "aborted": True, "message": "Hotkey cancelled before execution."}
         norm, parse_err = parse_hotkey(keys)
         if parse_err:
             if not (keys or "").strip():

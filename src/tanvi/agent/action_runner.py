@@ -12,13 +12,13 @@ import re
 import time
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
-from tanvi.actions.call import ActionCall, parse_action
+from tanvi.actions.call import ActionCall, parse_action, parse_ui_target_param
 from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
 from tanvi.actions.write_paths import get_file_identity, plan_write_action
 from tanvi.agent.approvals import ApprovalStore, PendingApproval
 from tanvi.agent.prompts import observation_prompt
 from tanvi.safety.gate import ActionGate
-from tanvi.safety.policy import normalize_hotkey, resolve_foreground_identity
+from tanvi.safety.policy import is_messaging_window, normalize_hotkey, resolve_foreground_identity
 from tanvi.safety.verdict import Decision, TurnContext, Verdict
 from tanvi.utils.logger import get_logger
 
@@ -36,6 +36,71 @@ MSG_INTENT_RE = re.compile(
     r"|\b(?:message|text|send|tell)\s+(?:hi|hello|hey|them|him|her)\s+to\b",
     re.IGNORECASE,
 )
+
+
+def dependent_input_blocked_reason(
+    call: ActionCall,
+    result: dict,
+    remaining: Sequence[ActionCall],
+    hands: Any = None,
+) -> Optional[str]:
+    """
+    Shared guard across direct ActionRunner execution and approval-resumed workflows:
+    blocks dependent typing/click/hotkey steps when open_app failed readiness verification
+    or when a real/configured foreground window is uncertain/mismatched.
+    """
+    if not remaining:
+        return None
+    has_dependent = any(
+        bool(r.spec and (r.spec.types_text or r.name in ("click", "uia_click", "grounded_click", "hotkey", "type_enter")))
+        for r in remaining
+    )
+    if not has_dependent:
+        return None
+    if call.name == "open_app":
+        if result.get("verified") is False:
+            return result.get("message") or f"Launched '{call.param}', but window readiness is not yet verified before continuing input."
+        if hands is not None:
+            fg = resolve_foreground_identity(hands)
+            if fg.get("uncertain"):
+                return f"Foreground window became uncertain after opening '{call.param}'; cancelled follow-up input."
+    return None
+
+
+def _capture_send_binding(hands: Any, fg_ident: dict, last_typed_draft: str) -> dict:
+    """Captures exact recipient, draft, control name, and conversation context for send approvals."""
+    info = {
+        "expected_recipient": "",
+        "expected_draft": last_typed_draft or "",
+        "expected_control_name": "",
+        "active_conversation": fg_ident.get("conversation", "") or "",
+    }
+    title = fg_ident.get("title", "") or ""
+    proc = fg_ident.get("process", "") or ""
+    uia = getattr(hands, "uia", None)
+    if (
+        (is_messaging_window(title, proc) or info["active_conversation"])
+        and uia is not None
+        and callable(getattr(uia, "is_available", None))
+        and uia.is_available()
+        and callable(getattr(hands, "_inspect_whatsapp_chat_box", None))
+    ):
+        try:
+            mc, rec, msg_el = hands._inspect_whatsapp_chat_box()
+            if isinstance(mc, dict):
+                info["expected_control_name"] = str(mc.get("name") or "")
+            if isinstance(rec, str) and rec.strip():
+                info["expected_recipient"] = rec.strip()
+                if not info["active_conversation"]:
+                    info["active_conversation"] = rec.strip()
+            read_fn = getattr(hands, "_read_element_text", None)
+            if msg_el is not None and callable(read_fn):
+                live_txt = read_fn(msg_el)
+                if isinstance(live_txt, str) and live_txt.strip():
+                    info["expected_draft"] = live_txt
+        except Exception:
+            pass
+    return info
 
 
 def _is_whatsapp_foreground(hands: Any) -> bool:
@@ -188,6 +253,9 @@ def arm_pending_permission(
     expected_file_identity: Optional[Tuple[int, int, int, int]] = None,
     expected_process_pids: Tuple[int, ...] = (),
     expected_process_names: Tuple[str, ...] = (),
+    expected_process_create_times: Tuple[float, ...] = (),
+    expected_recipient: str = "",
+    expected_draft: str = "",
     active_window_title: str = "",
     active_process: str = "",
     active_conversation: str = "",
@@ -228,6 +296,8 @@ def arm_pending_permission(
             is_messaging_turn=is_messaging_turn,
             expected_hwnd=expected_hwnd,
             expected_pid=expected_pid,
+            expected_recipient=expected_recipient,
+            expected_draft=expected_draft,
             expected_control_name=expected_control_name,
             expected_automation_id=expected_automation_id,
             expected_ui_ref=expected_ui_ref,
@@ -235,6 +305,7 @@ def arm_pending_permission(
             expected_file_identity=expected_file_identity,
             expected_process_pids=expected_process_pids,
             expected_process_names=expected_process_names,
+            expected_process_create_times=expected_process_create_times,
             active_window_title=active_window_title,
             active_process=active_process,
             active_conversation=active_conversation,
@@ -262,6 +333,7 @@ def arm_pending_permission(
             expected_file_identity=expected_file_identity,
             expected_process_pids=expected_process_pids,
             expected_process_names=expected_process_names,
+            expected_process_create_times=expected_process_create_times,
             active_window_title=active_window_title,
             active_process=active_process,
             active_conversation=active_conversation,
@@ -287,6 +359,7 @@ def arm_pending_permission(
             expected_file_identity=expected_file_identity,
             expected_process_pids=expected_process_pids,
             expected_process_names=expected_process_names,
+            expected_process_create_times=expected_process_create_times,
             active_window_title=active_window_title,
             active_process=active_process,
             active_conversation=active_conversation,
@@ -327,16 +400,19 @@ class ActionRunner:
     def _is_dry_run(self) -> bool:
         return is_dry_run_active(self._get_gate(), self._get_safety_judge())
 
-    def _resolve_write_overwrite_info(self, hands: Any, canonical_act: str, resolved_param: str) -> Tuple[str, str, Optional[str], Optional[str]]:
-        """Resolves and binds absolute destination path BEFORE prompting for approval."""
+    def _resolve_write_overwrite_info(
+        self, hands: Any, canonical_act: str, resolved_param: str
+    ) -> Tuple[str, str, Optional[str], Optional[str], Optional[Tuple[int, int, int, int]]]:
+        """Resolves and binds absolute destination path & existing file identity BEFORE prompting for approval."""
         overwrite_note = ""
         overwrite_path: Optional[str] = None
         bound_target: Optional[str] = None
+        overwrite_file_id: Optional[Tuple[int, int, int, int]] = None
         if canonical_act == "create_word_report":
             planned = None
             if hasattr(hands, "_plan_word_report"):
                 cand = hands._plan_word_report(resolved_param)
-                if isinstance(cand, tuple) and len(cand) == 3 and isinstance(cand[0], (str, os.PathLike)):
+                if isinstance(cand, tuple) and len(cand) == 3 and isinstance(cand[0], str):
                     planned = cand
             if planned is None:
                 planned = plan_write_action(canonical_act, resolved_param)
@@ -347,6 +423,7 @@ class ActionRunner:
             if os.path.exists(abs_doc):
                 overwrite_note = f" Note: '{os.path.basename(abs_doc)}' already exists and will be overwritten."
                 overwrite_path = abs_doc
+                overwrite_file_id = get_file_identity(abs_doc)
         elif canonical_act == "write_file":
             head, sep, tail = (resolved_param or "").partition("|")
             raw_p = head.strip().strip('"').strip("'")
@@ -356,7 +433,7 @@ class ActionRunner:
             w_path = None
             if hasattr(hands, "_resolve_target_write_path"):
                 cand_p = hands._resolve_target_write_path(raw_p)
-                if isinstance(cand_p, (str, os.PathLike)):
+                if isinstance(cand_p, str):
                     w_path = cand_p
             if w_path is None:
                 w_path, _, content = plan_write_action(canonical_act, resolved_param)
@@ -366,7 +443,8 @@ class ActionRunner:
             if os.path.exists(abs_w):
                 overwrite_note = f" Note: '{os.path.basename(abs_w)}' already exists and will be overwritten."
                 overwrite_path = abs_w
-        return resolved_param, overwrite_note, overwrite_path, bound_target
+                overwrite_file_id = get_file_identity(abs_w)
+        return resolved_param, overwrite_note, overwrite_path, bound_target, overwrite_file_id
 
     def run(
         self,
@@ -387,6 +465,7 @@ class ActionRunner:
             else bool(MSG_INTENT_RE.search(user_text or ""))
         )
         last_verified_speech: Optional[str] = None
+        last_typed_draft: str = ""
         became_tainted = bool(tainted)
         became_external_taint = bool(external_tainted)
         dry_previews: List[str] = []
@@ -511,12 +590,15 @@ class ActionRunner:
                 ui_ref_aid = ""
                 ui_ref_name = ""
                 ui_ref_hwnd = None
+                ui_ref_pid = fg_pid
                 if call.name in ("click", "uia_click", "uia_type") and uia is not None and uia.is_available():
-                    c_parts = [p.strip() for p in call.param.split("|")]
-                    cand_tok = c_parts[1] if (call.name == "uia_type" and len(c_parts) >= 3) else c_parts[-1]
+                    win_part, cand_tok, _ = parse_ui_target_param(call.name, call.param)
                     if re.match(r"^@?e\d+$", cand_tok, re.IGNORECASE):
                         try:
-                            rc = uia.get_control_by_ref(cand_tok)
+                            rc = uia.get_control_by_ref(
+                                cand_tok,
+                                window_identifier=win_part or fg_hwnd or fg_title or None,
+                            )
                             if isinstance(rc, dict):
                                 ui_ref_tok = cand_tok
                                 ui_ref_gen = rc.get("generation") if isinstance(rc.get("generation"), int) else None
@@ -529,6 +611,7 @@ class ActionRunner:
                 bound_file_id = None
                 try:
                     if verdict.rule_id in ("messaging.enter_after_type", "messaging.modified_enter_after_type"):
+                        send_bind = _capture_send_binding(hands, fg_ident, last_typed_draft) if verdict.rule_id == "messaging.enter_after_type" else {}
                         armed_ok = arm_pending_permission(
                             store,
                             verdict,
@@ -540,9 +623,12 @@ class ActionRunner:
                             is_messaging_turn=is_messaging_turn,
                             expected_hwnd=fg_hwnd if should_bind_fg else None,
                             expected_pid=fg_pid if should_bind_fg else None,
+                            expected_recipient=send_bind.get("expected_recipient", ""),
+                            expected_draft=send_bind.get("expected_draft", ""),
+                            expected_control_name=send_bind.get("expected_control_name", ""),
                             active_window_title=fg_title,
                             active_process=fg_proc,
-                            active_conversation=fg_conv,
+                            active_conversation=send_bind.get("active_conversation") or fg_conv,
                             bind_foreground=should_bind_fg,
                             dry_run=self._is_dry_run(),
                             panic_monitor=panic_monitor,
@@ -565,8 +651,9 @@ class ActionRunner:
                         overwrite_note = ""
                         overwrite_path = None
                         bound_target = None
+                        overwrite_file_id = None
                         if canonical_act in ("create_word_report", "write_file"):
-                            resolved_param, overwrite_note, overwrite_path, bound_target = self._resolve_write_overwrite_info(
+                            resolved_param, overwrite_note, overwrite_path, bound_target, overwrite_file_id = self._resolve_write_overwrite_info(
                                 hands, canonical_act, resolved_param
                             )
                         elif canonical_act in ("delete_file", "read_file", "open_file") and hasattr(hands, "resolve_filepath"):
@@ -596,12 +683,12 @@ class ActionRunner:
                             has_typed=has_typed_in_turn,
                             is_messaging_turn=is_messaging_turn,
                             expected_hwnd=ui_ref_hwnd if ui_ref_hwnd is not None else (fg_hwnd if should_bind_fg else None),
-                            expected_pid=fg_pid if should_bind_fg else None,
+                            expected_pid=ui_ref_pid if should_bind_fg else None,
                             expected_control_name=ui_ref_name,
                             expected_automation_id=ui_ref_aid,
                             expected_ui_ref=ui_ref_tok,
                             expected_snapshot_generation=ui_ref_gen,
-                            expected_file_identity=bound_file_id,
+                            expected_file_identity=bound_file_id or overwrite_file_id,
                             active_window_title=fg_title,
                             active_process=fg_proc,
                             active_conversation=fg_conv,
@@ -648,7 +735,19 @@ class ActionRunner:
                 return StepResult(status=StepStatus.ABORTED, speech="Stopped immediately.", has_typed=has_typed_in_turn, tainted=became_tainted, external_tainted=became_external_taint, is_messaging_turn=is_messaging_turn, skipped_dry_ops=tuple(skipped_dry_ops))
 
             logger.info(f"🤖 AI triggered system action: action={call.name}, id={call.tool_call_id or 'none'}")
-            result = hands.execute_action(call, confirmed=False)
+            direct_abort_cb = (
+                (lambda: "Stopped immediately." if panic_monitor.abort_event.is_set() else None)
+                if panic_monitor is not None
+                else None
+            )
+            try:
+                exec_params = __import__("inspect").signature(hands.execute_action).parameters
+            except Exception:
+                exec_params = {}
+            if direct_abort_cb is not None and "abort_check" in exec_params:
+                result = hands.execute_action(call, confirmed=False, abort_check=direct_abort_cb)
+            else:
+                result = hands.execute_action(call, confirmed=False)
 
             if result.get("untrusted_content") or (call.name == "read_file" and result.get("success")):
                 became_tainted = True
@@ -656,6 +755,10 @@ class ActionRunner:
 
             if result.get("success") and bool(call.spec and call.spec.types_text):
                 has_typed_in_turn = True
+                if call.name == "uia_type":
+                    _, _, last_typed_draft = parse_ui_target_param(call.name, call.param)
+                else:
+                    last_typed_draft = call.param
                 if _is_whatsapp_foreground(hands):
                     is_messaging_turn = True
                 # Never interrupt unfinished drafting or explicitly queued shortcuts/sends
@@ -699,6 +802,7 @@ class ActionRunner:
                     if synth_verdict.decision is Decision.NEEDS_APPROVAL:
                         synth_fg = resolve_foreground_identity(hands)
                         synth_bind = bool(synth_fg["hwnd"] is not None or synth_fg["pid"] is not None)
+                        synth_send = _capture_send_binding(hands, synth_fg, last_typed_draft)
                         armed_ok = arm_pending_permission(
                             store,
                             synth_verdict,
@@ -710,9 +814,12 @@ class ActionRunner:
                             is_messaging_turn=True,
                             expected_hwnd=synth_fg["hwnd"] if synth_bind else None,
                             expected_pid=synth_fg["pid"] if synth_bind else None,
+                            expected_recipient=synth_send["expected_recipient"],
+                            expected_draft=synth_send["expected_draft"],
+                            expected_control_name=synth_send["expected_control_name"],
                             active_window_title=synth_fg["title"],
                             active_process=synth_fg["process"],
-                            active_conversation=synth_fg.get("conversation", ""),
+                            active_conversation=synth_send["active_conversation"] or synth_fg.get("conversation", ""),
                             bind_foreground=synth_bind,
                             dry_run=self._is_dry_run(),
                             panic_monitor=panic_monitor,
@@ -813,22 +920,18 @@ class ActionRunner:
                     )
                 return StepResult(status=StepStatus.ERROR, speech=fail_msg, has_typed=has_typed_in_turn, tainted=became_tainted, external_tainted=became_external_taint, is_messaging_turn=is_messaging_turn, skipped_dry_ops=tuple(skipped_dry_ops))
 
-            # #10 Stop dependent remaining input if open_app launch is not confirmed ready
-            if call.name == "open_app" and result.get("verified") is False and remaining_after:
-                has_dependent = any(
-                    bool(r.spec and (r.spec.types_text or r.name in ("click", "uia_click", "grounded_click", "hotkey", "type_enter")))
-                    for r in remaining_after
+            # #7/#10 Stop dependent remaining input if open_app launch is not confirmed ready or foreground is uncertain
+            blocked_reason = dependent_input_blocked_reason(call, result, remaining_after, hands=hands)
+            if blocked_reason:
+                return StepResult(
+                    status=StepStatus.ERROR,
+                    speech=blocked_reason,
+                    has_typed=has_typed_in_turn,
+                    tainted=became_tainted,
+                    external_tainted=became_external_taint,
+                    is_messaging_turn=is_messaging_turn,
+                    skipped_dry_ops=tuple(skipped_dry_ops),
                 )
-                if has_dependent:
-                    return StepResult(
-                        status=StepStatus.ERROR,
-                        speech=result.get("message") or f"Launched '{call.param}', but window readiness is not yet verified before continuing input.",
-                        has_typed=has_typed_in_turn,
-                        tainted=became_tainted,
-                        external_tainted=became_external_taint,
-                        is_messaging_turn=is_messaging_turn,
-                        skipped_dry_ops=tuple(skipped_dry_ops),
-                    )
 
             # 5. Observation continuation
             obs_prompt = observation_prompt(action_payload, result, user_text)

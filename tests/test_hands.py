@@ -32,7 +32,18 @@ class TestHandsModule(unittest.TestCase):
         )
         fake_user32 = MagicMock()
         fake_user32.GetSystemMetrics.side_effect = lambda idx: 1536 if idx == 0 else 864
-        fake_user32.GetCursorPos.return_value = True
+        _cur = [0, 0]
+
+        def _set_pos(cx, cy):
+            _cur[0], _cur[1] = cx, cy
+            return True
+
+        def _get_pos(ptr):
+            ptr._obj.x, ptr._obj.y = _cur[0], _cur[1]
+            return True
+
+        fake_user32.SetCursorPos.side_effect = _set_pos
+        fake_user32.GetCursorPos.side_effect = _get_pos
         fake_user32.MapVirtualKeyW.return_value = 0
         self.hands._user32 = fake_user32
 
