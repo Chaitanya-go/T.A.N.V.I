@@ -1,6 +1,8 @@
 import io
 import re
+import time
 import ctypes
+from typing import Optional
 from PIL import Image, ImageGrab
 from tanvi.utils.logger import get_logger
 
@@ -36,10 +38,37 @@ class ScreenVision:
             return False
         return bool(self._compiled_regex.search(text))
 
-    def capture_screen(self) -> bytes:
+    def _get_monitor_dpi_scale(self, monitor_rect: tuple) -> float:
+        """Returns effective DPI scale for the given monitor rect (MDT_EFFECTIVE_DPI=0)."""
+        user32 = ctypes.windll.user32
+        try:
+            cx = (int(monitor_rect[0]) + int(monitor_rect[2])) // 2
+            cy = (int(monitor_rect[1]) + int(monitor_rect[3])) // 2
+            pt = ctypes.wintypes.POINT(cx, cy) if hasattr(ctypes, "wintypes") else None
+            if pt is not None and callable(getattr(user32, "MonitorFromPoint", None)):
+                hmon = user32.MonitorFromPoint(pt, 2)  # MONITOR_DEFAULTTONEAREST
+                shcore = getattr(ctypes.windll, "shcore", None)
+                if hmon and shcore is not None and callable(getattr(shcore, "GetDpiForMonitor", None)):
+                    dpi_x = ctypes.c_uint(0)
+                    dpi_y = ctypes.c_uint(0)
+                    hr = shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(dpi_x), ctypes.byref(dpi_y))
+                    if hr == 0 and dpi_x.value >= 96:
+                        return dpi_x.value / 96.0
+        except Exception:
+            pass
+        try:
+            if callable(getattr(user32, "GetDpiForSystem", None)):
+                dpi = user32.GetDpiForSystem()
+                if isinstance(dpi, int) and dpi >= 96:
+                    return dpi / 96.0
+        except Exception:
+            pass
+        return 1.0
+
+    def capture_screen(self, monitor_index: Optional[int] = None) -> bytes:
         """
-        Captures the primary monitor on Windows, resizes it gracefully, 
-        and returns optimized JPEG bytes for Gemini multimodal processing.
+        Captures the selected (or primary) monitor on Windows, records display/DPI metadata,
+        resizes gracefully, and returns optimized JPEG bytes.
         """
         try:
             logger.info("📸 Capturing desktop screenshot...")
@@ -62,42 +91,55 @@ class ScreenVision:
             except Exception:
                 pw, ph = 1920, 1080
             monitor_rect = (0, 0, pw, ph)
-            dpi_scale = 1.0
-            try:
-                if callable(getattr(user32, "GetDpiForSystem", None)):
-                    dpi = user32.GetDpiForSystem()
-                    if isinstance(dpi, int) and dpi >= 96:
-                        dpi_scale = dpi / 96.0
-            except Exception:
-                dpi_scale = 1.0
+            chosen_idx = 1 if monitor_index is None else int(monitor_index)
 
-            # Capture desktop image with mss fallback
             img = None
-            try:
-                img = ImageGrab.grab()
-            except Exception as grab_err:
-                logger.debug(f"ImageGrab failed ({grab_err}), falling back to mss...")
+            if monitor_index is not None:
                 try:
                     import mss
                     with mss.MSS() as sct:
-                        mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                        idx = max(1, min(len(sct.monitors) - 1, chosen_idx)) if len(sct.monitors) > 1 else 0
+                        mon = sct.monitors[idx]
                         monitor_rect = (int(mon["left"]), int(mon["top"]), int(mon["left"] + mon["width"]), int(mon["top"] + mon["height"]))
                         shot = sct.grab(mon)
                         img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
-                except Exception as mss_err:
-                    logger.error(f"Both ImageGrab and mss failed: {mss_err}")
-                    return None
+                        chosen_idx = idx
+                except Exception:
+                    img = None
 
+            if img is None:
+                try:
+                    img = ImageGrab.grab()
+                except Exception as grab_err:
+                    logger.debug(f"ImageGrab failed ({type(grab_err).__name__}), falling back to mss...")
+                    try:
+                        import mss
+                        with mss.MSS() as sct:
+                            idx = 1 if len(sct.monitors) > 1 else 0
+                            mon = sct.monitors[idx]
+                            monitor_rect = (int(mon["left"]), int(mon["top"]), int(mon["left"] + mon["width"]), int(mon["top"] + mon["height"]))
+                            shot = sct.grab(mon)
+                            img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+                            chosen_idx = idx
+                    except Exception as mss_err:
+                        logger.error(f"Both ImageGrab and mss failed ({type(mss_err).__name__})")
+                        return None
+
+            orig_size = img.size
+            dpi_scale = self._get_monitor_dpi_scale(monitor_rect)
             self.last_capture_meta = {
                 "monitor_rect": monitor_rect,
+                "monitor_index": chosen_idx,
                 "dpi_scale": dpi_scale,
-                "image_size": img.size,
+                "image_size": orig_size,
+                "captured_at": time.monotonic(),
             }
             
             # Downscale proportionally if larger than max_dimension
             w, h = img.size
             if max(w, h) > self.max_dimension:
                 img.thumbnail((self.max_dimension, self.max_dimension), Image.Resampling.LANCZOS)
+                self.last_capture_meta["captured_size"] = img.size
                 logger.debug(f"Downscaled screenshot from {w}x{h} to {img.size[0]}x{img.size[1]}")
 
             # Convert to RGB and encode as JPEG
@@ -131,7 +173,12 @@ class ScreenVision:
         if not img_bytes:
             return {"success": False, "found": False, "message": "Failed to capture screen."}
 
-        user32 = ctypes.windll.user32
-        sw = user32.GetSystemMetrics(0)
-        sh = user32.GetSystemMetrics(1)
+        meta = getattr(self, "last_capture_meta", None) or {}
+        m_rect = meta.get("monitor_rect")
+        if m_rect and len(m_rect) == 4:
+            sw, sh = max(1, int(m_rect[2]) - int(m_rect[0])), max(1, int(m_rect[3]) - int(m_rect[1]))
+        else:
+            user32 = ctypes.windll.user32
+            sw = user32.GetSystemMetrics(0)
+            sh = user32.GetSystemMetrics(1)
         return local_vision_engine.locate_element(img_bytes, target_description, screen_size=(sw, sh))

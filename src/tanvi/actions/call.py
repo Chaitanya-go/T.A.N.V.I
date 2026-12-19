@@ -88,10 +88,36 @@ def from_native_call(tc: dict, registry=GLOBAL_ACTION_REGISTRY) -> ActionCall:
         raise ValueError(f"Malformed native args for '{raw_name}': expected dict, got {type(raw_args).__name__}")
     spec = registry.get(raw_name)
     if spec:
-        param = str(args.get(spec.param_name, args.get("param", "")) or "").strip() if spec.param_name else ""
         canonical = spec.name
+        for k, v in args.items():
+            if v is not None and not isinstance(v, (str, int, float)) or isinstance(v, bool):
+                raise ValueError(
+                    f"Malformed native argument '{k}' for '{canonical}': expected str or number, got {type(v).__name__}"
+                )
+        if spec.param_name:
+            raw_val = args.get(spec.param_name, args.get("param"))
+            if raw_val is None:
+                param = ""
+            elif isinstance(raw_val, str):
+                param = raw_val.strip()
+            elif isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+                param = str(raw_val).strip()
+            else:
+                raise ValueError(
+                    f"Malformed native argument for '{canonical}': expected str or number, got {type(raw_val).__name__}"
+                )
+        else:
+            param = ""
     else:
-        param = str(args.get("param", next(iter(args.values()), "")) or "").strip()
+        raw_val = args.get("param", next(iter(args.values()), None))
+        if raw_val is None:
+            param = ""
+        elif isinstance(raw_val, str):
+            param = raw_val.strip()
+        elif isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+            param = str(raw_val).strip()
+        else:
+            raise ValueError(f"Malformed native argument for '{raw_name}': unexpected type {type(raw_val).__name__}")
         canonical = raw_name
     call_id = tc.get("id") if tc.get("id") is not None else tc.get("tool_call_id")
     return ActionCall(

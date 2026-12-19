@@ -14,7 +14,7 @@ from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 from tanvi.actions.call import ActionCall, parse_action
 from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
-from tanvi.actions.write_paths import plan_write_action
+from tanvi.actions.write_paths import get_file_identity, plan_write_action
 from tanvi.agent.approvals import ApprovalStore, PendingApproval
 from tanvi.agent.prompts import observation_prompt
 from tanvi.safety.gate import ActionGate
@@ -181,8 +181,16 @@ def arm_pending_permission(
     external_tainted: bool = False,
     expected_hwnd: Optional[int] = None,
     expected_pid: Optional[int] = None,
+    expected_control_name: str = "",
+    expected_automation_id: str = "",
+    expected_ui_ref: str = "",
+    expected_snapshot_generation: Optional[int] = None,
+    expected_file_identity: Optional[Tuple[int, int, int, int]] = None,
+    expected_process_pids: Tuple[int, ...] = (),
+    expected_process_names: Tuple[str, ...] = (),
     active_window_title: str = "",
     active_process: str = "",
+    active_conversation: str = "",
     bind_foreground: bool = False,
     dry_run: bool = False,
     panic_monitor: Any = None,
@@ -220,8 +228,16 @@ def arm_pending_permission(
             is_messaging_turn=is_messaging_turn,
             expected_hwnd=expected_hwnd,
             expected_pid=expected_pid,
+            expected_control_name=expected_control_name,
+            expected_automation_id=expected_automation_id,
+            expected_ui_ref=expected_ui_ref,
+            expected_snapshot_generation=expected_snapshot_generation,
+            expected_file_identity=expected_file_identity,
+            expected_process_pids=expected_process_pids,
+            expected_process_names=expected_process_names,
             active_window_title=active_window_title,
             active_process=active_process,
+            active_conversation=active_conversation,
             bind_foreground=bind_foreground,
             overwrite_confirmed_path=overwrite_confirmed_path,
             ttl_seconds=ttl_seconds,
@@ -239,8 +255,16 @@ def arm_pending_permission(
             is_messaging_turn=is_messaging_turn,
             expected_hwnd=expected_hwnd,
             expected_pid=expected_pid,
+            expected_control_name=expected_control_name,
+            expected_automation_id=expected_automation_id,
+            expected_ui_ref=expected_ui_ref,
+            expected_snapshot_generation=expected_snapshot_generation,
+            expected_file_identity=expected_file_identity,
+            expected_process_pids=expected_process_pids,
+            expected_process_names=expected_process_names,
             active_window_title=active_window_title,
             active_process=active_process,
+            active_conversation=active_conversation,
             bind_foreground=bind_foreground,
             ttl_seconds=ttl_seconds,
             created_at=now,
@@ -256,8 +280,16 @@ def arm_pending_permission(
             is_messaging_turn=is_messaging_turn,
             expected_hwnd=expected_hwnd,
             expected_pid=expected_pid,
+            expected_control_name=expected_control_name,
+            expected_automation_id=expected_automation_id,
+            expected_ui_ref=expected_ui_ref,
+            expected_snapshot_generation=expected_snapshot_generation,
+            expected_file_identity=expected_file_identity,
+            expected_process_pids=expected_process_pids,
+            expected_process_names=expected_process_names,
             active_window_title=active_window_title,
             active_process=active_process,
+            active_conversation=active_conversation,
             bind_foreground=bind_foreground,
             ttl_seconds=ttl_seconds,
             now=now,
@@ -427,7 +459,7 @@ class ActionRunner:
             # 2. Fail-closed ActionGate evaluation — ONLY Decision.ALLOW may execute
             eval_gen = store.generation
             fg_ident = resolve_foreground_identity(hands)
-            fg_title, fg_proc = fg_ident["title"], fg_ident["process"]
+            fg_title, fg_proc, fg_conv = fg_ident["title"], fg_ident["process"], fg_ident.get("conversation", "")
             fg_hwnd, fg_pid, fg_uncertain = fg_ident["hwnd"], fg_ident["pid"], fg_ident["uncertain"]
             ctx = TurnContext(
                 user_text=user_text,
@@ -438,6 +470,7 @@ class ActionRunner:
                 confirmed=False,
                 active_window_title=fg_title,
                 active_process=fg_proc,
+                active_conversation=fg_conv,
                 active_hwnd=fg_hwnd,
                 active_pid=fg_pid,
                 foreground_uncertain=fg_uncertain,
@@ -473,6 +506,27 @@ class ActionRunner:
                     verdict.rule_id.startswith(("foreground.", "messaging.", "window.", "hotkey.", "ui."))
                     or call.name in ("hotkey", "click", "uia_click", "grounded_click", "type", "uia_type", "type_enter", "close_app")
                 )
+                ui_ref_tok = ""
+                ui_ref_gen = None
+                ui_ref_aid = ""
+                ui_ref_name = ""
+                ui_ref_hwnd = None
+                if call.name in ("click", "uia_click", "uia_type") and uia is not None and uia.is_available():
+                    c_parts = [p.strip() for p in call.param.split("|")]
+                    cand_tok = c_parts[1] if (call.name == "uia_type" and len(c_parts) >= 3) else c_parts[-1]
+                    if re.match(r"^@?e\d+$", cand_tok, re.IGNORECASE):
+                        try:
+                            rc = uia.get_control_by_ref(cand_tok)
+                            if isinstance(rc, dict):
+                                ui_ref_tok = cand_tok
+                                ui_ref_gen = rc.get("generation") if isinstance(rc.get("generation"), int) else None
+                                ui_ref_aid = rc.get("automation_id") if isinstance(rc.get("automation_id"), str) else ""
+                                ui_ref_name = rc.get("name") if isinstance(rc.get("name"), str) else ""
+                                ui_ref_hwnd = rc.get("hwnd") if isinstance(rc.get("hwnd"), int) else None
+                        except Exception:
+                            pass
+
+                bound_file_id = None
                 try:
                     if verdict.rule_id in ("messaging.enter_after_type", "messaging.modified_enter_after_type"):
                         armed_ok = arm_pending_permission(
@@ -488,6 +542,7 @@ class ActionRunner:
                             expected_pid=fg_pid if should_bind_fg else None,
                             active_window_title=fg_title,
                             active_process=fg_proc,
+                            active_conversation=fg_conv,
                             bind_foreground=should_bind_fg,
                             dry_run=self._is_dry_run(),
                             panic_monitor=panic_monitor,
@@ -514,6 +569,22 @@ class ActionRunner:
                             resolved_param, overwrite_note, overwrite_path, bound_target = self._resolve_write_overwrite_info(
                                 hands, canonical_act, resolved_param
                             )
+                        elif canonical_act in ("delete_file", "read_file", "open_file") and hasattr(hands, "resolve_filepath"):
+                            cand_f = hands.resolve_filepath(resolved_param.split("|", 1)[0].strip() if canonical_act == "open_file" else resolved_param)
+                            if isinstance(cand_f, str) and cand_f and os.path.exists(cand_f):
+                                if canonical_act == "delete_file" and os.path.isdir(cand_f):
+                                    return StepResult(
+                                        status=StepStatus.ERROR,
+                                        speech="Safety Shield: Deleting directories is not supported; specify an individual file.",
+                                        has_typed=has_typed_in_turn,
+                                        tainted=became_tainted,
+                                        external_tainted=became_external_taint,
+                                        is_messaging_turn=is_messaging_turn,
+                                        skipped_dry_ops=tuple(skipped_dry_ops),
+                                    )
+                                resolved_param = cand_f if canonical_act != "open_file" else resolved_param
+                                bound_target = cand_f
+                                bound_file_id = get_file_identity(cand_f)
                         pending_call = replace(call, param=resolved_param) if resolved_param != call.param else call
                         armed_ok = arm_pending_permission(
                             store,
@@ -524,11 +595,17 @@ class ActionRunner:
                             external_tainted=became_external_taint,
                             has_typed=has_typed_in_turn,
                             is_messaging_turn=is_messaging_turn,
-                            expected_hwnd=fg_hwnd if should_bind_fg else None,
+                            expected_hwnd=ui_ref_hwnd if ui_ref_hwnd is not None else (fg_hwnd if should_bind_fg else None),
                             expected_pid=fg_pid if should_bind_fg else None,
+                            expected_control_name=ui_ref_name,
+                            expected_automation_id=ui_ref_aid,
+                            expected_ui_ref=ui_ref_tok,
+                            expected_snapshot_generation=ui_ref_gen,
+                            expected_file_identity=bound_file_id,
                             active_window_title=fg_title,
                             active_process=fg_proc,
-                            bind_foreground=should_bind_fg,
+                            active_conversation=fg_conv,
+                            bind_foreground=should_bind_fg or bool(ui_ref_tok),
                             dry_run=self._is_dry_run(),
                             panic_monitor=panic_monitor,
                             ttl_seconds=ttl_seconds,
@@ -620,6 +697,8 @@ class ActionRunner:
                             skipped_dry_ops=tuple(skipped_dry_ops),
                         )
                     if synth_verdict.decision is Decision.NEEDS_APPROVAL:
+                        synth_fg = resolve_foreground_identity(hands)
+                        synth_bind = bool(synth_fg["hwnd"] is not None or synth_fg["pid"] is not None)
                         armed_ok = arm_pending_permission(
                             store,
                             synth_verdict,
@@ -629,6 +708,12 @@ class ActionRunner:
                             external_tainted=became_external_taint,
                             has_typed=True,
                             is_messaging_turn=True,
+                            expected_hwnd=synth_fg["hwnd"] if synth_bind else None,
+                            expected_pid=synth_fg["pid"] if synth_bind else None,
+                            active_window_title=synth_fg["title"],
+                            active_process=synth_fg["process"],
+                            active_conversation=synth_fg.get("conversation", ""),
+                            bind_foreground=synth_bind,
                             dry_run=self._is_dry_run(),
                             panic_monitor=panic_monitor,
                             ttl_seconds=ttl_seconds,
@@ -656,6 +741,12 @@ class ActionRunner:
                 if self._is_dry_run():
                     _note_dry(f"action '{call.name}'", f"Dry-run preview: skipped '{call.name}' confirmation.")
                     continue
+                res_fg_bind = bool(
+                    result.get("bind_foreground")
+                    or result.get("expected_hwnd") is not None
+                    or result.get("expected_pid") is not None
+                    or (call.name in ("type_enter", "whatsapp_draft") and (fg_hwnd is not None or fg_pid is not None))
+                )
                 armed_ok = arm_pending_permission(
                     store,
                     result,
@@ -665,6 +756,12 @@ class ActionRunner:
                     external_tainted=became_external_taint,
                     has_typed=has_typed_in_turn,
                     is_messaging_turn=is_messaging_turn,
+                    expected_hwnd=result.get("expected_hwnd") if result.get("expected_hwnd") is not None else (fg_hwnd if res_fg_bind else None),
+                    expected_pid=result.get("expected_pid") if result.get("expected_pid") is not None else (fg_pid if res_fg_bind else None),
+                    active_window_title=str(result.get("active_window_title") or fg_title),
+                    active_process=str(result.get("active_process") or fg_proc),
+                    active_conversation=str(result.get("active_conversation") or fg_conv),
+                    bind_foreground=res_fg_bind,
                     dry_run=self._is_dry_run(),
                     panic_monitor=panic_monitor,
                     ttl_seconds=ttl_seconds,
@@ -686,9 +783,19 @@ class ActionRunner:
                     skipped_dry_ops=tuple(skipped_dry_ops),
                 )
 
-            # 4. Self-healing retry on recoverable error
+            # 4. Failure / Uncertainty handling — NEVER self-heal retry after uncertain mutation
             if not result.get("success"):
                 fail_msg = result.get("message", f"I was unable to complete the action for {action_payload}.")
+                if result.get("uncertain"):
+                    return StepResult(
+                        status=StepStatus.ERROR,
+                        speech=fail_msg,
+                        has_typed=has_typed_in_turn,
+                        tainted=became_tainted,
+                        external_tainted=became_external_taint,
+                        is_messaging_turn=is_messaging_turn,
+                        skipped_dry_ops=tuple(skipped_dry_ops),
+                    )
                 if is_recoverable_failure(step_count, result):
                     logger.info(f"🔄 Self-healing retry (step {step_count}) for action={call.name}, id={call.tool_call_id or 'none'}")
                     return StepResult(
@@ -705,6 +812,23 @@ class ActionRunner:
                         ),
                     )
                 return StepResult(status=StepStatus.ERROR, speech=fail_msg, has_typed=has_typed_in_turn, tainted=became_tainted, external_tainted=became_external_taint, is_messaging_turn=is_messaging_turn, skipped_dry_ops=tuple(skipped_dry_ops))
+
+            # #10 Stop dependent remaining input if open_app launch is not confirmed ready
+            if call.name == "open_app" and result.get("verified") is False and remaining_after:
+                has_dependent = any(
+                    bool(r.spec and (r.spec.types_text or r.name in ("click", "uia_click", "grounded_click", "hotkey", "type_enter")))
+                    for r in remaining_after
+                )
+                if has_dependent:
+                    return StepResult(
+                        status=StepStatus.ERROR,
+                        speech=result.get("message") or f"Launched '{call.param}', but window readiness is not yet verified before continuing input.",
+                        has_typed=has_typed_in_turn,
+                        tainted=became_tainted,
+                        external_tainted=became_external_taint,
+                        is_messaging_turn=is_messaging_turn,
+                        skipped_dry_ops=tuple(skipped_dry_ops),
+                    )
 
             # 5. Observation continuation
             obs_prompt = observation_prompt(action_payload, result, user_text)

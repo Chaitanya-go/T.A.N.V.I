@@ -22,6 +22,7 @@ from tanvi.actions.common import (
 )
 from tanvi.actions.write_paths import (
     atomic_write_new_file,
+    get_file_identity,
     resolve_folder_path,
     resolve_target_write_path,
 )
@@ -46,7 +47,7 @@ class FilesMixin:
         generic_markers = ("random", "any ", "any_", "latest", "recent", "newest", "last ")
         return any(m in lower_clean for m in generic_markers)
 
-    def resolve_filepath_with_meta(self, filepath: str):
+    def resolve_filepath_with_meta(self, filepath: str, *, allow_fuzzy: bool = True, allow_generic: bool = True):
         """Returns (resolved_path, match_kind) where match_kind is 'exact' | 'fuzzy' | 'generic' | None."""
         if not filepath:
             return None, None
@@ -56,7 +57,7 @@ class FilesMixin:
         clean_name = re.sub(r"^(?:tanvi|t\.a\.n\.v\.i)[\\/]", "", clean_name, flags=re.IGNORECASE)
         norm_slash = clean_name.replace("\\", "/")
 
-        if self._is_generic_pdf_query(clean_name):
+        if allow_generic and self._is_generic_pdf_query(clean_name):
             target_dir = os.path.expanduser("~/Downloads")
             if "/" in norm_slash:
                 dir_hint = norm_slash.rsplit("/", 1)[0]
@@ -98,11 +99,12 @@ class FilesMixin:
                     ci = next((e for e in entries if e.lower() == file_part.lower()), None)
                     if ci:
                         return os.path.abspath(os.path.join(resolved_dir, ci)), "exact"
-                    matches = difflib.get_close_matches(file_part, entries, n=1, cutoff=0.55)
-                    if matches:
-                        matched_cand = os.path.abspath(os.path.join(resolved_dir, matches[0]))
-                        logger.info(f"🔍 Fuzzy matched '{filepath}' inside '{resolved_dir}' -> '{matched_cand}'")
-                        return matched_cand, "fuzzy"
+                    if allow_fuzzy:
+                        matches = difflib.get_close_matches(file_part, entries, n=1, cutoff=0.55)
+                        if matches:
+                            matched_cand = os.path.abspath(os.path.join(resolved_dir, matches[0]))
+                            logger.info(f"🔍 Fuzzy matched '{filepath}' inside '{resolved_dir}' -> '{matched_cand}'")
+                            return matched_cand, "fuzzy"
                 except Exception:
                     pass
                 return None, None
@@ -121,23 +123,24 @@ class FilesMixin:
                 if os.path.exists(cand):
                     return os.path.abspath(cand), "exact"
 
-        for folder in COMMON_DIRS:
-            if not os.path.exists(folder):
-                continue
-            try:
-                entries = os.listdir(folder)
-                matches = difflib.get_close_matches(base_name, entries, n=1, cutoff=0.55)
-                if matches:
-                    matched_cand = os.path.abspath(os.path.join(folder, matches[0]))
-                    logger.info(f"🔍 Fuzzy matched '{filepath}' -> '{matched_cand}'")
-                    return matched_cand, "fuzzy"
-                matches = difflib.get_close_matches(base_name + ".txt", entries, n=1, cutoff=0.55)
-                if matches:
-                    matched_cand = os.path.abspath(os.path.join(folder, matches[0]))
-                    logger.info(f"🔍 Fuzzy matched '{filepath}' -> '{matched_cand}'")
-                    return matched_cand, "fuzzy"
-            except Exception:
-                continue
+        if allow_fuzzy:
+            for folder in COMMON_DIRS:
+                if not os.path.exists(folder):
+                    continue
+                try:
+                    entries = os.listdir(folder)
+                    matches = difflib.get_close_matches(base_name, entries, n=1, cutoff=0.55)
+                    if matches:
+                        matched_cand = os.path.abspath(os.path.join(folder, matches[0]))
+                        logger.info(f"🔍 Fuzzy matched '{filepath}' -> '{matched_cand}'")
+                        return matched_cand, "fuzzy"
+                    matches = difflib.get_close_matches(base_name + ".txt", entries, n=1, cutoff=0.55)
+                    if matches:
+                        matched_cand = os.path.abspath(os.path.join(folder, matches[0]))
+                        logger.info(f"🔍 Fuzzy matched '{filepath}' -> '{matched_cand}'")
+                        return matched_cand, "fuzzy"
+                except Exception:
+                    continue
 
         return None, None
 
@@ -224,7 +227,11 @@ class FilesMixin:
             else:
                 target_file, app_name = p1, p2
 
-        resolved_path, match_kind = self.resolve_filepath_with_meta(target_file)
+        resolved_path, match_kind = self.resolve_filepath_with_meta(
+            target_file,
+            allow_fuzzy=not confirmed,
+            allow_generic=not confirmed,
+        )
         if not resolved_path:
             logger.warning(f"❌ Could not resolve file: '{target_file}'")
             return {"success": False, "message": f"I couldn't find '{target_file}' in your Downloads, Desktop, or workspace."}
@@ -246,9 +253,15 @@ class FilesMixin:
                 "requires_permission": True,
                 "action_type": "open_file",
                 "target": resolved_path,
-                "param": param,
+                "param": resolved_path if not app_name else f"{resolved_path} | {app_name}",
+                "expected_file_identity": get_file_identity(resolved_path) if not os.path.isdir(resolved_path) else None,
                 "message": f"I need your confirmation before opening '{file_basename}' because {reason}. Full path: {resolved_path}. Shall I open it?",
             }
+
+        # Block opening protected OS/secret paths (allow workspace source inspection only when explicitly confirmed above)
+        norm_p = os.path.abspath(resolved_path).replace("\\", "/").lower()
+        if ("/.git/" in norm_p or norm_p.endswith("/.env") or "/windows/" in norm_p or "/system32/" in norm_p) and is_protected_path(resolved_path):
+            return {"success": False, "message": f"Safety Shield: Protected path '{file_basename}' cannot be opened this way."}
 
         if app_name:
             app_key = app_name.lower().strip()
@@ -395,9 +408,13 @@ class FilesMixin:
     )
     def read_file(self, filepath: str, confirmed: bool = False) -> dict:
         """Reads content from a file (txt, code, PDF, DOCX) or batch-reads a folder under confirmation."""
-        resolved_path = self.resolve_filepath(filepath)
+        resolved_path, match_kind = self.resolve_filepath_with_meta(
+            filepath,
+            allow_fuzzy=not confirmed,
+            allow_generic=not confirmed,
+        )
         if not resolved_path:
-            cand_dir = self._resolve_folder_path(filepath)
+            cand_dir = self._resolve_folder_path(filepath, fuzzy=not confirmed) if "fuzzy" in self._resolve_folder_path.__code__.co_varnames else self._resolve_folder_path(filepath)
             if os.path.isdir(cand_dir):
                 resolved_path = cand_dir
             else:
@@ -414,6 +431,7 @@ class FilesMixin:
                 "action_type": "read_file",
                 "target": resolved_path,
                 "param": resolved_path,
+                "expected_file_identity": get_file_identity(resolved_path) if not is_dir else None,
                 "message": f"I need your permission before reading {kind_label} '{file_basename}'. Should I proceed?",
             }
 
@@ -570,9 +588,17 @@ class FilesMixin:
             logger.error(f"🛡️ SAFETY SHIELD BLOCKED: Attempted deletion of protected file: {filepath}")
             return {"success": False, "message": f"Safety Shield: I cannot delete core system file '{norm_input}'."}
 
-        resolved_path = self.resolve_filepath(filepath)
+        resolved_path, match_kind = self.resolve_filepath_with_meta(
+            filepath,
+            allow_fuzzy=not confirmed,
+            allow_generic=not confirmed,
+        )
         if not resolved_path or not os.path.exists(resolved_path):
             return {"success": False, "message": f"File '{filepath}' does not exist."}
+
+        if os.path.isdir(resolved_path):
+            logger.error(f"🛡️ SAFETY SHIELD BLOCKED: Attempted directory deletion via delete_file: {resolved_path}")
+            return {"success": False, "message": f"Safety Shield: '{os.path.basename(resolved_path)}' is a directory; delete_file only supports individual files."}
 
         file_basename = os.path.basename(resolved_path)
         if is_protected_path(resolved_path):
@@ -592,6 +618,7 @@ class FilesMixin:
                 "action_type": "delete_file",
                 "target": resolved_path,
                 "param": resolved_path,
+                "expected_file_identity": get_file_identity(resolved_path),
                 "message": f"I'm about to move '{file_basename}' {folder_hint} to your Recycle Bin. Shall I go ahead?",
             }
 

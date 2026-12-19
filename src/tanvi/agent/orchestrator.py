@@ -249,7 +249,7 @@ class TanviOrchestrator:
         return None
 
     def _on_timer_alert(self, message):
-        logger.info(f"⏰ TIMER ALERT: {message}")
+        logger.info(f"⏰ TIMER ALERT triggered (len={len(str(message or ''))}).")
         self.tts.speak(message)
 
     def _set_pending_permission(
@@ -1079,7 +1079,7 @@ class TanviOrchestrator:
                     logger.warning("Did not catch any speech. Returning to ready.")
                     continue
 
-                logger.info(f"User asked: '{user_text}'")
+                logger.info(f"User turn received (len={len(user_text.strip())}).")
                 self.tts.reset_turn_tracking()
 
                 def _emit_sentence(sent: str):

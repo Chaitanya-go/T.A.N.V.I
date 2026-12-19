@@ -26,6 +26,7 @@ class TurnContext:
     confirmed: bool = False
     active_window_title: str = ""
     active_process: str = ""
+    active_conversation: str = ""
     active_hwnd: Optional[int] = None
     active_pid: Optional[int] = None
     foreground_uncertain: bool = False

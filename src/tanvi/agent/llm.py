@@ -186,11 +186,15 @@ class LLMClient:
         if user_text is not None:
             self._save_to_persistent_log("user", user_text)
             msg_entry: Dict[str, Any] = {"role": "user", "content": user_text}
+            from tanvi.utils.logger import redact_sensitive_text
             if image_bytes:
                 msg_entry["image_bytes"] = image_bytes
-                logger.info(f"User: {user_text} [Attached Screen Image: {len(image_bytes)/1024:.1f} KB]")
+                logger.info(
+                    f"User turn: {redact_sensitive_text(user_text, 'prompt')} "
+                    f"[Attached Screen Image: {len(image_bytes)/1024:.1f} KB]"
+                )
             else:
-                logger.info(f"User: {user_text}")
+                logger.info(f"User turn: {redact_sensitive_text(user_text, 'prompt')}")
             self.history.append(msg_entry)
 
         if self.provider == "gemini":
@@ -371,7 +375,14 @@ class LLMClient:
                         "gemini_parts": captured_parts if captured_parts else None,
                     })
                     log_summary = full_response.strip() or f"<function_calls: {[tc['name'] for tc in self.last_tool_calls]}>"
-                    logger.info(f"TANVI (Gemini): {log_summary}")
+                    from tanvi.utils.logger import redact_sensitive_text
+                    if full_response.strip():
+                        logger.info(
+                            f"TANVI (Gemini): {redact_sensitive_text(full_response.strip(), 'reply')} "
+                            f"(tool_calls={len(self.last_tool_calls)})"
+                        )
+                    else:
+                        logger.info(f"TANVI (Gemini): {[tc.get('name') for tc in self.last_tool_calls]}")
                     self._save_to_persistent_log("assistant", log_summary)
 
                 for m in self.history:
@@ -451,7 +462,14 @@ class LLMClient:
                         "tool_calls": list(self.last_tool_calls) if self.last_tool_calls else None,
                     })
                     log_summary = full_response.strip() or f"<function_calls: {[tc['name'] for tc in self.last_tool_calls]}>"
-                    logger.info(f"TANVI (Ollama): {log_summary}")
+                    from tanvi.utils.logger import redact_sensitive_text
+                    if full_response.strip():
+                        logger.info(
+                            f"TANVI (Ollama): {redact_sensitive_text(full_response.strip(), 'reply')} "
+                            f"(tool_calls={len(self.last_tool_calls)})"
+                        )
+                    else:
+                        logger.info(f"TANVI (Ollama): {[tc.get('name') for tc in self.last_tool_calls]}")
                     self._save_to_persistent_log("assistant", log_summary)
                 self._prune_history()
 

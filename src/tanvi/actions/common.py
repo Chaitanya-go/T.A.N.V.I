@@ -8,6 +8,7 @@ from ctypes import wintypes
 import os
 import shutil
 import time
+from typing import Optional
 from tanvi.utils.logger import get_logger
 
 logger = get_logger("Hands")
@@ -50,12 +51,32 @@ VK_RIGHT = 0x27
 # 64-bit safe Win32 API signatures for Unicode clipboard operations
 _kernel32 = ctypes.windll.kernel32
 _user32 = ctypes.windll.user32
+_kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
 _kernel32.GlobalAlloc.restype = ctypes.c_void_p
+_kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+_kernel32.GlobalFree.restype = ctypes.c_void_p
 _kernel32.GlobalLock.restype = ctypes.c_void_p
 _kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
 _kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+_kernel32.GlobalUnlock.restype = ctypes.c_int
+_user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+_user32.OpenClipboard.restype = ctypes.c_int
+_user32.EmptyClipboard.argtypes = []
+_user32.EmptyClipboard.restype = ctypes.c_int
+_user32.CloseClipboard.argtypes = []
+_user32.CloseClipboard.restype = ctypes.c_int
+_user32.GetClipboardData.argtypes = [ctypes.c_uint]
+_user32.GetClipboardData.restype = ctypes.c_void_p
 _user32.SetClipboardData.restype = ctypes.c_void_p
 _user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+_user32.GetClipboardSequenceNumber.argtypes = []
+_user32.GetClipboardSequenceNumber.restype = ctypes.c_uint
+_user32.OpenInputDesktop.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_uint]
+_user32.OpenInputDesktop.restype = ctypes.c_void_p
+_user32.CloseDesktop.argtypes = [ctypes.c_void_p]
+_user32.CloseDesktop.restype = ctypes.c_int
+_user32.SetThreadDesktop.argtypes = [ctypes.c_void_p]
+_user32.SetThreadDesktop.restype = ctypes.c_int
 
 
 def set_clipboard(text: str) -> bool:
@@ -71,21 +92,62 @@ def set_clipboard(text: str) -> bool:
     if not opened:
         return False
     try:
-        _user32.EmptyClipboard()
+        if not _user32.EmptyClipboard():
+            return False
         bytes_data = (text + "\0").encode("utf-16le")
         h_mem = _kernel32.GlobalAlloc(GMEM_MOVEABLE, len(bytes_data))
         if not h_mem:
             return False
         p_mem = _kernel32.GlobalLock(h_mem)
         if not p_mem:
+            _kernel32.GlobalFree(h_mem)
             return False
         ctypes.memmove(p_mem, bytes_data, len(bytes_data))
         _kernel32.GlobalUnlock(h_mem)
-        _user32.SetClipboardData(CF_UNICODETEXT, h_mem)
+        res_h = _user32.SetClipboardData(CF_UNICODETEXT, h_mem)
+        if not res_h:
+            _kernel32.GlobalFree(h_mem)
+            return False
         return True
     except Exception as e:
-        logger.error(f"Clipboard error: {e}")
+        logger.error(f"Clipboard error ({type(e).__name__})")
         return False
+    finally:
+        _user32.CloseClipboard()
+
+
+def get_clipboard_sequence() -> int:
+    """Returns the Win32 clipboard sequence number (0 if unavailable)."""
+    try:
+        val = _user32.GetClipboardSequenceNumber()
+        return int(val) if val is not None else 0
+    except Exception:
+        return 0
+
+
+def get_clipboard() -> Optional[str]:
+    """Reads Unicode text from the Windows clipboard cleanly (returns None if unavailable/non-text)."""
+    opened = False
+    for _ in range(4):
+        if _user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.01)
+    if not opened:
+        return None
+    try:
+        h_data = _user32.GetClipboardData(CF_UNICODETEXT)
+        if not h_data:
+            return None
+        p_data = _kernel32.GlobalLock(h_data)
+        if not p_data:
+            return None
+        try:
+            return ctypes.wstring_at(p_data)
+        finally:
+            _kernel32.GlobalUnlock(h_data)
+    except Exception:
+        return None
     finally:
         _user32.CloseClipboard()
 

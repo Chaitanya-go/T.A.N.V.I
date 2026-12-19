@@ -17,7 +17,7 @@ from typing import Callable, Optional, TYPE_CHECKING, Union
 
 from tanvi.actions.call import ActionCall, parse_action
 from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
-from tanvi.actions.write_paths import plan_write_action
+from tanvi.actions.write_paths import get_file_identity, plan_write_action
 import tanvi.actions.controller  # noqa: F401 — ensure all @action specs are registered
 from tanvi.safety.policy import (
     DANGEROUS_FILE_EXTENSIONS,
@@ -26,11 +26,13 @@ from tanvi.safety.policy import (
     SAFE_DOCUMENT_EXTENSIONS,
     WINDOW_CLOSE_HOTKEYS,
     is_messaging_window,
+    is_protected_path,
     is_sensitive_app_window,
     is_sensitive_ui_control,
     is_terminal_window,
     looks_like_shell_launch,
     normalize_hotkey,
+    parse_hotkey,
     resolve_foreground_context,
     resolve_foreground_identity,
 )
@@ -224,7 +226,19 @@ class ActionGate:
         triggered_risk: str = risk
         fg_title = context.active_window_title
         fg_proc = context.active_process
-        norm_hotkey = normalize_hotkey(param) if canonical == "hotkey" else ""
+        norm_hotkey = ""
+        if canonical == "hotkey":
+            parsed_hk, hk_err = parse_hotkey(param)
+            if parsed_hk is None:
+                return self._verdict(
+                    Decision.DRY_RUN if self.dry_run else Decision.DENY,
+                    "high",
+                    hk_err or f"Malformed hotkey '{param}' is denied.",
+                    "hotkey.malformed",
+                    call,
+                    dry_run_block=self.dry_run,
+                )
+            norm_hotkey = parsed_hk
 
         # 4a. Enter-after-typing / messaging turn shortcut & click rules
         if not confirmed and canonical == "hotkey" and (context.has_typed or context.is_messaging_turn):
@@ -317,12 +331,13 @@ class ActionGate:
             triggered_rule is None
             and not confirmed
             and context.foreground_uncertain
-            and not explicit_ui_window
             and canonical in ("type", "uia_type", "type_enter", "click", "uia_click", "grounded_click", "hotkey", "close_app", "desktop")
         ):
-            triggered_rule = "foreground.uncertain"
-            triggered_reason = f"Foreground window identity could not be verified before '{canonical}'; confirmation required."
-            triggered_risk = "high"
+            # Reject unverifiable foreground unless a valid UI window target resolves cleanly
+            if not explicit_ui_window or (uia is not None and uia.is_available() and not uia.find_window_handle(explicit_ui_window)):
+                triggered_rule = "foreground.uncertain"
+                triggered_reason = f"Target window identity could not be verified before '{canonical}'; confirmation required."
+                triggered_risk = "high"
 
         # 4c. High-risk / sensitive UI click/type targets (literal text or resolved @eN control name)
         if triggered_rule is None and not confirmed and canonical in ("click", "uia_click", "grounded_click", "uia_type"):
@@ -478,6 +493,7 @@ class ActionGate:
                     "pid": base_ctx.active_pid,
                     "title": base_ctx.active_window_title,
                     "process": base_ctx.active_process,
+                    "conversation": base_ctx.active_conversation,
                     "uncertain": base_ctx.foreground_uncertain,
                 }
             else:
@@ -491,6 +507,7 @@ class ActionGate:
                 confirmed=False,
                 active_window_title=fg_ident["title"],
                 active_process=fg_ident["process"],
+                active_conversation=fg_ident.get("conversation", ""),
                 active_hwnd=fg_ident["hwnd"],
                 active_pid=fg_ident["pid"],
                 foreground_uncertain=fg_ident["uncertain"],
@@ -541,6 +558,11 @@ class ActionGate:
             has_typed=approval.has_typed,
             is_messaging_turn=approval.is_messaging_turn,
             confirmed=True,
+            active_window_title=approval.active_window_title,
+            active_process=approval.active_process,
+            active_conversation=approval.active_conversation,
+            active_hwnd=approval.expected_hwnd,
+            active_pid=approval.expected_pid,
         )
         confirmed_ctx = TurnContext(
             user_text=base_ctx.user_text,
@@ -551,6 +573,9 @@ class ActionGate:
             confirmed=True,
             active_window_title=base_ctx.active_window_title,
             active_process=base_ctx.active_process,
+            active_conversation=base_ctx.active_conversation,
+            active_hwnd=base_ctx.active_hwnd,
+            active_pid=base_ctx.active_pid,
         )
         recheck = self.check(call, confirmed_ctx, uia=uia)
         if not isinstance(recheck, Verdict) or recheck.call != call:
@@ -569,33 +594,78 @@ class ActionGate:
         if approval.expired(post_now):
             return {"success": False, "expired": True, "rule_id": "approval.expired", "message": "That approval expired before execution, so I cancelled it."}
 
-        def _foreground_matches() -> Optional[str]:
-            """Verifies foreground HWND, PID, and window title match the approved context."""
+        def _bound_targets_valid() -> Optional[Tuple[str, str]]:
+            """Revalidates foreground HWND/PID/conversation, UI snapshot/ref identity, and file identity."""
             is_wa_confirm = (
                 approval.is_send_message
                 and isinstance(approval.raw_action_type, str)
                 and approval.raw_action_type.lower() == "whatsapp_draft"
             )
-            if is_wa_confirm:
-                return None
-            if not (approval.bind_foreground or approval.expected_hwnd is not None or approval.expected_pid is not None):
-                return None
-            cur_fg = resolve_foreground_identity(target_hands)
-            if cur_fg["uncertain"] and approval.rule_id != "foreground.uncertain":
-                return "Foreground window identity became uncertain; cancelling approved action."
-            if approval.expected_hwnd is not None and cur_fg["hwnd"] != approval.expected_hwnd:
-                return "Active window changed after approval; cancelling action for safety."
-            if approval.expected_pid is not None and cur_fg["pid"] is not None and cur_fg["pid"] != approval.expected_pid:
-                return "Foreground application process changed after approval; cancelling action for safety."
-            if approval.expected_hwnd is None and approval.active_window_title and cur_fg["title"]:
-                if cur_fg["title"].lower() != approval.active_window_title.lower():
-                    return "Active window changed after approval; cancelling action for safety."
+            if not is_wa_confirm and (
+                approval.bind_foreground or approval.expected_hwnd is not None or approval.expected_pid is not None
+            ):
+                cur_fg = resolve_foreground_identity(target_hands)
+                if cur_fg["uncertain"] and approval.rule_id != "foreground.uncertain":
+                    return "fail_closed.foreground_uncertain", "Foreground window identity became uncertain; cancelling approved action."
+                if approval.expected_hwnd is not None and cur_fg["hwnd"] != approval.expected_hwnd:
+                    return "fail_closed.foreground_changed", "Active window changed after approval; cancelling action for safety."
+                if approval.expected_pid is not None and cur_fg["pid"] != approval.expected_pid:
+                    return "fail_closed.foreground_changed", "Foreground application process missing or changed after approval; cancelling action."
+                if approval.active_window_title and cur_fg["title"]:
+                    if cur_fg["title"].lower() != approval.active_window_title.lower():
+                        return "fail_closed.foreground_changed", "Active window changed after approval; cancelling action for safety."
+                if approval.active_conversation and cur_fg.get("conversation"):
+                    if cur_fg["conversation"].lower() != approval.active_conversation.lower():
+                        return "fail_closed.conversation_changed", "Active conversation changed after approval; cancelling action for safety."
+
+            # UI ref / snapshot immutability revalidation
+            if approval.expected_ui_ref or approval.expected_snapshot_generation is not None:
+                if uia is None or not uia.is_available():
+                    return "fail_closed.ui_target_changed", "UIA became unavailable before executing approved UI element."
+                ref_tok = approval.expected_ui_ref
+                if not ref_tok and call.name in ("click", "uia_click", "uia_type"):
+                    c_parts = [p.strip() for p in call.param.split("|")]
+                    ref_tok = c_parts[1] if (call.name == "uia_type" and len(c_parts) >= 3) else (c_parts[-1] if c_parts else "")
+                if _REF_ID_RE.match(ref_tok):
+                    win_arg = approval.expected_hwnd or (approval.active_window_title or None)
+                    try:
+                        sig_p = inspect.signature(uia.get_control_by_ref).parameters
+                        if "window_identifier" in sig_p and win_arg is not None:
+                            cur_ref = uia.get_control_by_ref(ref_tok, window_identifier=win_arg)
+                        else:
+                            cur_ref = uia.get_control_by_ref(ref_tok)
+                    except Exception:
+                        cur_ref = None
+                    if not isinstance(cur_ref, dict):
+                        return "fail_closed.ui_target_changed", f"Approved UI target '{ref_tok}' is stale or missing after snapshot change."
+                    if approval.expected_snapshot_generation is not None and cur_ref.get("generation") != approval.expected_snapshot_generation:
+                        return "fail_closed.ui_target_changed", f"UI snapshot refreshed after approving '{ref_tok}'; cancelling for safety."
+                    if approval.expected_automation_id and cur_ref.get("automation_id") != approval.expected_automation_id:
+                        return "fail_closed.ui_target_changed", f"Approved UI target automation ID changed for '{ref_tok}'; cancelling."
+                    if approval.expected_control_name and cur_ref.get("name") != approval.expected_control_name:
+                        return "fail_closed.ui_target_changed", f"Approved UI target control changed from '{approval.expected_control_name}' to '{cur_ref.get('name')}'; cancelling."
+                    if cur_ref.get("enabled") is False or cur_ref.get("offscreen") is True:
+                        return "fail_closed.ui_target_changed", f"Approved UI target '{ref_tok}' is now disabled or offscreen."
+                    if is_sensitive_ui_control(str(cur_ref.get("name") or ""), str(cur_ref.get("automation_id") or ""), bool(cur_ref.get("is_password"))):
+                        return "fail_closed.ui_target_changed", f"Approved UI target '{ref_tok}' is now sensitive/password-protected."
+
+            # File identity & protected-path revalidation
+            if approval.expected_file_identity is not None and call.name in ("delete_file", "read_file", "open_file"):
+                bound_path = approval.target or call.param
+                if not bound_path or is_protected_path(bound_path):
+                    return "fail_closed.protected_path", "File target is protected or invalid."
+                if call.name == "delete_file" and os.path.isdir(bound_path):
+                    return "fail_closed.directory_delete", "Directory deletion is not permitted through delete_file."
+                live_id = get_file_identity(bound_path)
+                if live_id is None or live_id != tuple(approval.expected_file_identity):
+                    return "fail_closed.file_changed", f"Approved file '{os.path.basename(bound_path)}' was modified, renamed, or disappeared; cancelling."
             return None
 
-        fg_mismatch = _foreground_matches()
-        if fg_mismatch:
-            logger.warning(f"🛡️ ActionGate.execute cancelled due to foreground mismatch for action={call.name}, id={call.tool_call_id or 'none'}.")
-            return {"success": False, "denied": True, "rule_id": "fail_closed.foreground_changed", "message": fg_mismatch}
+        target_err = _bound_targets_valid()
+        if target_err:
+            err_rule, err_msg = target_err
+            logger.warning(f"🛡️ ActionGate.execute cancelled ({err_rule}) for action={call.name}, id={call.tool_call_id or 'none'}.")
+            return {"success": False, "denied": True, "rule_id": err_rule, "message": err_msg}
 
         # Single-use authorization issued after affirmative confirmation must be present & unconsumed
         if not isinstance(authorization, ExecutionAuthorization):
@@ -621,7 +691,7 @@ class ActionGate:
                 return False
             if self.dry_run:
                 return False
-            if _foreground_matches() is not None:
+            if _bound_targets_valid() is not None:
                 return False
             t_now = now_fn() if now_fn is not None else (time.monotonic() if now is None else now)
             if approval.expired(t_now) or t_now > authorization.expires_at:
@@ -630,10 +700,11 @@ class ActionGate:
                 return False
             return True
 
-        fg_mismatch_final = _foreground_matches()
-        if fg_mismatch_final:
-            logger.warning(f"🛡️ ActionGate.execute pre-dispatch foreground check failed for action={call.name}.")
-            return {"success": False, "denied": True, "rule_id": "fail_closed.foreground_changed", "message": fg_mismatch_final}
+        target_err_final = _bound_targets_valid()
+        if target_err_final:
+            err_rule, err_msg = target_err_final
+            logger.warning(f"🛡️ ActionGate.execute pre-dispatch revalidation failed ({err_rule}) for action={call.name}.")
+            return {"success": False, "denied": True, "rule_id": err_rule, "message": err_msg}
 
         if (
             approval.is_send_message

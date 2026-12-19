@@ -66,9 +66,25 @@ class MessagingMixin:
         )
         if not msg_ctrl:
             return None, "", None
-        cname = msg_ctrl.get("name", "")
-        cx, cy = msg_ctrl.get("center", (0, 0))
-        if cx <= 300 or cy <= 400:
+        cname = msg_ctrl.get("name", "") if isinstance(msg_ctrl, dict) else ""
+        center = msg_ctrl.get("center", (0, 0)) if isinstance(msg_ctrl, dict) else None
+        if not (isinstance(center, (tuple, list)) and len(center) == 2):
+            return None, "", None
+        cx, cy = int(center[0]), int(center[1])
+        min_x, min_y = 300, 400
+        try:
+            if isinstance(wa_hwnd, int) and wa_hwnd > 0 and callable(getattr(self._user32, "GetWindowRect", None)):
+                from ctypes import wintypes
+                wrect = wintypes.RECT()
+                if self._user32.GetWindowRect(wa_hwnd, __import__("ctypes").byref(wrect)):
+                    ww = wrect.right - wrect.left
+                    wh = wrect.bottom - wrect.top
+                    if ww > 200 and wh > 200:
+                        min_x = wrect.left + int(ww * 0.22)
+                        min_y = wrect.top + int(wh * 0.35)
+        except Exception:
+            pass
+        if cx <= min_x or cy <= min_y:
             return None, "", None
         detected_recipient = ""
         if "type a message to " in cname.lower():
@@ -236,8 +252,24 @@ class MessagingMixin:
             return {"success": False, "aborted": True, "message": "Safety check: Message send was cancelled right before sending."}
 
         self._press_key(VK_RETURN)
-        logger.info("⌨️ Confirmed verified send in WhatsApp: pressed Enter.")
-        return {"success": True, "message": "Sent! Message has been sent on WhatsApp."}
+        logger.info("⌨️ Dispatched Enter in verified WhatsApp chat (delivery not independently confirmed).")
+        return {
+            "success": True,
+            "dispatched": True,
+            "delivery_verified": False,
+            "message": "Sent Enter keystroke to verified WhatsApp chat (delivery not independently confirmed).",
+        }
+
+    def _ensure_whatsapp_foreground(self, abort_check=None) -> Optional[str]:
+        """Verifies WhatsApp is the active foreground window (and checks cancellation), returning error string if not."""
+        if abort_check is not None and bool(abort_check()):
+            return "Cancelled WhatsApp operation."
+        win = self.get_active_window() if callable(getattr(self, "get_active_window", None)) else {}
+        fg_title = (win.get("active_title") if isinstance(win, dict) else "") or ""
+        fg_proc = (win.get("active_process") if isinstance(win, dict) else "") or ""
+        if "whatsapp" not in fg_title.lower() and "whatsapp" not in fg_proc.lower():
+            return f"WhatsApp is not in the foreground (active: '{fg_title or 'unknown'}')."
+        return None
 
     @action(
         name="whatsapp_draft",
@@ -252,8 +284,17 @@ class MessagingMixin:
         description="Opens a WhatsApp chat, verifies the recipient via UIA, drafts the message without sending, and asks before sending.",
         param_description="'recipient | message' or 'message'",
     )
-    def whatsapp_draft(self, param: str, confirmed: bool = False, expected_recipient: str = "") -> dict:
+    def whatsapp_draft(
+        self,
+        param: str,
+        confirmed: bool = False,
+        expected_recipient: str = "",
+        abort_check: Optional[Callable[[], Any]] = None,
+    ) -> dict:
         """Navigates WhatsApp, verifies recipient via UIA, drafts without sending, and guards send."""
+        def _cancelled() -> bool:
+            return abort_check is not None and bool(abort_check())
+
         param = (param or "").strip()
         if "|" in param:
             parts = [p.strip() for p in param.split("|", 1)]
@@ -278,27 +319,60 @@ class MessagingMixin:
                 "message": "Cannot draft an empty WhatsApp message. Please tell me what to write.",
             }
 
-        # Drafting NEVER implicitly sends (even when approved past taint via confirmed=True);
-        # sending happens exclusively through confirm_whatsapp_send().
+        if _cancelled():
+            return {"success": False, "aborted": True, "message": "Cancelled WhatsApp navigation."}
+
         logger.info(f"📱 Navigating WhatsApp to draft message (recipient_provided={bool(contact)})...")
-        self.open_application("WhatsApp")
-        time.sleep(0.4)
-        self._bring_window_to_foreground("WhatsApp")
-        time.sleep(0.3)
+        launch_res = self.open_application("WhatsApp")
+        if isinstance(launch_res, dict) and launch_res.get("success") is False:
+            return {"success": False, "message": launch_res.get("message") or "Failed to launch WhatsApp."}
+        time.sleep(0.35)
+        if _cancelled():
+            return {"success": False, "aborted": True, "message": "Cancelled WhatsApp navigation."}
+
+        brought_hwnd = self._bring_window_to_foreground("WhatsApp")
+        time.sleep(0.25)
+        fg_err = self._ensure_whatsapp_foreground()
+        if not brought_hwnd and fg_err:
+            return {"success": False, "message": f"Could not bring WhatsApp to foreground: {fg_err}"}
+        if fg_err:
+            return {"success": False, "message": fg_err}
 
         if contact and not is_pronoun_or_current:
-            self.press_hotkey("ctrl+f")
-            time.sleep(0.3)
-            self.press_hotkey("ctrl+a")
+            if _cancelled():
+                return {"success": False, "aborted": True, "message": "Cancelled before WhatsApp search."}
+            hk_find = self.press_hotkey("ctrl+f")
+            if isinstance(hk_find, dict) and hk_find.get("success") is False:
+                return {"success": False, "message": hk_find.get("message") or "Failed to focus WhatsApp search bar."}
+            time.sleep(0.25)
+            fg_err = self._ensure_whatsapp_foreground()
+            if fg_err:
+                return {"success": False, "message": fg_err}
+            hk_sel = self.press_hotkey("ctrl+a")
+            if isinstance(hk_sel, dict) and hk_sel.get("success") is False:
+                return {"success": False, "message": hk_sel.get("message") or "Failed to clear WhatsApp search bar."}
             time.sleep(0.1)
             self._press_key(VK_BACK)
             time.sleep(0.1)
-            self.type_text(contact, press_enter=False)
+            if _cancelled():
+                return {"success": False, "aborted": True, "message": "Cancelled during WhatsApp contact search."}
+            t_search = self.type_text(contact, press_enter=False)
+            if isinstance(t_search, dict) and t_search.get("success") is False:
+                return {"success": False, "message": t_search.get("message") or "Failed typing contact in WhatsApp search."}
             time.sleep(0.7)
+            fg_err = self._ensure_whatsapp_foreground()
+            if fg_err:
+                return {"success": False, "message": fg_err}
             self._press_key(VK_DOWN)
             time.sleep(0.25)
             self._press_key(VK_RETURN)
             time.sleep(0.4)
+
+        if _cancelled():
+            return {"success": False, "aborted": True, "message": "Cancelled before inspecting WhatsApp chat box."}
+        fg_err = self._ensure_whatsapp_foreground()
+        if fg_err:
+            return {"success": False, "message": fg_err}
 
         msg_ctrl, detected_recipient, message_edit_el = self._inspect_whatsapp_chat_box()
         if not msg_ctrl:
@@ -382,30 +456,53 @@ class MessagingMixin:
         description="Opens WhatsApp and navigates to a specific contact or group chat without typing a message.",
         param_description="Contact or group name",
     )
-    def whatsapp_open(self, contact_name: str) -> dict:
+    def whatsapp_open(self, contact_name: str, abort_check: Optional[Callable[[], Any]] = None) -> dict:
         """Brings WhatsApp to foreground and searches for the contact/group name."""
+        def _cancelled() -> bool:
+            return abort_check is not None and bool(abort_check())
+
         contact = (contact_name or "").strip()
         if not contact:
             return self.open_application("WhatsApp")
 
+        if _cancelled():
+            return {"success": False, "aborted": True, "message": "Cancelled opening WhatsApp chat."}
         logger.info("📱 Opening WhatsApp chat...")
-        self.open_application("WhatsApp")
-        time.sleep(0.4)
-        self._bring_window_to_foreground("WhatsApp")
-        time.sleep(0.3)
-        self.press_hotkey("ctrl+f")
-        time.sleep(0.3)
+        launch_res = self.open_application("WhatsApp")
+        if isinstance(launch_res, dict) and launch_res.get("success") is False:
+            return {"success": False, "message": launch_res.get("message") or "Failed to launch WhatsApp."}
+        time.sleep(0.35)
+        brought_hwnd = self._bring_window_to_foreground("WhatsApp")
+        time.sleep(0.25)
+        fg_err = self._ensure_whatsapp_foreground()
+        if not brought_hwnd and fg_err:
+            return {"success": False, "message": f"Could not bring WhatsApp to foreground: {fg_err}"}
+        if fg_err:
+            return {"success": False, "message": fg_err}
+
+        hk_find = self.press_hotkey("ctrl+f")
+        if isinstance(hk_find, dict) and hk_find.get("success") is False:
+            return {"success": False, "message": hk_find.get("message") or "Failed to focus WhatsApp search."}
+        time.sleep(0.25)
         self.press_hotkey("ctrl+a")
         time.sleep(0.1)
         self._press_key(VK_BACK)
         time.sleep(0.1)
-        self.type_text(contact, press_enter=False)
+        t_search = self.type_text(contact, press_enter=False)
+        if isinstance(t_search, dict) and t_search.get("success") is False:
+            return {"success": False, "message": t_search.get("message") or "Failed typing contact search."}
         time.sleep(0.6)
+        fg_err = self._ensure_whatsapp_foreground()
+        if fg_err:
+            return {"success": False, "message": fg_err}
         self._press_key(VK_DOWN)
         time.sleep(0.2)
         self._press_key(VK_RETURN)
         time.sleep(0.3)
-        return {"success": True, "message": f"Opened {contact}'s chat in WhatsApp."}
+        msg_ctrl, detected_recipient, _el = self._inspect_whatsapp_chat_box()
+        if msg_ctrl and detected_recipient and not _recipients_match(contact, detected_recipient):
+            return {"success": False, "message": f"WhatsApp opened '{detected_recipient}' instead of '{contact}'."}
+        return {"success": True, "verified": bool(msg_ctrl), "message": f"Opened {contact}'s chat in WhatsApp."}
 
     @action(
         name="draft_email",
@@ -486,8 +583,23 @@ class MessagingMixin:
         param_description="Text message to draft and confirm before sending",
     )
     def type_enter_safe(self, param: str, confirmed: bool = False) -> dict:
-        # Always draft and verify typing first — permission to draft (e.g. past taint)
-        # NEVER implicitly presses Enter; sending requires a separate send confirmation.
+        # Capture foreground & messaging context before drafting; sending binds to exact window + recipient + draft.
+        win_fg = self.get_foreground_window_info() if callable(getattr(self, "get_foreground_window_info", None)) else (
+            self.get_active_window() if callable(getattr(self, "get_active_window", None)) else {}
+        )
+        fg_hwnd = win_fg.get("active_hwnd") if isinstance(win_fg, dict) else None
+        fg_pid = win_fg.get("active_pid") if isinstance(win_fg, dict) else None
+        fg_title = (win_fg.get("active_title") if isinstance(win_fg, dict) else "") or ""
+        fg_proc = (win_fg.get("active_process") if isinstance(win_fg, dict) else "") or ""
+        expected_recip = ""
+        expected_ctrl = ""
+        if "whatsapp" in (fg_title + " " + fg_proc).lower() and getattr(self, "uia", None) and self.uia.is_available():
+            mc, rec, _el = self._inspect_whatsapp_chat_box()
+            if mc:
+                expected_ctrl = mc.get("name", "")
+            if rec:
+                expected_recip = rec
+
         type_res = self.type_text(param, press_enter=False)
         if not isinstance(type_res, dict) or not type_res.get("success"):
             return type_res if isinstance(type_res, dict) else {"success": False, "message": "Could not draft message text."}
@@ -498,5 +610,14 @@ class MessagingMixin:
             "action_type": "hotkey",
             "target": "send_message",
             "param": "enter",
+            "expected_hwnd": fg_hwnd if (isinstance(fg_hwnd, int) and fg_hwnd > 0) else None,
+            "expected_pid": fg_pid if (isinstance(fg_pid, int) and fg_pid > 0) else None,
+            "active_window_title": fg_title,
+            "active_process": fg_proc,
+            "active_conversation": expected_recip,
+            "expected_recipient": expected_recip,
+            "expected_control_name": expected_ctrl,
+            "expected_draft": param,
+            "bind_foreground": bool((isinstance(fg_hwnd, int) and fg_hwnd > 0) or (isinstance(fg_pid, int) and fg_pid > 0)),
             "message": "I've drafted that message in your chat. Please check the recipient on your screen—shall I hit send?",
         }

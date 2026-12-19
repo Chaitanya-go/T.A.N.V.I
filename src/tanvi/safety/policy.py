@@ -8,7 +8,7 @@ except the path anchor.
 
 import os
 import re
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from tanvi.paths import PROJECT_ROOT
 
@@ -113,35 +113,72 @@ _SENSITIVE_CONTROL_RE = re.compile(
 )
 
 
-def normalize_hotkey(keys: str) -> str:
-    """Normalizes hotkey combo strings cleanly (aliases + deterministic modifier order)."""
-    alias = {
-        "windows": "win",
-        "lwin": "win",
-        "rwin": "win",
-        "control": "ctrl",
-        "return": "enter",
-        "escape": "esc",
-        "ins": "insert",
-        "del": "delete",
-        "bksp": "backspace",
-        "pgup": "pageup",
-        "pgdn": "pagedown",
-    }
-    mod_order = {"ctrl": 0, "alt": 1, "shift": 2, "win": 3}
-    parts = [alias.get(p.strip().lower(), p.strip().lower()) for p in (keys or "").split("+") if p.strip()]
+_MOD_ORDER = {"ctrl": 0, "alt": 1, "shift": 2, "win": 3}
+_KEY_ALIASES = {
+    "windows": "win",
+    "lwin": "win",
+    "rwin": "win",
+    "control": "ctrl",
+    "ctrl": "ctrl",
+    "alt": "alt",
+    "menu": "alt",
+    "shift": "shift",
+    "win": "win",
+    "return": "enter",
+    "escape": "esc",
+    "ins": "insert",
+    "del": "delete",
+    "bksp": "backspace",
+    "pgup": "pageup",
+    "pgdn": "pagedown",
+}
+_SUPPORTED_NAMED_KEYS = {
+    "enter", "tab", "esc", "backspace", "space", "insert", "delete",
+    "home", "end", "pageup", "pagedown", "printscreen", "prtsc",
+    "up", "down", "left", "right",
+    "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+}
+
+
+def parse_hotkey(keys: str) -> Tuple[Optional[str], str]:
+    """
+    Canonical hotkey parser shared by ActionGate and DesktopController.press_hotkey.
+    Requires one supported non-modifier key and rejects malformed/repeated keys.
+    """
+    if not isinstance(keys, str) or not keys.strip():
+        return None, "No hotkey specified."
+    raw_parts = [p.strip() for p in keys.split("+")]
+    if any(not p for p in raw_parts):
+        return None, f"Malformed hotkey '{keys}'."
+
     mods = []
     seen_mods = set()
-    keys_rest = []
-    for p in parts:
-        if p in mod_order:
-            if p not in seen_mods:
-                seen_mods.add(p)
-                mods.append(p)
+    non_mods = []
+    for raw in raw_parts:
+        tok = _KEY_ALIASES.get(raw.lower(), raw.lower())
+        if tok in _MOD_ORDER:
+            if tok in seen_mods:
+                return None, f"Duplicate modifier '{tok}' in hotkey '{keys}'."
+            seen_mods.add(tok)
+            mods.append(tok)
+        elif tok in _SUPPORTED_NAMED_KEYS or (len(tok) == 1 and tok.isalnum()):
+            if tok in non_mods:
+                return None, f"Repeated non-modifier key '{tok}' in hotkey '{keys}'."
+            non_mods.append(tok)
         else:
-            keys_rest.append(p)
-    mods.sort(key=lambda m: mod_order[m])
-    return "+".join(mods + keys_rest)
+            return None, f"Unknown key '{raw}' in hotkey."
+
+    if len(non_mods) != 1:
+        return None, f"Hotkey must contain exactly one non-modifier key (got {len(non_mods)} in '{keys}')."
+
+    mods.sort(key=lambda m: _MOD_ORDER[m])
+    return "+".join(mods + non_mods), ""
+
+
+def normalize_hotkey(keys: str) -> str:
+    """Returns canonical normalized hotkey string, or '' if malformed."""
+    norm, _ = parse_hotkey(keys)
+    return norm or ""
 
 
 def is_terminal_window(title: str = "", process: str = "") -> bool:
@@ -177,9 +214,13 @@ def resolve_foreground_identity(hands: Any) -> Dict[str, Any]:
     Safely inspects foreground window identity ({hwnd, pid, title, process, uncertain})
     using the lightweight foreground probe without unnecessary window enumeration or handle leaks.
     """
-    empty = {"hwnd": None, "pid": None, "title": "", "process": "", "uncertain": False}
+    empty = {"hwnd": None, "pid": None, "title": "", "process": "", "conversation": "", "uncertain": False}
     hands_dict = getattr(hands, "__dict__", None)
-    prefer_active_override = isinstance(hands_dict, dict) and "get_active_window" in hands_dict
+    prefer_active_override = (
+        isinstance(hands_dict, dict)
+        and "get_active_window" in hands_dict
+        and "get_foreground_window_info" not in hands_dict
+    )
     probe = None if prefer_active_override else getattr(hands, "get_foreground_window_info", None)
     try:
         info = probe() if callable(probe) else None
@@ -200,14 +241,27 @@ def resolve_foreground_identity(hands: Any) -> Dict[str, Any]:
 
     raw_title = info.get("active_title")
     raw_proc = info.get("active_process")
+    raw_conv = info.get("active_conversation") or info.get("conversation") or info.get("detected_recipient")
     raw_hwnd = info.get("active_hwnd")
     raw_pid = info.get("active_pid")
     title = raw_title if isinstance(raw_title, str) else ""
     proc = raw_proc if isinstance(raw_proc, str) else ""
+    conv = raw_conv if isinstance(raw_conv, str) else ""
+    if not conv and is_messaging_window(title, proc):
+        # Probe UIA active chat box only when inspect helper exists & UIA is available (avoid costly COM calls when unavailable)
+        inspect_wa = getattr(hands, "_inspect_whatsapp_chat_box", None)
+        uia_obj = getattr(hands, "uia", None)
+        if callable(inspect_wa) and uia_obj is not None and callable(getattr(uia_obj, "is_available", None)) and uia_obj.is_available():
+            try:
+                _mc, rec, _el = inspect_wa()
+                if isinstance(rec, str) and rec.strip():
+                    conv = rec.strip()
+            except Exception:
+                pass
     hwnd = raw_hwnd if (isinstance(raw_hwnd, int) and not isinstance(raw_hwnd, bool) and raw_hwnd > 0) else None
     pid = raw_pid if (isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0) else None
     uncertain = bool(info.get("uncertain")) or (not title and not proc and hwnd is None)
-    return {"hwnd": hwnd, "pid": pid, "title": title, "process": proc, "uncertain": uncertain}
+    return {"hwnd": hwnd, "pid": pid, "title": title, "process": proc, "conversation": conv, "uncertain": uncertain}
 
 
 def resolve_foreground_context(hands: Any) -> Tuple[str, str]:

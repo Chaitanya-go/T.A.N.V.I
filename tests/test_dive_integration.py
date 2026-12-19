@@ -501,10 +501,18 @@ def test_exact_process_matching_avoids_substring_false_close():
         p_npp.terminate.assert_not_called()
         p_notepad.terminate.assert_not_called()
 
-    # Closing "notepad" terminates ONLY notepad.exe cleanly
+    # Closing "notepad" without force=True prompts instead of forcefully terminating
+    with patch("psutil.process_iter", return_value=[p_npp, p_notepad]):
+        res_graceful = ctrl.close_application("notepad")
+        assert res_graceful["success"] is False
+        assert res_graceful.get("requires_permission") is True
+        p_notepad.terminate.assert_not_called()
+        p_npp.terminate.assert_not_called()
+
+    # Closing "notepad" with force=True terminates ONLY exact notepad.exe cleanly
     p_notepad.terminate.reset_mock()
     with patch("psutil.process_iter", side_effect=[[p_npp, p_notepad], [p_npp]]), patch("psutil.wait_procs", return_value=([p_notepad], [])):
-        res_exact = ctrl.close_application("notepad")
+        res_exact = ctrl.close_application("notepad", force=True)
         assert res_exact["success"] is True and res_exact["verified"] is True
         assert res_exact["closed_processes"] == ["notepad.exe"]
         p_notepad.terminate.assert_called_once()

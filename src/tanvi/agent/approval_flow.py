@@ -183,6 +183,7 @@ def handle_reply(
                 confirmed=True,
                 active_window_title=approval.active_window_title,
                 active_process=approval.active_process,
+                active_conversation=approval.active_conversation,
                 active_hwnd=approval.expected_hwnd,
                 active_pid=approval.expected_pid,
             )
@@ -314,6 +315,7 @@ def handle_reply(
             confirmed=True,
             active_window_title=approval.active_window_title,
             active_process=approval.active_process,
+            active_conversation=approval.active_conversation,
             active_hwnd=approval.expected_hwnd,
             active_pid=approval.expected_pid,
         )

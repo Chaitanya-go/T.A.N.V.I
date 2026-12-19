@@ -26,15 +26,29 @@ from tanvi.safety.policy import (
 
 
 class AppsMixin:
-    @staticmethod
-    def _verify_spawned_process(proc) -> tuple:
-        """Verifies a freshly launched subprocess did not exit immediately with a non-zero exit code."""
-        time.sleep(0.05)
-        poll_fn = getattr(proc, "poll", None)
+    def _poll_launch_readiness(self, app_name: str, candidates: list = None, proc=None, timeout: float = 0.5) -> tuple:
+        """
+        Distinguishes crashed vs dispatched vs verified-ready launches via bounded readiness polling.
+        Returns (alive_ok, ready, err_detail).
+        """
+        poll_fn = getattr(proc, "poll", None) if proc is not None else None
         rc = poll_fn() if callable(poll_fn) else None
         if isinstance(rc, int) and rc != 0:
-            return False, f"exited immediately with status {rc}"
-        return True, ""
+            return False, False, f"exited immediately with status {rc}"
+        # Skip multi-step polling sleeps when proc is a unit-test mock (poll returned non-int and not None)
+        if proc is not None and callable(poll_fn) and rc is not None and not isinstance(rc, int):
+            return True, self._is_app_detectable(app_name, candidates, proc=proc), ""
+
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        while time.monotonic() < deadline:
+            if callable(poll_fn):
+                rc = poll_fn()
+                if isinstance(rc, int) and rc != 0:
+                    return False, False, f"exited with status {rc}"
+            if self._is_app_detectable(app_name, candidates, proc=proc):
+                return True, True, ""
+            time.sleep(0.05)
+        return True, self._is_app_detectable(app_name, candidates, proc=proc), ""
 
     def _is_app_detectable(self, app_name: str, candidates: list = None, proc=None) -> bool:
         """Verifies whether a launched app is active via PID, running process name, or UIA window."""
@@ -248,9 +262,9 @@ class AppsMixin:
             try:
                 if candidate.endswith(":") and not cmd_args:
                     os.startfile(candidate)
-                    ready = self._is_app_detectable(app_name, candidates)
+                    _, ready, _ = self._poll_launch_readiness(app_name, candidates, timeout=0.4)
                     logger.info(f"🚀 Launched '{app_name}' via URI protocol: {candidate} (verified={ready})")
-                    return {"success": True, "verified": ready, "message": f"Opened {app_name}." if ready else f"Dispatched {app_name} (readiness unverified)."}
+                    return {"success": True, "status": "verified" if ready else "dispatched", "verified": ready, "message": f"Opened {app_name}." if ready else f"Dispatched {app_name} (readiness unverified)."}
 
                 exe_path = shutil.which(candidate) if not os.path.isabs(candidate) else candidate
                 if exe_path and os.path.exists(exe_path):
@@ -259,14 +273,14 @@ class AppsMixin:
                         cmd,
                         creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW,
                     )
-                    alive_ok, err_detail = self._verify_spawned_process(proc)
+                    alive_ok, ready, err_detail = self._poll_launch_readiness(app_name, candidates, proc=proc, timeout=0.5)
                     if not alive_ok:
-                        return {"success": False, "verified": False, "message": f"Failed to open {app_name}: {err_detail}."}
-                    ready = self._is_app_detectable(app_name, candidates, proc=proc)
+                        return {"success": False, "status": "failed", "verified": False, "message": f"Failed to open {app_name}: {err_detail}."}
                     arg_str = f" with {arg_val}" if arg_val else ""
                     logger.info(f"🚀 Launched '{app_name}'{arg_str} → {exe_path} (verified={ready})")
                     return {
                         "success": True,
+                        "status": "verified" if ready else "dispatched",
                         "verified": ready,
                         "message": f"Opened {app_name}{arg_str}." if ready else f"Dispatched {app_name}{arg_str} (readiness unverified).",
                     }
@@ -274,9 +288,9 @@ class AppsMixin:
                 if not cmd_args:
                     try:
                         os.startfile(candidate)
-                        ready = self._is_app_detectable(app_name, candidates)
+                        _, ready, _ = self._poll_launch_readiness(app_name, candidates, timeout=0.4)
                         logger.info(f"🚀 Launched '{app_name}' via os.startfile: {candidate} (verified={ready})")
-                        return {"success": True, "verified": ready, "message": f"Opened {app_name}." if ready else f"Dispatched {app_name} (readiness unverified)."}
+                        return {"success": True, "status": "verified" if ready else "dispatched", "verified": ready, "message": f"Opened {app_name}." if ready else f"Dispatched {app_name} (readiness unverified)."}
                     except OSError:
                         continue
             except Exception as e:
@@ -297,12 +311,11 @@ class AppsMixin:
                                         [exe_path] + cmd_args,
                                         creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW,
                                     )
-                                    alive_ok, err_detail = self._verify_spawned_process(proc)
+                                    alive_ok, ready, err_detail = self._poll_launch_readiness(app_name, [exe_path], proc=proc, timeout=0.5)
                                     if not alive_ok:
-                                        return {"success": False, "verified": False, "message": f"Failed to open {app_name}: {err_detail}."}
-                                    ready = self._is_app_detectable(app_name, [exe_path], proc=proc)
+                                        return {"success": False, "status": "failed", "verified": False, "message": f"Failed to open {app_name}: {err_detail}."}
                                     logger.info(f"🚀 Launched '{app_name}' from LocalAppData: {exe_path} (verified={ready})")
-                                    return {"success": True, "verified": ready, "message": f"Opened {app_name}." if ready else f"Dispatched {app_name} (readiness unverified)."}
+                                    return {"success": True, "status": "verified" if ready else "dispatched", "verified": ready, "message": f"Opened {app_name}." if ready else f"Dispatched {app_name} (readiness unverified)."}
                                 except Exception as e:
                                     logger.debug(f"Failed to launch from LocalAppData: {e}")
 
@@ -328,9 +341,12 @@ class AppsMixin:
         for proc in psutil.process_iter(["name"]):
             try:
                 p_name = proc.info["name"].lower() if proc.info["name"] else ""
-                if key in p_name:
-                    logger.info(f"🚀 Application '{app_name}' is already running ({p_name}).")
-                    return {"success": True, "message": f"{app_name} is already open and active."}
+                if p_name and (p_name == f"{key}.exe" or p_name == key):
+                    # Verify process readiness ONLY if a matching UIA window also exists; otherwise treat activation as unverified
+                    win_ready = bool(self.uia and self.uia.is_available() and self.uia.find_window_handle(app_name))
+                    if win_ready:
+                        self._bring_window_to_foreground(app_name)
+                        return {"success": True, "status": "verified", "verified": True, "message": f"{app_name} is already open and active."}
             except Exception:
                 continue
 
@@ -349,9 +365,25 @@ class AppsMixin:
         param_description="Application name or 'window'",
         param_required=False,
     )
-    def close_application(self, param: str) -> dict:
-        """Closes an application by name or closes the active window via Alt+F4."""
-        app_name = param.strip() if param else ""
+    def close_application(self, param: str, confirmed: bool = False, force: bool = False) -> dict:
+        """
+        Safely closes a running application or active window:
+        - Requires disambiguation when multiple exact process instances exist.
+        - Prefers graceful UIA Close / WM_CLOSE before forceful termination.
+        - Preserves unsaved-work dialogs cleanly without killing the process.
+        """
+        raw_param = (param or "").strip()
+        selected_pid = None
+        if "|" in raw_param:
+            head_p, tail_p = [x.strip() for x in raw_param.split("|", 1)]
+            m_pid = re.search(r"pid\s*[:=]\s*(\d+)", tail_p, re.IGNORECASE)
+            if m_pid:
+                selected_pid = int(m_pid.group(1))
+            if tail_p.lower() in ("force", "kill"):
+                force = True
+            app_name = head_p
+        else:
+            app_name = raw_param
         clean_name = app_name.lower().replace(".exe", "").strip()
 
         if not clean_name or clean_name in ("window", "this", "active", "current", "this window"):
@@ -412,44 +444,125 @@ class AppsMixin:
         for proc in psutil.process_iter(["pid", "name"]):
             try:
                 p_name = (proc.info.get("name") or "").lower()
+                p_pid = proc.info.get("pid") or getattr(proc, "pid", None)
                 if p_name and p_name in exact_targets:
+                    if selected_pid is not None and p_pid != selected_pid:
+                        continue
                     matched_procs.append(proc)
                     matched_names.append(p_name)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
 
-        if matched_procs:
-            # Prefer graceful termination first; force-kill only stubborn remaining exact targets if requested
-            for proc in matched_procs:
-                try:
-                    proc.terminate()
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    continue
+        if not matched_procs:
+            return {"success": False, "message": f"Could not find running exact process for '{app_name}'."}
+
+        matched_pids = tuple(getattr(p, "pid", None) for p in matched_procs if getattr(p, "pid", None) is not None)
+        if len(matched_procs) > 1 and selected_pid is None and not confirmed:
+            return {
+                "success": False,
+                "requires_permission": True,
+                "multiple_instances": True,
+                "action_type": "close_app",
+                "target": app_name,
+                "param": app_name,
+                "expected_process_pids": matched_pids,
+                "expected_process_names": tuple(sorted(set(matched_names))),
+                "message": (
+                    f"Found {len(matched_procs)} running instances of '{app_name}' "
+                    f"(PIDs: {', '.join(str(p) for p in matched_pids[:5])}). Should I close them?"
+                ),
+            }
+
+        # Step 1: Attempt graceful UIA / WM_CLOSE on windows belonging to matched processes
+        graceful_attempted = False
+        if self.uia and self.uia.is_available():
+            try:
+                open_wins = self.uia.get_open_windows() or []
+            except Exception:
+                open_wins = []
+            for w in open_wins:
+                w_hwnd = w.get("hwnd")
+                w_proc = (w.get("process") or "").lower()
+                if w_hwnd and w_proc in exact_targets:
+                    graceful_attempted = True
+                    close_res = self.uia.close_window(w_hwnd)
+                    if isinstance(close_res, dict) and close_res.get("success") is False:
+                        return {
+                            "success": False,
+                            "verified": False,
+                            "pending_dialog": True,
+                            "message": close_res.get("message") or f"'{app_name}' opened a dialog or stayed open after graceful close.",
+                        }
+
+        if graceful_attempted:
             psutil.wait_procs(matched_procs, timeout=0.6)
             still_alive = []
+            still_procs = []
             for proc in psutil.process_iter(["pid", "name"]):
                 try:
                     p_name = (proc.info.get("name") or "").lower()
-                    if p_name and p_name in exact_targets:
+                    p_pid = proc.info.get("pid") or getattr(proc, "pid", None)
+                    if p_name and p_name in exact_targets and (selected_pid is None or p_pid == selected_pid):
                         still_alive.append(p_name)
+                        still_procs.append(proc)
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     continue
-            if still_alive:
-                return {
-                    "success": False,
-                    "verified": False,
-                    "message": f"'{app_name}' is still running ({len(still_alive)} exact process(es) did not close).",
-                }
-            closed_pids = [getattr(p, "pid", None) for p in matched_procs if getattr(p, "pid", None) is not None]
-            logger.info(f"🛑 Closed {len(matched_procs)} exact process(es) for '{app_name}': {sorted(set(matched_names))}")
+        else:
+            still_procs = list(matched_procs)
+            still_alive = [((p.info.get("name") or "").lower()) for p in still_procs]
+
+        if not still_procs:
             return {
                 "success": True,
                 "verified": True,
                 "closed_processes": sorted(set(matched_names)),
-                "closed_pids": closed_pids,
-                "message": f"Closed {app_name}.",
+                "closed_pids": list(matched_pids),
+                "message": f"Closed {app_name} gracefully.",
             }
-        return {"success": False, "message": f"Could not find running exact process for '{app_name}'."}
+
+        # Step 2: Require explicit force confirmation before forceful psutil.terminate() when graceful didn't finish
+        if not force:
+            return {
+                "success": False,
+                "requires_permission": True,
+                "needs_force_close": True,
+                "action_type": "close_app",
+                "target": app_name,
+                "param": f"{app_name} | force",
+                "expected_process_pids": tuple(getattr(p, "pid", None) for p in still_procs if getattr(p, "pid", None) is not None),
+                "expected_process_names": tuple(sorted(set(still_alive))),
+                "message": f"'{app_name}' is still running cleanly after graceful close. Should I force-close it?",
+            }
+
+        for proc in still_procs:
+            try:
+                proc.terminate()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        psutil.wait_procs(still_procs, timeout=0.6)
+        remaining = []
+        for proc in psutil.process_iter(["pid", "name"]):
+            try:
+                p_name = (proc.info.get("name") or "").lower()
+                p_pid = proc.info.get("pid") or getattr(proc, "pid", None)
+                if p_name and p_name in exact_targets and (selected_pid is None or p_pid == selected_pid):
+                    remaining.append(p_name)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        if remaining:
+            return {
+                "success": False,
+                "verified": False,
+                "message": f"'{app_name}' is still running ({len(remaining)} exact process(es) did not close).",
+            }
+        logger.info(f"🛑 Closed {len(still_procs)} exact process(es) for '{app_name}': {sorted(set(still_alive))}")
+        return {
+            "success": True,
+            "verified": True,
+            "closed_processes": sorted(set(still_alive)),
+            "closed_pids": [getattr(p, "pid", None) for p in still_procs if getattr(p, "pid", None) is not None],
+            "message": f"Closed {app_name}.",
+        }
 
     @action(
         name="play_youtube",

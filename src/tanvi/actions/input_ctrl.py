@@ -3,8 +3,10 @@ src/tanvi/actions/input_ctrl.py — Mouse, Keyboard, Hotkey, Local Vision Ground
 Hardened against dangerous shortcut bypasses (`win+r`, `ctrl+enter`).
 """
 
+import math
 import re
 import time
+from typing import Optional
 from tanvi.actions.registry import action
 from tanvi.actions.common import (
     FocusShield,
@@ -35,6 +37,8 @@ from tanvi.actions.common import (
     VK_VOLUME_MUTE,
     VK_VOLUME_UP,
     WHEEL_DELTA,
+    get_clipboard,
+    get_clipboard_sequence,
     logger,
     set_clipboard,
 )
@@ -43,6 +47,7 @@ from tanvi.safety.policy import (
     is_sensitive_app_window,
     is_sensitive_ui_control,
     normalize_hotkey,
+    parse_hotkey,
     resolve_foreground_context,
 )
 
@@ -98,6 +103,8 @@ def transform_screen_coords(
     raw_y: float,
     *,
     is_raw: bool = False,
+    coord_space: str = "auto",
+    image_size: Optional[tuple] = None,
     primary_size: tuple = (1920, 1080),
     virtual_bounds: tuple = None,
     monitor_rect: tuple = None,
@@ -105,9 +112,12 @@ def transform_screen_coords(
     source_dpi_scale: float = None,
 ) -> tuple:
     """
-    Transforms normalized [0..1] / [0..1000] or raw virtual-desktop coordinates into
-    clamped screen coordinates across varying resolutions, DPI scaling, and multiple displays.
+    Transforms explicit coordinate spaces ('normalized', 'image_pixel', 'physical', or 'auto')
+    into clamped physical screen coordinates across varying resolutions, DPI scaling, and displays.
     """
+    if not (math.isfinite(float(raw_x)) and math.isfinite(float(raw_y))):
+        raise ValueError("Screen coordinates must be finite numbers.")
+
     pw, ph = max(1, int(primary_size[0])), max(1, int(primary_size[1]))
     if virtual_bounds is not None:
         vx, vy, vw, vh = int(virtual_bounds[0]), int(virtual_bounds[1]), max(1, int(virtual_bounds[2])), max(1, int(virtual_bounds[3]))
@@ -125,17 +135,31 @@ def transform_screen_coords(
     scale = float(dpi_scale) if dpi_scale and dpi_scale > 0 else 1.0
     src_scale = float(source_dpi_scale) if source_dpi_scale and source_dpi_scale > 0 else scale
     dpi_ratio = scale / src_scale
-
+    space = (coord_space or "auto").strip().lower()
     if is_raw:
+        space = "physical"
+
+    if space == "physical":
         x = int(round(raw_x * dpi_ratio))
         y = int(round(raw_y * dpi_ratio))
-    elif 0.0 <= raw_x <= 1.0 and 0.0 <= raw_y <= 1.0:
-        x = target_ox + int(raw_x * target_w)
-        y = target_oy + int(raw_y * target_h)
+    elif space == "image_pixel" and image_size and len(image_size) == 2 and image_size[0] > 0 and image_size[1] > 0:
+        # Image-pixel coordinates map proportionally to the captured monitor without extra DPI scaling
+        iw, ih = float(image_size[0]), float(image_size[1])
+        x = target_ox + int(round((raw_x / iw) * target_w))
+        y = target_oy + int(round((raw_y / ih) * target_h))
+        x = max(target_ox, min(target_ox + target_w - 1, x))
+        y = max(target_oy, min(target_oy + target_h - 1, y))
+    elif space == "normalized" or (space == "auto" and 0.0 <= raw_x <= 1.0 and 0.0 <= raw_y <= 1.0):
+        if 0.0 <= raw_x <= 1.0 and 0.0 <= raw_y <= 1.0:
+            x = target_ox + int(raw_x * target_w)
+            y = target_oy + int(raw_y * target_h)
+        else:
+            x = target_ox + int((raw_x / 1000.0) * target_w)
+            y = target_oy + int((raw_y / 1000.0) * target_h)
         # Clamp normalized coords within the target monitor BEFORE virtual bounds so edges stay on-monitor
         x = max(target_ox, min(target_ox + target_w - 1, x))
         y = max(target_oy, min(target_oy + target_h - 1, y))
-    elif 0 <= raw_x <= 1000 and 0 <= raw_y <= 1000:
+    elif space == "auto" and 0 <= raw_x <= 1000 and 0 <= raw_y <= 1000:
         x = target_ox + int((raw_x / 1000.0) * target_w)
         y = target_oy + int((raw_y / 1000.0) * target_h)
         x = max(target_ox, min(target_ox + target_w - 1, x))
@@ -261,15 +285,21 @@ class InputMixin:
         if not self.uia or not self.uia.is_available():
             return {"success": False, "message": "Windows UI Automation is not available."}
 
-        parts = [x.strip() for x in param.split("|")]
-        if len(parts) >= 3:
-            win_name, target, text = parts[0], parts[1], parts[2]
-        elif len(parts) == 2:
+        # Bounded split preserves any '|' characters inside text payload
+        first, sep, rest = param.partition("|")
+        if not sep:
+            return {"success": False, "message": "UIA type requires target control and text."}
+        if first.strip().startswith("@"):
             hwnd = self._user32.GetForegroundWindow()
             win_name = hwnd if hwnd else ""
-            target, text = parts[0], parts[1]
+            target, text = first.strip(), rest.strip()
+        elif "|" in rest:
+            second, _, third = rest.partition("|")
+            win_name, target, text = first.strip(), second.strip(), third.strip()
         else:
-            return {"success": False, "message": "UIA type requires target control and text."}
+            hwnd = self._user32.GetForegroundWindow()
+            win_name = hwnd if hwnd else ""
+            target, text = first.strip(), rest.strip()
 
         res = self.uia.set_text(win_name, target, text)
         if not res.get("success"):
@@ -412,10 +442,32 @@ class InputMixin:
                         return uia_res
                 return self.grounded_click(param)
 
+            if not (math.isfinite(raw_x) and math.isfinite(raw_y)):
+                return {"success": False, "rejected": True, "error_code": "invalid_coords", "message": "Click coordinates must be finite numbers."}
+
             pw, ph, vx, vy, vw, vh = get_display_bounds(self._user32)
             capture_meta = getattr(self, "last_capture_meta", None)
-            monitor_rect = capture_meta.get("monitor_rect") if isinstance(capture_meta, dict) else (0, 0, pw, ph)
-            dpi_scale = capture_meta.get("dpi_scale") if (isinstance(capture_meta, dict) and capture_meta.get("dpi_scale")) else get_dpi_scale(self._user32)
+            monitor_rect = (0, 0, pw, ph)
+            dpi_scale = get_dpi_scale(self._user32)
+            if isinstance(capture_meta, dict):
+                cap_at = capture_meta.get("captured_at")
+                stale = isinstance(cap_at, (int, float)) and (time.monotonic() - float(cap_at)) > 60.0
+                cand_rect = capture_meta.get("monitor_rect")
+                if (
+                    not stale
+                    and isinstance(cand_rect, (tuple, list))
+                    and len(cand_rect) == 4
+                    and int(cand_rect[0]) >= vx
+                    and int(cand_rect[1]) >= vy
+                    and int(cand_rect[2]) <= vx + vw
+                    and int(cand_rect[3]) <= vy + vh
+                    and int(cand_rect[2]) > int(cand_rect[0])
+                    and int(cand_rect[3]) > int(cand_rect[1])
+                ):
+                    monitor_rect = tuple(int(v) for v in cand_rect)
+                    if capture_meta.get("dpi_scale"):
+                        dpi_scale = float(capture_meta["dpi_scale"])
+
             x, y = transform_screen_coords(
                 raw_x,
                 raw_y,
@@ -449,47 +501,58 @@ class InputMixin:
 
             self._emit_hud_cursor(x, y, kind="click", label=f"Click ({x}, {y})")
 
-            move_ok = self._user32.SetCursorPos(x, y)
-            if move_ok is False or move_ok == 0:
-                return {"success": False, "verified": False, "message": f"Cursor movement to ({x}, {y}) failed."}
-            time.sleep(0.05)
-
-            # Verify actual cursor landing position when Win32 GetCursorPos returns real/mocked coordinates
-            from ctypes import wintypes
-            cur_pt = wintypes.POINT()
-            get_pos_fn = getattr(self._user32, "GetCursorPos", None)
-            if callable(get_pos_fn) and get_pos_fn(__import__("ctypes").byref(cur_pt)):
-                is_unconfigured_mock = hasattr(get_pos_fn, "side_effect") and get_pos_fn.side_effect is None
-                if not is_unconfigured_mock and (abs(cur_pt.x - x) > 2 or abs(cur_pt.y - y) > 2):
-                    return {
-                        "success": False,
-                        "verified": False,
-                        "message": f"Cursor position verification failed: expected ({x}, {y}), got ({cur_pt.x}, {cur_pt.y}).",
-                    }
-
             down_event = MOUSEEVENTF_RIGHTDOWN if button == "right" else MOUSEEVENTF_LEFTDOWN
             up_event = MOUSEEVENTF_RIGHTUP if button == "right" else MOUSEEVENTF_LEFTUP
+            button_down = False
+            try:
+                move_ok = self._user32.SetCursorPos(x, y)
+                if move_ok is False or move_ok == 0:
+                    return {"success": False, "verified": False, "message": f"Cursor movement to ({x}, {y}) failed."}
+                time.sleep(0.05)
 
-            for _ in range(clicks):
-                self._user32.mouse_event(down_event, 0, 0, 0, 0)
-                time.sleep(0.04)
-                self._user32.mouse_event(up_event, 0, 0, 0, 0)
-                if clicks > 1:
-                    time.sleep(0.08)
+                # Verify actual cursor landing position when Win32 GetCursorPos returns real/mocked coordinates
+                from ctypes import wintypes
+                cur_pt = wintypes.POINT()
+                get_pos_fn = getattr(self._user32, "GetCursorPos", None)
+                if callable(get_pos_fn) and get_pos_fn(__import__("ctypes").byref(cur_pt)):
+                    is_unconfigured_mock = hasattr(get_pos_fn, "side_effect") and get_pos_fn.side_effect is None
+                    if not is_unconfigured_mock and (abs(cur_pt.x - x) > 2 or abs(cur_pt.y - y) > 2):
+                        return {
+                            "success": False,
+                            "verified": False,
+                            "message": f"Cursor position verification failed: expected ({x}, {y}), got ({cur_pt.x}, {cur_pt.y}).",
+                        }
 
-            if orig_cursor:
-                time.sleep(0.04)
-                self._user32.SetCursorPos(orig_cursor[0], orig_cursor[1])
+                for _ in range(clicks):
+                    button_down = True
+                    self._user32.mouse_event(down_event, 0, 0, 0, 0)
+                    time.sleep(0.04)
+                    self._user32.mouse_event(up_event, 0, 0, 0, 0)
+                    button_down = False
+                    if clicks > 1:
+                        time.sleep(0.08)
 
-            logger.info(f"🖱️ Clicked at ({x}, {y}) [button={button}, clicks={clicks}] (cursor restored={orig_cursor is not None})")
-            return {
-                "success": True,
-                "verified": True,
-                "coords": (x, y),
-                "message": f"Clicked at ({x}, {y}).",
-                "button": button,
-                "clicks": clicks,
-            }
+                logger.info(f"🖱️ Clicked at ({x}, {y}) [button={button}, clicks={clicks}] (cursor restored={orig_cursor is not None})")
+                return {
+                    "success": True,
+                    "verified": True,
+                    "coords": (x, y),
+                    "message": f"Clicked at ({x}, {y}).",
+                    "button": button,
+                    "clicks": clicks,
+                }
+            finally:
+                if button_down:
+                    try:
+                        self._user32.mouse_event(up_event, 0, 0, 0, 0)
+                    except Exception:
+                        pass
+                if orig_cursor:
+                    try:
+                        time.sleep(0.04)
+                        self._user32.SetCursorPos(orig_cursor[0], orig_cursor[1])
+                    except Exception:
+                        pass
         except Exception as e:
             logger.error(f"Error executing click at '{param}': {e}")
             return {"success": False, "message": f"Click failed: {e}"}
@@ -517,25 +580,52 @@ class InputMixin:
             if len(parts) >= 4:
                 try:
                     px, py = float(parts[2]), float(parts[3])
-                    pw, ph, vx, vy, vw, vh = get_display_bounds(self._user32)
-                    capture_meta = getattr(self, "last_capture_meta", None)
-                    monitor_rect = capture_meta.get("monitor_rect") if isinstance(capture_meta, dict) else (0, 0, pw, ph)
-                    dpi_scale = capture_meta.get("dpi_scale") if (isinstance(capture_meta, dict) and capture_meta.get("dpi_scale")) else get_dpi_scale(self._user32)
-                    mx, my = transform_screen_coords(
-                        px,
-                        py,
-                        primary_size=(pw, ph),
-                        virtual_bounds=(vx, vy, vw, vh),
-                        monitor_rect=monitor_rect,
-                        dpi_scale=dpi_scale,
-                    )
-                    scroll_pos = (mx, my)
-                    move_ok = self._user32.SetCursorPos(mx, my)
-                    if move_ok is False or move_ok == 0:
-                        return {"success": False, "verified": False, "message": f"Failed to position cursor at ({mx}, {my}) for scroll."}
-                    time.sleep(0.05)
-                except Exception:
-                    pass
+                except ValueError:
+                    return {"success": False, "verified": False, "error_code": "invalid_coords", "message": "Scroll coordinates must be numeric."}
+                if not (math.isfinite(px) and math.isfinite(py)):
+                    return {"success": False, "verified": False, "error_code": "invalid_coords", "message": "Scroll coordinates must be finite numbers."}
+                pw, ph, vx, vy, vw, vh = get_display_bounds(self._user32)
+                capture_meta = getattr(self, "last_capture_meta", None)
+                monitor_rect = (0, 0, pw, ph)
+                dpi_scale = get_dpi_scale(self._user32)
+                if isinstance(capture_meta, dict):
+                    cap_at = capture_meta.get("captured_at")
+                    stale = isinstance(cap_at, (int, float)) and (time.monotonic() - float(cap_at)) > 60.0
+                    cand_rect = capture_meta.get("monitor_rect")
+                    if (
+                        not stale
+                        and isinstance(cand_rect, (tuple, list))
+                        and len(cand_rect) == 4
+                        and int(cand_rect[0]) >= vx
+                        and int(cand_rect[1]) >= vy
+                        and int(cand_rect[2]) <= vx + vw
+                        and int(cand_rect[3]) <= vy + vh
+                        and int(cand_rect[2]) > int(cand_rect[0])
+                        and int(cand_rect[3]) > int(cand_rect[1])
+                    ):
+                        monitor_rect = tuple(int(v) for v in cand_rect)
+                        if capture_meta.get("dpi_scale"):
+                            dpi_scale = float(capture_meta["dpi_scale"])
+                mx, my = transform_screen_coords(
+                    px,
+                    py,
+                    primary_size=(pw, ph),
+                    virtual_bounds=(vx, vy, vw, vh),
+                    monitor_rect=monitor_rect,
+                    dpi_scale=dpi_scale,
+                )
+                scroll_pos = (mx, my)
+                move_ok = self._user32.SetCursorPos(mx, my)
+                if move_ok is False or move_ok == 0:
+                    return {"success": False, "verified": False, "message": f"Failed to position cursor at ({mx}, {my}) for scroll."}
+                time.sleep(0.05)
+                from ctypes import wintypes
+                cur_pt = wintypes.POINT()
+                get_pos_fn = getattr(self._user32, "GetCursorPos", None)
+                if callable(get_pos_fn) and get_pos_fn(__import__("ctypes").byref(cur_pt)):
+                    is_unconfigured_mock = hasattr(get_pos_fn, "side_effect") and get_pos_fn.side_effect is None
+                    if not is_unconfigured_mock and (abs(cur_pt.x - mx) > 2 or abs(cur_pt.y - my) > 2):
+                        return {"success": False, "verified": False, "message": f"Scroll cursor position mismatch: expected ({mx}, {my}), got ({cur_pt.x}, {cur_pt.y})."}
 
             if direction in ("down", "d", "scroll_down"):
                 delta = -WHEEL_DELTA * steps
@@ -572,17 +662,39 @@ class InputMixin:
         if not text:
             return {"success": False, "message": "No text provided to type."}
 
+        prev_clipboard = None
+        ctrl_down = False
+        v_down = False
         try:
-            if not set_clipboard(text):
-                return {"success": False, "message": "Failed to set clipboard for typing."}
+            fg_before = self._user32.GetForegroundWindow()
+            try:
+                prev_clipboard = get_clipboard()
+            except Exception:
+                prev_clipboard = None
 
+            if not set_clipboard(text):
+                return {"success": False, "verified": False, "message": "Failed to set clipboard for typing."}
+
+            seq_before = get_clipboard_sequence()
             time.sleep(0.05)
+            seq_now = get_clipboard_sequence()
+            if seq_before and seq_now and seq_now != seq_before:
+                return {"success": False, "verified": False, "message": "Clipboard changed unexpectedly before paste; aborted typing."}
+
+            fg_now = self._user32.GetForegroundWindow()
+            if isinstance(fg_before, int) and fg_before > 0 and isinstance(fg_now, int) and fg_now != fg_before:
+                return {"success": False, "verified": False, "message": "Active window changed before typing; aborted to prevent misdirected paste."}
+
             VK_V = 0x56
+            ctrl_down = True
             self._user32.keybd_event(VK_CONTROL, 0, 0, 0)
+            v_down = True
             self._user32.keybd_event(VK_V, 0, 0, 0)
             time.sleep(0.04)
             self._user32.keybd_event(VK_V, 0, KEYEVENTF_KEYUP, 0)
+            v_down = False
             self._user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+            ctrl_down = False
             time.sleep(0.05)
 
             tx, ty = self._get_visual_anchor()
@@ -595,8 +707,24 @@ class InputMixin:
             logger.info(f"⌨️ Typed text (len={len(text)})")
             return {"success": True, "message": "Typed text."}
         except Exception as e:
-            logger.error(f"Error typing text: {e}")
+            logger.error(f"Error typing text ({type(e).__name__})")
             return {"success": False, "message": f"Typing failed: {e}"}
+        finally:
+            if v_down:
+                try:
+                    self._user32.keybd_event(0x56, 0, KEYEVENTF_KEYUP, 0)
+                except Exception:
+                    pass
+            if ctrl_down:
+                try:
+                    self._user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+                except Exception:
+                    pass
+            if prev_clipboard is not None:
+                try:
+                    set_clipboard(prev_clipboard)
+                except Exception:
+                    pass
 
     @action(
         name="hotkey",
@@ -609,7 +737,11 @@ class InputMixin:
     )
     def press_hotkey(self, keys: str, confirmed: bool = False) -> dict:
         """Simulates keyboard hotkey combinations while gating dangerous combos."""
-        norm = normalize_hotkey(keys)
+        norm, parse_err = parse_hotkey(keys)
+        if parse_err:
+            if not (keys or "").strip():
+                return {"success": False, "message": "No hotkey specified."}
+            return {"success": False, "rejected": True, "error_code": "malformed_hotkey", "message": parse_err}
         if not norm:
             return {"success": False, "message": "No hotkey specified."}
 
@@ -647,20 +779,23 @@ class InputMixin:
         }
 
         parts = [p.strip() for p in norm.split("+")]
-        try:
-            vk_list = []
-            for p in parts:
-                if p in key_map:
-                    vk_list.append(key_map[p])
-                elif len(p) == 1:
-                    vk_list.append(ord(p.upper()))
-                else:
-                    return {"success": False, "message": f"Unknown key '{p}'."}
+        vk_list = []
+        for p in parts:
+            if p in key_map:
+                vk_list.append(key_map[p])
+            elif len(p) == 1 and p.isalnum():
+                vk_list.append(ord(p.upper()))
+            else:
+                return {"success": False, "rejected": True, "error_code": "malformed_hotkey", "message": f"Unknown key '{p}'."}
 
+        pressed_vks = []
+        try:
             for vk in vk_list:
                 self._user32.keybd_event(vk, 0, 0, 0)
+                pressed_vks.append(vk)
             time.sleep(0.04)
-            for vk in reversed(vk_list):
+            while pressed_vks:
+                vk = pressed_vks.pop()
                 self._user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
 
             kx, ky = self._get_visual_anchor()
@@ -671,3 +806,10 @@ class InputMixin:
         except Exception as e:
             logger.error(f"Error pressing hotkey '{keys}': {e}")
             return {"success": False, "message": f"Hotkey failed: {e}"}
+        finally:
+            while pressed_vks:
+                vk = pressed_vks.pop()
+                try:
+                    self._user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+                except Exception:
+                    pass

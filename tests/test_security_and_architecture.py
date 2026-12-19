@@ -246,6 +246,7 @@ class TestSecurityFixes(unittest.TestCase):
         hands = DesktopController(uia=mock_uia)
         hands.open_application = lambda a: {"success": True}
         hands._bring_window_to_foreground = lambda t: 999
+        hands.get_active_window = lambda: {"active_hwnd": 999, "active_title": "WhatsApp", "active_process": "WhatsApp.exe"}
         hands.press_hotkey = MagicMock(return_value={"success": True})
         hands.type_text = MagicMock(return_value={"success": True})
         hands._press_key = MagicMock()

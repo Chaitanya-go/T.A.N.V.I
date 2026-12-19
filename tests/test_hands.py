@@ -259,13 +259,19 @@ class TestHandsModule(unittest.TestCase):
     def test_16_whatsapp_open(self):
         """Verify whatsapp_open searches for contact and opens chat."""
         orig_open = self.hands.open_application
+        orig_fg = self.hands._bring_window_to_foreground
+        orig_win = self.hands.get_active_window
         self.hands.open_application = lambda app: {"success": True, "message": f"Opened {app}"}
+        self.hands._bring_window_to_foreground = lambda name: 1234
+        self.hands.get_active_window = lambda: {"active_hwnd": 1234, "active_title": "WhatsApp", "active_process": "WhatsApp.exe"}
         try:
             res = self.hands.execute_action("whatsapp_open: Jordan Smith")
             self.assertTrue(res["success"])
             self.assertIn("Jordan Smith", res["message"])
         finally:
             self.hands.open_application = orig_open
+            self.hands._bring_window_to_foreground = orig_fg
+            self.hands.get_active_window = orig_win
 
     def test_17_grounded_click_reads_locate_element_result(self):
         """grounded_click must use LocalVisionEngine.locate_element's real result shape ('normalized')."""

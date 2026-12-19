@@ -351,7 +351,7 @@ class SystemMixin:
         """Runs a system command under explicit spoken confirmation."""
         command = command.strip()
         if not confirmed:
-            logger.info(f"🛡️ Permission Gate: Blocked run_command '{command}'. Awaiting confirmation.")
+            logger.info(f"🛡️ Permission Gate: Blocked run_command (len={len(command)}). Awaiting confirmation.")
             return {
                 "success": False,
                 "requires_permission": True,
@@ -363,9 +363,25 @@ class SystemMixin:
 
         try:
             res = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=15)
-            output = (res.stdout or res.stderr or "Command executed successfully.").strip()
-            logger.info(f"⚡ Executed command: '{command}'")
-            return {"success": True, "output": output[:1000], "message": "Command executed."}
+            output = (res.stdout or res.stderr or "").strip()
+            rc = res.returncode
+            if isinstance(rc, int) and rc != 0:
+                logger.warning(f"⚠️ run_command exited non-zero: rc={rc}, len={len(command)}")
+                return {
+                    "success": False,
+                    "status": "failed",
+                    "exit_code": rc,
+                    "output": output[:1000],
+                    "message": f"Command exited with error status {rc}.",
+                }
+            logger.info(f"⚡ Executed command (len={len(command)}, rc=0)")
+            return {
+                "success": True,
+                "status": "verified",
+                "exit_code": 0,
+                "output": (output or "Command executed successfully.")[:1000],
+                "message": "Command executed.",
+            }
         except Exception as e:
-            logger.error(f"Error running command '{command}': {e}")
-            return {"success": False, "message": f"Could not execute command: {e}"}
+            logger.error(f"Error running command (len={len(command)}): {type(e).__name__}")
+            return {"success": False, "status": "failed", "message": "Could not execute command due to an execution error."}

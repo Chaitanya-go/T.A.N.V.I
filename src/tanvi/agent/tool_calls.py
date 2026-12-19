@@ -24,11 +24,11 @@ def split_native_tool_calls(tool_calls: List[dict], registry=GLOBAL_ACTION_REGIS
 
     for tc in tool_calls:
         if not isinstance(tc, dict):
-            logger.warning(f"Rejected malformed native tool call (expected dict): {tc!r}")
+            logger.warning(f"Rejected malformed native tool call (expected dict, got {type(tc).__name__}).")
             continue
         raw_name = tc.get("name")
         if not isinstance(raw_name, str):
-            logger.warning(f"Rejected malformed native tool call name: {raw_name!r}")
+            logger.warning(f"Rejected malformed native tool call name (type={type(raw_name).__name__}).")
             continue
         name = raw_name.strip().lower()
         raw_args = tc.get("args")
@@ -50,7 +50,7 @@ def split_native_tool_calls(tool_calls: List[dict], registry=GLOBAL_ACTION_REGIS
             try:
                 action_calls.append(from_native_call(tc, registry))
             except ValueError as e:
-                logger.warning(f"Rejected malformed native tool call: {e}")
+                logger.warning(f"Rejected malformed native tool call for action '{name}' ({type(e).__name__}).")
 
     return action_calls, search_query, screen_focus, memories_to_save, memories_to_forget, speed_val
 

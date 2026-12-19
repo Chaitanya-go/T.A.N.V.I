@@ -1,4 +1,5 @@
 import logging
+import os
 import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -9,6 +10,21 @@ init(autoreset=True)
 
 from tanvi.paths import PROJECT_ROOT  # noqa: E402  (single anchor)
 DEFAULT_LOG_FILE = PROJECT_ROOT / "data" / "logs" / "tanvi.log"
+
+
+def is_diagnostic_logging_enabled() -> bool:
+    """Explicit opt-in for verbose transcript/payload logging."""
+    return os.getenv("TANVI_DIAGNOSTIC_LOGGING", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def redact_sensitive_text(text: object, label: str = "text") -> str:
+    """Redacts free-form user/assistant payloads unless diagnostic logging is opted in."""
+    if text is None:
+        return f"<{label}: none>"
+    s = str(text)
+    if is_diagnostic_logging_enabled():
+        return s
+    return f"<{label}: redacted len={len(s)}>"
 
 _FILE_HANDLER = None
 

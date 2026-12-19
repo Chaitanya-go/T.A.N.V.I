@@ -120,7 +120,8 @@ class SpeechToText:
                 vad_filter=True,
             )
             text = " ".join(seg.text.strip() for seg in segments if seg.text).strip()
-            logger.info(f"Offline Whisper transcribed: '{text}'")
+            from tanvi.utils.logger import redact_sensitive_text
+            logger.info(f"Offline Whisper transcribed: {redact_sensitive_text(text, 'transcript')}")
             return text
         except Exception as e:
             logger.error(f"Offline Whisper fallback error: {e}")

@@ -163,6 +163,7 @@ class WindowsUIAutomation:
                         "process": pname
                     })
 
+        h_desk = None
         try:
             h_desk = self._user32.OpenInputDesktop(0, False, 0x10000000)
             if h_desk:
@@ -170,32 +171,62 @@ class WindowsUIAutomation:
             else:
                 win32gui.EnumWindows(enum_handler, None)
         except Exception as e:
-            logger.debug(f"Error enumerating windows: {e}")
+            logger.debug(f"Error enumerating windows ({type(e).__name__})")
+        finally:
+            if h_desk:
+                close_fn = getattr(self._user32, "CloseDesktop", None)
+                if callable(close_fn):
+                    try:
+                        close_fn(h_desk)
+                    except Exception:
+                        pass
 
         return windows
 
-    def find_window_handle(self, query: str) -> Optional[int]:
+    def find_window_detailed(self, query: str) -> Tuple[Optional[int], str, str]:
         """
-        Finds the HWND of a window by title, process name, or common app alias.
-        Supports fuzzy matching (e.g. 'whatsapp', 'chrome', 'notepad', 'code').
+        Finds a unique HWND by title, process name, or app alias.
+        Returns (hwnd_or_None, message, error_code) where ambiguous queries are rejected.
         """
         if not query:
-            return None
+            return None, "Empty window query.", "not_found"
 
         q = query.strip().lower()
         windows = self.get_open_windows()
         if not windows:
-            return None
+            return None, f"No visible windows matched '{query}'.", "not_found"
+
+        def _pick_tier(matches: List[Dict[str, Any]], label: str) -> Tuple[Optional[int], str, str]:
+            unique_hwnds = []
+            seen = set()
+            for m in matches:
+                h = m.get("hwnd")
+                if h and h not in seen:
+                    seen.add(h)
+                    unique_hwnds.append(m)
+            if len(unique_hwnds) == 1:
+                return unique_hwnds[0]["hwnd"], "", ""
+            if len(unique_hwnds) > 1:
+                titles = ", ".join(f"'{m.get('title', '')}'" for m in unique_hwnds[:4])
+                return (
+                    None,
+                    f"Multiple windows matched '{query}' ({titles}); please specify a clearer window title or HWND.",
+                    "ambiguous",
+                )
+            return None, "", ""
 
         # 1. Exact title match
-        for w in windows:
-            if w["title"].lower() == q:
-                return w["hwnd"]
+        hwnd, err, code = _pick_tier([w for w in windows if w["title"].lower() == q], "exact")
+        if hwnd or code:
+            return hwnd, err, code
 
         # 2. Substring match in title or process name
-        for w in windows:
-            if q in w["title"].lower() or q in w["process"].lower():
-                return w["hwnd"]
+        hwnd, err, code = _pick_tier(
+            [w for w in windows if q in w["title"].lower() or q in w["process"].lower()],
+            "substring",
+        )
+        if hwnd or code:
+            return hwnd, err, code
 
         # 3. Known app aliases
         alias_map = {
@@ -209,12 +240,20 @@ class WindowsUIAutomation:
         }
         if q in alias_map:
             targets = alias_map[q]
-            for w in windows:
-                for tgt in targets:
-                    if tgt in w["title"].lower() or tgt in w["process"].lower():
-                        return w["hwnd"]
+            alias_matches = [
+                w for w in windows
+                if any(tgt in w["title"].lower() or tgt in w["process"].lower() for tgt in targets)
+            ]
+            hwnd, err, code = _pick_tier(alias_matches, "alias")
+            if hwnd or code:
+                return hwnd, err, code
 
-        return None
+        return None, f"Window '{query}' not found.", "not_found"
+
+    def find_window_handle(self, query: str) -> Optional[int]:
+        """Finds a unique HWND of a window by title, process name, or common app alias."""
+        hwnd, _, _ = self.find_window_detailed(query)
+        return hwnd
 
     def get_window_element(self, window_identifier: Union[str, int]):
         """Returns the IUIAutomationElement for a given window HWND or query."""
@@ -315,10 +354,14 @@ class WindowsUIAutomation:
                     auto_id = el.CurrentAutomationId or ""
                     raw_en = getattr(el, "CurrentIsEnabled", True)
                     enabled = not (raw_en is False or raw_en == 0)
+                    raw_off = getattr(el, "CurrentIsOffscreen", False)
+                    is_offscreen = (raw_off is True or raw_off == 1)
                     raw_pw = getattr(el, "CurrentIsPassword", False)
                     is_password = (raw_pw is True or raw_pw == 1)
                     is_sensitive = is_sensitive_ui_control(name.strip(), auto_id.strip(), is_password=is_password)
 
+                    if is_offscreen:
+                        continue
                     if not include_sensitive and is_sensitive:
                         continue
                     if not include_disabled and not enabled:
@@ -373,7 +416,8 @@ class WindowsUIAutomation:
                     continue
 
         except Exception as e:
-            logger.error(f"Error enumerating controls: {e}")
+            truncated = True
+            logger.error(f"Error enumerating controls ({type(e).__name__})")
 
         self._last_snapshot_truncated = truncated
         if is_snapshot and results:
@@ -431,8 +475,11 @@ class WindowsUIAutomation:
                 live_name = el.CurrentName
                 live_aid = el.CurrentAutomationId
                 raw_en = el.CurrentIsEnabled
+                raw_off = getattr(el, "CurrentIsOffscreen", False)
                 raw_pw = el.CurrentIsPassword
             except Exception:
+                return None
+            if raw_off is True or raw_off == 1:
                 return None
             live_name_s = live_name.strip() if isinstance(live_name, str) else entry.get("name", "")
             live_aid_s = live_aid.strip() if isinstance(live_aid, str) else entry.get("automation_id", "")
@@ -571,6 +618,15 @@ class WindowsUIAutomation:
         (optionally parent-qualified via 'Parent > Control').
         Returns (control_dict_or_None, message, error_code).
         """
+        if isinstance(window_identifier, str) and not self._is_ref_id(window_identifier):
+            detail_fn = getattr(self, "find_window_detailed", None)
+            if callable(detail_fn):
+                resolved_hwnd, win_err, win_code = detail_fn(window_identifier)
+                if win_code == "ambiguous":
+                    return None, win_err, "ambiguous"
+                if resolved_hwnd:
+                    window_identifier = resolved_hwnd
+
         max_scan = 1000
         try:
             controls = self.list_controls(
@@ -581,10 +637,15 @@ class WindowsUIAutomation:
             )
         except TypeError:
             controls = self.list_controls(window_identifier, max_items=max_scan)
-        if not controls:
-            return None, f"Could not find control '{target_name}' in window '{window_identifier}'.", "not_found"
-
         snapshot_truncated = bool(getattr(self, "_last_snapshot_truncated", False))
+        if not controls:
+            if snapshot_truncated:
+                return (
+                    None,
+                    f"UI snapshot for window '{window_identifier}' was incomplete; cannot safely resolve '{target_name}'.",
+                    "ambiguous",
+                )
+            return None, f"Could not find control '{target_name}' in window '{window_identifier}'.", "not_found"
         parent_parts, q = self._parse_qualified_target(target_name)
         if not q:
             return None, "Empty target control name.", "not_found"
@@ -724,11 +785,17 @@ class WindowsUIAutomation:
         if is_sensitive_ui_control(ctrl.get("name", ""), ctrl.get("automation_id", ""), is_password=(raw_pw is True or raw_pw == 1)):
             return {"success": False, "rejected": True, "error_code": "sensitive", "message": f"Refusing to click sensitive or password UI control '{ctrl['name']}'."}
 
-        # 1. Try InvokePattern (Zero physical mouse movement)
+        # 1. Try InvokePattern (Zero physical mouse movement); never retry after acquiring InvokePattern
+        inv = None
         try:
             punk = el.GetCurrentPattern(uia_client.UIA_InvokePatternId)
             if punk:
                 inv = punk.QueryInterface(uia_client.IUIAutomationInvokePattern)
+        except Exception as e:
+            logger.debug(f"InvokePattern lookup unavailable for '{target_name}': {type(e).__name__}")
+            inv = None
+        if inv is not None:
+            try:
                 inv.Invoke()
                 logger.info(f"⚡ UIA background invoked: '{ctrl['name']}' ({ctrl['type']})")
                 return {
@@ -738,14 +805,30 @@ class WindowsUIAutomation:
                     "center": ctrl["center"],
                     "message": f"Clicked '{ctrl['name']}' via UI Automation."
                 }
-        except Exception as e:
-            logger.debug(f"InvokePattern failed for '{target_name}': {e}")
+            except Exception as e:
+                logger.warning(f"InvokePattern.Invoke failed after acquisition for '{ctrl['name']}': {type(e).__name__}")
+                return {
+                    "success": False,
+                    "verified": False,
+                    "uncertain": True,
+                    "error_code": "uncertain_mutation",
+                    "method": "invoke_pattern",
+                    "control": ctrl["name"],
+                    "center": ctrl["center"],
+                    "message": f"Invocation on '{ctrl['name']}' failed ({type(e).__name__}); not retrying automatically.",
+                }
 
-        # 2. Try TogglePattern (for checkboxes/toggles)
+        # 2. Try TogglePattern (for checkboxes/toggles); never fall back after acquiring TogglePattern
+        tog = None
         try:
             punk_toggle = el.GetCurrentPattern(uia_client.UIA_TogglePatternId)
             if punk_toggle:
                 tog = punk_toggle.QueryInterface(uia_client.IUIAutomationTogglePattern)
+        except Exception as e:
+            logger.debug(f"TogglePattern lookup unavailable for '{target_name}': {type(e).__name__}")
+            tog = None
+        if tog is not None:
+            try:
                 tog.Toggle()
                 logger.info(f"⚡ UIA background toggled: '{ctrl['name']}'")
                 return {
@@ -755,8 +838,18 @@ class WindowsUIAutomation:
                     "center": ctrl["center"],
                     "message": f"Toggled '{ctrl['name']}' via UI Automation."
                 }
-        except Exception as e:
-            logger.debug(f"TogglePattern failed for '{target_name}': {e}")
+            except Exception as e:
+                logger.warning(f"TogglePattern.Toggle failed after acquisition for '{ctrl['name']}': {type(e).__name__}")
+                return {
+                    "success": False,
+                    "verified": False,
+                    "uncertain": True,
+                    "error_code": "uncertain_mutation",
+                    "method": "toggle_pattern",
+                    "control": ctrl["name"],
+                    "center": ctrl["center"],
+                    "message": f"Toggle on '{ctrl['name']}' failed ({type(e).__name__}); not retrying automatically.",
+                }
 
         # 3. Fallback: Click center coordinates of control
         cx, cy = ctrl["center"]

@@ -10,9 +10,20 @@ import difflib
 import os
 import re
 import tempfile
-from typing import Tuple, Union
+from typing import Optional, Tuple, Union
 
 from tanvi.paths import PROJECT_ROOT
+
+
+def get_file_identity(path: str) -> Optional[Tuple[int, int, int, int]]:
+    """Returns a stable OS file identity tuple (st_dev, st_ino, st_size, st_mtime_ns) or None."""
+    if not path:
+        return None
+    try:
+        st = os.stat(os.path.abspath(path), follow_symlinks=False)
+        return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+    except OSError:
+        return None
 
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
 _WORKSPACE_PREFIX_RE = re.compile(r"^(?:tanvi|t\.a\.n\.v\.i)(?:[/\\]+|$)", re.IGNORECASE)

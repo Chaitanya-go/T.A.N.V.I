@@ -325,7 +325,7 @@ class TextToSpeech:
                                     self.spoken_sentences.append(text)
                                 break
                             if time.time() - play_start > max_play_time:
-                                logger.warning(f"Audio playback timeout exceeded ({max_play_time:.1f}s) for: '{text[:30]}...'")
+                                logger.warning(f"Audio playback timeout exceeded ({max_play_time:.1f}s, len={len(text)}).")
                                 mci(f"stop {alias}", None, 0, None)
                                 mci(f"close {alias}", None, 0, None)
                                 break
@@ -394,8 +394,9 @@ class TextToSpeech:
             epoch = self._turn_epoch
 
         self._ensure_workers()
+        from tanvi.utils.logger import redact_sensitive_text
         for chunk in chunks:
-            logger.info(f"Speaking: '{chunk}'")
+            logger.info(f"Speaking: {redact_sensitive_text(chunk, 'speech')}")
             self.audio_queue.put((epoch, chunk))
 
     def wait_until_finished(self):
