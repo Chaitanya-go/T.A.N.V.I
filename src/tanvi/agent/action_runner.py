@@ -18,7 +18,7 @@ from tanvi.actions.write_paths import plan_write_action
 from tanvi.agent.approvals import ApprovalStore, PendingApproval
 from tanvi.agent.prompts import observation_prompt
 from tanvi.safety.gate import ActionGate
-from tanvi.safety.policy import normalize_hotkey, resolve_foreground_context
+from tanvi.safety.policy import normalize_hotkey, resolve_foreground_identity
 from tanvi.safety.verdict import Decision, TurnContext, Verdict
 from tanvi.utils.logger import get_logger
 
@@ -179,6 +179,11 @@ def arm_pending_permission(
     is_messaging_turn: bool = False,
     *,
     external_tainted: bool = False,
+    expected_hwnd: Optional[int] = None,
+    expected_pid: Optional[int] = None,
+    active_window_title: str = "",
+    active_process: str = "",
+    bind_foreground: bool = False,
     dry_run: bool = False,
     panic_monitor: Any = None,
     ttl_seconds: float = 45.0,
@@ -213,6 +218,11 @@ def arm_pending_permission(
             external_tainted=external_tainted,
             has_typed=has_typed,
             is_messaging_turn=is_messaging_turn,
+            expected_hwnd=expected_hwnd,
+            expected_pid=expected_pid,
+            active_window_title=active_window_title,
+            active_process=active_process,
+            bind_foreground=bind_foreground,
             overwrite_confirmed_path=overwrite_confirmed_path,
             ttl_seconds=ttl_seconds,
             created_at=now,
@@ -227,6 +237,11 @@ def arm_pending_permission(
             external_tainted=external_tainted,
             has_typed=has_typed,
             is_messaging_turn=is_messaging_turn,
+            expected_hwnd=expected_hwnd,
+            expected_pid=expected_pid,
+            active_window_title=active_window_title,
+            active_process=active_process,
+            bind_foreground=bind_foreground,
             ttl_seconds=ttl_seconds,
             created_at=now,
         )
@@ -239,6 +254,11 @@ def arm_pending_permission(
             external_tainted=external_tainted,
             has_typed=has_typed,
             is_messaging_turn=is_messaging_turn,
+            expected_hwnd=expected_hwnd,
+            expected_pid=expected_pid,
+            active_window_title=active_window_title,
+            active_process=active_process,
+            bind_foreground=bind_foreground,
             ttl_seconds=ttl_seconds,
             now=now,
         )
@@ -384,13 +404,17 @@ class ActionRunner:
             # 1. BLIND CLICK GUARD
             if call.name == "click" and not current_image:
                 logger.info("👁️ Blind click intercepted! Capturing desktop for visual grounding...")
+                shot = vision.capture_screen()
+                cap_meta = getattr(vision, "last_capture_meta", None)
+                if isinstance(cap_meta, dict):
+                    hands.last_capture_meta = cap_meta
                 return StepResult(
                     status=StepStatus.BLIND_CLICK,
                     tainted=True,
                     external_tainted=became_external_taint,
                     has_typed=has_typed_in_turn,
                     is_messaging_turn=is_messaging_turn,
-                    active_image=vision.capture_screen(),
+                    active_image=shot,
                     skipped_dry_ops=tuple(skipped_dry_ops),
                     llm_prompt=(
                         "System Note: You attempted to click screen coordinates without inspecting the user's screen. "
@@ -402,7 +426,9 @@ class ActionRunner:
 
             # 2. Fail-closed ActionGate evaluation — ONLY Decision.ALLOW may execute
             eval_gen = store.generation
-            fg_title, fg_proc = resolve_foreground_context(hands)
+            fg_ident = resolve_foreground_identity(hands)
+            fg_title, fg_proc = fg_ident["title"], fg_ident["process"]
+            fg_hwnd, fg_pid, fg_uncertain = fg_ident["hwnd"], fg_ident["pid"], fg_ident["uncertain"]
             ctx = TurnContext(
                 user_text=user_text,
                 tainted=became_tainted,
@@ -412,6 +438,9 @@ class ActionRunner:
                 confirmed=False,
                 active_window_title=fg_title,
                 active_process=fg_proc,
+                active_hwnd=fg_hwnd,
+                active_pid=fg_pid,
+                foreground_uncertain=fg_uncertain,
             )
             verdict = safe_gate_check(gate, call, ctx, uia=uia)
             if verdict.decision is Decision.DENY:
@@ -438,6 +467,12 @@ class ActionRunner:
                 continue
 
             if verdict.decision is Decision.NEEDS_APPROVAL:
+                should_bind_fg = bool(
+                    fg_hwnd is not None or fg_pid is not None
+                ) and (
+                    verdict.rule_id.startswith(("foreground.", "messaging.", "window.", "hotkey.", "ui."))
+                    or call.name in ("hotkey", "click", "uia_click", "grounded_click", "type", "uia_type", "type_enter", "close_app")
+                )
                 try:
                     if verdict.rule_id in ("messaging.enter_after_type", "messaging.modified_enter_after_type"):
                         armed_ok = arm_pending_permission(
@@ -449,6 +484,11 @@ class ActionRunner:
                             external_tainted=became_external_taint,
                             has_typed=has_typed_in_turn,
                             is_messaging_turn=is_messaging_turn,
+                            expected_hwnd=fg_hwnd if should_bind_fg else None,
+                            expected_pid=fg_pid if should_bind_fg else None,
+                            active_window_title=fg_title,
+                            active_process=fg_proc,
+                            bind_foreground=should_bind_fg,
                             dry_run=self._is_dry_run(),
                             panic_monitor=panic_monitor,
                             ttl_seconds=ttl_seconds,
@@ -484,6 +524,11 @@ class ActionRunner:
                             external_tainted=became_external_taint,
                             has_typed=has_typed_in_turn,
                             is_messaging_turn=is_messaging_turn,
+                            expected_hwnd=fg_hwnd if should_bind_fg else None,
+                            expected_pid=fg_pid if should_bind_fg else None,
+                            active_window_title=fg_title,
+                            active_process=fg_proc,
+                            bind_foreground=should_bind_fg,
                             dry_run=self._is_dry_run(),
                             panic_monitor=panic_monitor,
                             ttl_seconds=ttl_seconds,
@@ -554,6 +599,10 @@ class ActionRunner:
                             has_typed=True,
                             is_messaging_turn=True,
                             confirmed=False,
+                            active_window_title=fg_title,
+                            active_process=fg_proc,
+                            active_hwnd=fg_hwnd,
+                            active_pid=fg_pid,
                         ),
                         uia=uia,
                     )

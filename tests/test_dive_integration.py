@@ -334,3 +334,371 @@ def test_tanvi_virtual_cursor_visualizes_clicks_uia_typing_scroll_and_redaction(
     ctrl.press_hotkey("ctrl+c")
     assert hud.highlight_history[-1]["kind"] == "hotkey"
     assert hud.highlight_history[-1]["label"] == "Key: ctrl+c"
+
+
+# ---------------------------------------------------------------------------
+# 6. Strict Review Regression Coverage (Findings 1–15)
+# ---------------------------------------------------------------------------
+
+def test_approval_cancelled_when_foreground_window_switches():
+    from tanvi.agent.orchestrator import TanviOrchestrator
+    from tanvi.agent.approvals import ApprovalStore
+    from tanvi.safety.judge import SafetyJudge
+
+    orch = TanviOrchestrator.__new__(TanviOrchestrator)
+    orch.config = MagicMock()
+    orch.permission_ttl_seconds = 45.0
+    orch.native_tools_enabled = False
+    orch.hud = None
+    orch.tts = MagicMock()
+    orch.panic_monitor = None
+    orch.approvals = ApprovalStore()
+    orch.action_gate = ActionGate(dry_run=False, approval_store=orch.approvals)
+    orch.safety_judge = SafetyJudge(gate=orch.action_gate)
+    orch.vision = MagicMock()
+    orch.vision.is_visual_request.return_value = False
+    orch.memory = MagicMock()
+    orch.memory.search_memory.return_value = ""
+    orch.hands = MagicMock()
+    orch.hands.uia = None
+    orch.hands.get_active_window.return_value = {
+        "success": True,
+        "active_hwnd": 1001,
+        "active_pid": 4444,
+        "active_title": "Untitled - Notepad",
+        "active_process": "notepad.exe",
+    }
+    orch.llm = MagicMock()
+    orch.llm.system_prompt = "sys"
+    orch.llm.history = [{"role": "system", "content": "sys"}]
+    orch.llm.last_tool_calls = []
+    orch.llm.chat_stream.side_effect = [iter(["<ACTION>hotkey: alt+f4</ACTION>"])]
+
+    t1 = orch.process_text_turn("close this window")
+    assert t1["status"] == "awaiting_approval"
+    pending = orch.approvals.peek()
+    assert pending is not None
+    assert pending.expected_hwnd == 1001
+    assert pending.expected_pid == 4444
+
+    # User switches to Chrome before saying "yes"
+    orch.hands.get_active_window.return_value = {
+        "success": True,
+        "active_hwnd": 2002,
+        "active_pid": 9999,
+        "active_title": "Banking - Google Chrome",
+        "active_process": "chrome.exe",
+    }
+    orch.process_text_turn("yes")
+    orch.hands.execute_action.assert_not_called()
+
+
+def test_uia_rejection_never_falls_back_to_visual_clicking():
+    fake_uia = MagicMock()
+    fake_uia.is_available.return_value = True
+    ctrl = DesktopController(uia=fake_uia)
+    ctrl.grounded_click = MagicMock(return_value={"success": True})
+
+    for code in ("ambiguous", "disabled", "sensitive", "stale_ref"):
+        fake_uia.click_control.return_value = {
+            "success": False,
+            "rejected": True,
+            "error_code": code,
+            "message": f"Rejected ({code})",
+        }
+        res = ctrl.execute_action("click: Editor | Save" if code != "stale_ref" else "click: @e1")
+        assert res["success"] is False
+        assert res["error_code"] == code
+        ctrl.grounded_click.assert_not_called()
+
+
+def test_uia_ref_window_binding_generation_invalidation_and_live_sensitivity():
+    uia = WindowsUIAutomation.__new__(WindowsUIAutomation)
+    uia.uia = MagicMock()
+    uia._is_ready = True
+    uia._ref_cache = {}
+    uia._snapshot_generation = 0
+    uia._last_snapshot_truncated = False
+    uia.is_available = lambda: True
+    uia.find_window_handle = lambda name: 101 if "win1" in name.lower() else 202
+
+    live_el = MagicMock()
+    live_el.CurrentName = "Save"
+    live_el.CurrentAutomationId = "btnSave"
+    live_el.CurrentControlType = 50000
+    live_el.CurrentIsEnabled = True
+    live_el.CurrentIsPassword = False
+    live_el.CurrentBoundingRectangle = MagicMock(left=10, top=10, right=60, bottom=40)
+
+    root1 = MagicMock()
+    root1.CurrentName = "Win1"
+    root1.FindAll.return_value = MagicMock(Length=1, GetElement=lambda _i: live_el)
+    uia.get_window_element = lambda _w: root1
+
+    controls = uia.list_controls("Win1")
+    assert len(controls) == 1
+    assert uia.get_control_by_ref("@e1", window_identifier="Win1") is not None
+    # Cross-window usage rejected
+    assert uia.get_control_by_ref("@e1", window_identifier="Win2") is None
+    cross_res = uia.click_control("Win2", "@e1")
+    assert cross_res["success"] is False and cross_res["error_code"] == "stale_ref"
+
+    # Live element mutating to password field rejected
+    live_el.CurrentIsPassword = True
+    pw_res = uia.click_control("Win1", "@e1")
+    assert pw_res["success"] is False and pw_res["error_code"] == "sensitive"
+
+    # Snapshot generation bump invalidates old entry
+    live_el.CurrentIsPassword = False
+    old_entry = dict(uia._ref_cache["@e1"])
+    uia.list_controls("Win1")
+    uia._ref_cache["@e1"] = {**old_entry, "generation": old_entry["generation"]}
+    assert uia.get_control_by_ref("@e1", window_identifier="Win1") is None
+
+
+def test_uncertain_foreground_background_terminal_and_click_ref_gating():
+    gate = ActionGate(dry_run=False)
+    hands = MagicMock()
+    hands.uia = None
+    hands.get_active_window.side_effect = RuntimeError("desktop locked")
+    res_uncertain = gate.execute(
+        __import__("tanvi.actions.call", fromlist=["parse_action"]).parse_action("type: hello"),
+        hands=hands,
+    )
+    assert res_uncertain["requires_permission"] is True
+    assert res_uncertain["rule_id"] == "foreground.uncertain"
+
+    # Background terminal targeted explicitly via UIA while Notepad is foreground
+    v_bg_term = gate.check(
+        "uia_type: Windows PowerShell | Prompt | dir",
+        TurnContext(active_window_title="Notepad", active_process="notepad.exe"),
+    )
+    assert v_bg_term.decision is Decision.NEEDS_APPROVAL
+    assert v_bg_term.rule_id == "foreground.terminal_input"
+
+    # click: @e1 resolves cached Send control just like uia_click: @e1
+    uia = MagicMock()
+    uia.is_available.return_value = True
+    uia.get_control_by_ref.return_value = {"ref": "@e1", "name": "Send", "enabled": True, "is_password": False}
+    v_click_ref = gate.check("click: @e1", TurnContext(), uia=uia)
+    assert v_click_ref.decision is Decision.NEEDS_APPROVAL
+    assert v_click_ref.rule_id == "ui.high_risk_target"
+
+
+def test_exact_process_matching_avoids_substring_false_close():
+    ctrl = DesktopController(uia=None)
+    p_npp = MagicMock()
+    p_npp.pid = 7001
+    p_npp.info = {"pid": 7001, "name": "notepad++.exe"}
+    p_notepad = MagicMock()
+    p_notepad.pid = 7002
+    p_notepad.info = {"pid": 7002, "name": "notepad.exe"}
+
+    # Closing "pad" must NOT match notepad++.exe or notepad.exe
+    with patch("psutil.process_iter", return_value=[p_npp, p_notepad]):
+        res_sub = ctrl.close_application("pad")
+        assert res_sub["success"] is False
+        p_npp.terminate.assert_not_called()
+        p_notepad.terminate.assert_not_called()
+
+    # Closing "notepad" terminates ONLY notepad.exe cleanly
+    p_notepad.terminate.reset_mock()
+    with patch("psutil.process_iter", side_effect=[[p_npp, p_notepad], [p_npp]]), patch("psutil.wait_procs", return_value=([p_notepad], [])):
+        res_exact = ctrl.close_application("notepad")
+        assert res_exact["success"] is True and res_exact["verified"] is True
+        assert res_exact["closed_processes"] == ["notepad.exe"]
+        p_notepad.terminate.assert_called_once()
+        p_npp.terminate.assert_not_called()
+
+
+def test_uia_set_text_never_retries_after_uncertain_readback_error():
+    class FlakyValPat:
+        def __init__(self):
+            self.set_calls = 0
+
+        def SetValue(self, _txt):
+            self.set_calls += 1
+
+        @property
+        def CurrentValue(self):
+            raise RuntimeError("UIA COM readback timeout")
+
+    val_pat = FlakyValPat()
+    mock_el = MagicMock()
+    mock_el.CurrentIsEnabled = True
+    mock_el.CurrentIsPassword = False
+    mock_el.GetCurrentPattern.return_value.QueryInterface.return_value = val_pat
+
+    uia = _make_uia_with_controls([
+        {"ref": "@e1", "name": "Note", "type": "Edit", "automation_id": "note", "enabled": True, "is_password": False, "is_sensitive": False, "parent": "App", "ancestors": ["App"], "rect": (0, 0, 100, 40), "center": (50, 20), "element": mock_el},
+    ])
+    ctrl = DesktopController(uia=uia)
+    ctrl.type_text = MagicMock()
+
+    res = ctrl.uia_type("App | Note | Important payload")
+    assert res["success"] is False
+    assert res["uncertain"] is True
+    assert val_pat.set_calls == 1
+    ctrl.type_text.assert_not_called()
+
+
+def test_window_closure_detects_save_dialog_and_open_hwnd():
+    ctrl = DesktopController(uia=None)
+    ctrl._user32 = MagicMock()
+    # Target hwnd 111 stays open while Save dialog 222 takes foreground
+    ctrl._user32.GetForegroundWindow.side_effect = [111, 222]
+    ctrl._user32.IsWindow.return_value = True
+    ctrl.press_hotkey = lambda _k: {"success": True, "message": "Pressed hotkey alt+f4."}
+
+    res = ctrl.close_application("window")
+    assert res["success"] is False
+    assert res["verified"] is False
+    assert res["pending_dialog"] is True
+
+
+def test_mouse_click_verifies_cursor_movement_before_mouse_event():
+    ctrl = DesktopController(uia=None, multitasking_shield=False)
+    ctrl._user32 = MagicMock()
+    ctrl._user32.GetSystemMetrics.side_effect = lambda idx: {0: 1920, 1: 1080, 76: 0, 77: 0, 78: 1920, 79: 1080}[idx]
+    ctrl._user32.SetCursorPos.return_value = 0
+
+    res = ctrl.click_screen("raw: 400, 400")
+    assert res["success"] is False and res["verified"] is False
+    ctrl._user32.mouse_event.assert_not_called()
+
+    # Position mismatch when GetCursorPos reports pointer pinned at (0, 0)
+    ctrl._user32.SetCursorPos.return_value = 1
+
+    def pin_at_origin(ptr):
+        ptr._obj.x = 0
+        ptr._obj.y = 0
+        return True
+
+    ctrl._user32.GetCursorPos.side_effect = pin_at_origin
+    res_pin = ctrl.click_screen("raw: 500, 500")
+    assert res_pin["success"] is False and res_pin["verified"] is False
+    ctrl._user32.mouse_event.assert_not_called()
+
+
+def test_hotkey_canonical_ordering_ctrl_q_and_shift_insert_execution():
+    from tanvi.safety.policy import normalize_hotkey
+
+    assert normalize_hotkey("Shift+Ctrl+V") == "ctrl+shift+v"
+    assert normalize_hotkey("CTRL+Q") == "ctrl+q"
+
+    gate = ActionGate(dry_run=False)
+    v_paste = gate.check("hotkey: Shift+Ctrl+V", TurnContext(external_tainted=True))
+    assert v_paste.decision is Decision.NEEDS_APPROVAL
+    assert v_paste.rule_id == "taint.external_paste"
+
+    v_close = gate.check("hotkey: Ctrl+Q", TurnContext())
+    assert v_close.decision is Decision.NEEDS_APPROVAL
+    assert v_close.rule_id == "window.close"
+
+    ctrl = DesktopController(uia=None)
+    ctrl._user32 = MagicMock()
+    ctrl.hud = None
+    res_ins = ctrl.press_hotkey("shift+insert")
+    assert res_ins["success"] is True
+
+
+def test_multi_monitor_normalized_edge_stays_on_captured_monitor_in_click_and_scroll():
+    ctrl = DesktopController(uia=None, multitasking_shield=False)
+    ctrl._user32 = MagicMock()
+    # Virtual screen spans two 1920x1080 monitors: 0..3840
+    metrics = {0: 1920, 1: 1080, 76: 0, 77: 0, 78: 3840, 79: 1080}
+    ctrl._user32.GetSystemMetrics.side_effect = lambda idx: metrics[idx]
+    ctrl._user32.SetCursorPos.return_value = 1
+    ctrl._user32.GetCursorPos.side_effect = None
+    ctrl._user32.GetCursorPos.return_value = False
+    ctrl.last_capture_meta = {"monitor_rect": (0, 0, 1920, 1080), "dpi_scale": 1.0}
+
+    res_click = ctrl.click_screen("1000, 1000")
+    assert res_click["success"] is True
+    assert res_click["coords"] == (1919, 1079)  # never crosses into x=1920 on monitor 2
+
+    ctrl._user32.SetCursorPos.reset_mock()
+    res_scroll = ctrl.scroll_screen("down, 3, 1000, 1000")
+    assert res_scroll["success"] is True
+    assert ctrl._user32.SetCursorPos.call_args[0] == (1919, 1079)
+
+
+def test_truncated_uia_snapshot_rejects_unverified_uniqueness():
+    uia = WindowsUIAutomation.__new__(WindowsUIAutomation)
+    uia.uia = MagicMock()
+    uia._is_ready = True
+    uia._ref_cache = {}
+    uia._snapshot_generation = 0
+    uia._last_snapshot_truncated = True
+    uia.is_available = lambda: True
+    uia.list_controls = MagicMock(return_value=[
+        {"ref": "@e1", "name": "Save", "type": "Button", "automation_id": "btn1", "enabled": True, "is_password": False, "is_sensitive": False, "parent": "Bar", "ancestors": ["Bar"], "rect": (0, 0, 50, 30), "center": (25, 15), "element": MagicMock()},
+    ])
+
+    assert uia.find_control("App", "Save") is None
+    res = uia.click_control("App", "Save")
+    assert res["success"] is False
+    assert res["error_code"] == "ambiguous"
+
+
+def test_file_partial_write_and_launch_readiness_verification(tmp_path):
+    ctrl = DesktopController(uia=None)
+
+    # Simulate partial write by swapping open only for the readback or injecting short file on write
+    target = tmp_path / "partial.txt"
+    expected_text = "A" * 200
+    orig_open = open
+
+    def partial_open(path, mode="r", *args, **kwargs):
+        if os.path.abspath(str(path)) == os.path.abspath(str(target)) and "w" in mode:
+            class _ShortWriter:
+                def __enter__(self):
+                    self._f = orig_open(path, "w", encoding="utf-8")
+                    return self
+
+                def write(self, _data):
+                    return self._f.write("A")  # 1-byte partial write
+
+                def __exit__(self, *a):
+                    self._f.close()
+            return _ShortWriter()
+        return orig_open(path, mode, *args, **kwargs)
+
+    with patch("builtins.open", side_effect=partial_open):
+        w_res = ctrl.write_file(f"{target} | {expected_text}", confirmed=True, allow_overwrite=True)
+        assert w_res["success"] is False and w_res["verified"] is False
+
+    # Running subprocess with no detectable process/window reports verified=False
+    live_proc = MagicMock(pid=999999)
+    live_proc.poll.return_value = None
+    with patch("shutil.which", return_value="C:\\Fake\\app.exe"), patch("os.path.exists", return_value=True), patch("subprocess.Popen", return_value=live_proc), patch("psutil.pid_exists", return_value=False), patch("psutil.process_iter", return_value=[]):
+        o_res = ctrl.open_application("FakeApp")
+        assert o_res["success"] is True and o_res["verified"] is False
+
+
+def test_typed_text_redacted_in_logs_and_lightweight_foreground_probe(caplog):
+    import logging
+
+    secret = "TopSecretPassword99!"
+    ctrl = DesktopController(uia=None)
+    ctrl.hud = None
+    ctrl._user32 = MagicMock()
+    ctrl._user32.GetForegroundWindow.return_value = 0
+
+    with caplog.at_level(logging.INFO), patch("tanvi.actions.input_ctrl.set_clipboard", return_value=True):
+        ctrl.type_text(secret)
+
+    # Lightweight foreground probe avoids OpenInputDesktop & window enumeration
+    ctrl.uia = MagicMock()
+    ctrl._user32.OpenInputDesktop.reset_mock()
+    ctrl._user32.GetForegroundWindow.return_value = 4321
+    ctrl._user32.GetWindowTextLengthW.return_value = 7
+    info = ctrl.get_foreground_window_info()
+    assert info["active_hwnd"] == 4321
+    ctrl._user32.OpenInputDesktop.assert_not_called()
+    ctrl.uia.get_open_windows.assert_not_called()
+
+    log_blob = "\n".join(r.getMessage() for r in caplog.records)
+    assert secret not in log_blob
+    assert f"len={len(secret)}" in log_blob
+

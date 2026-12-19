@@ -536,8 +536,13 @@ class FilesMixin:
                     "allow_overwrite_path": os.path.abspath(filepath),
                     "message": f"'{file_basename}' now exists and will be overwritten. Do you approve?",
                 }
-            if not os.path.isfile(filepath) or (content.strip() and os.path.getsize(filepath) == 0):
+            if not os.path.isfile(filepath):
                 return {"success": False, "verified": False, "message": f"Write verification failed for '{file_basename}'."}
+            if not filepath.lower().endswith(".docx"):
+                with open(filepath, "r", encoding="utf-8", errors="strict") as vf:
+                    written = vf.read()
+                if written != content:
+                    return {"success": False, "verified": False, "message": f"Partial or mismatched write detected for '{file_basename}'."}
             logger.info(f"✍️ Wrote {len(content)} chars.")
             return {"success": True, "verified": True, "target": filepath, "message": f"Successfully created and wrote to '{file_basename}'."}
         except Exception as e:

@@ -92,16 +92,25 @@ class WindowsUIAutomation:
         self.uia = None
         self._is_ready = False
         self._ref_cache: Dict[str, Dict[str, Any]] = {}
+        self._snapshot_generation: int = 0
+        self._last_snapshot_truncated: bool = False
         self._init_uia()
 
     def _ensure_desktop_access(self):
-        """Attaches the calling thread to the interactive desktop station."""
+        """Attaches the calling thread to the interactive desktop station and closes the handle cleanly."""
+        h_desk = None
         try:
             h_desk = self._user32.OpenInputDesktop(0, False, 0x10000000)
             if h_desk:
                 self._user32.SetThreadDesktop(h_desk)
         except Exception:
             pass
+        finally:
+            if h_desk and callable(getattr(self._user32, "CloseDesktop", None)):
+                try:
+                    self._user32.CloseDesktop(h_desk)
+                except Exception:
+                    pass
 
     def _init_uia(self) -> bool:
         """Initializes COM and the CUIAutomation engine."""
@@ -265,18 +274,37 @@ class WindowsUIAutomation:
         (Buttons, Edits, Links, Tabs, ListItems) with their bounding boxes.
         Excludes disabled and sensitive/password controls by default.
         """
-        root_el = self.get_window_element(window_identifier)
+        root_hwnd = window_identifier if isinstance(window_identifier, int) else self.find_window_handle(str(window_identifier))
+        root_el = self.get_window_element(root_hwnd if root_hwnd else window_identifier)
+        is_snapshot = control_type_id is None and not include_disabled and not include_sensitive
+        if is_snapshot:
+            self._snapshot_generation += 1
+            self._ref_cache = {}
+        self._last_snapshot_truncated = False
         if not root_el:
             return []
 
+        win_title = ""
+        try:
+            rn = getattr(root_el, "CurrentName", "")
+            if isinstance(rn, str):
+                win_title = rn.strip()
+        except Exception:
+            win_title = ""
+
         results = []
+        truncated = False
         try:
             if control_type_id is not None:
                 cond = self.uia.CreatePropertyCondition(uia_client.UIA_ControlTypePropertyId, int(control_type_id))
             else:
                 cond = self.uia.CreateTrueCondition()
             descendants = root_el.FindAll(uia_client.TreeScope_Descendants, cond)
-            count = min(descendants.Length, max_items * 3)
+            total_len = int(descendants.Length)
+            scan_limit = max_items * 4
+            count = min(total_len, scan_limit)
+            if total_len > scan_limit:
+                truncated = True
 
             for i in range(count):
                 el = descendants.GetElement(i)
@@ -330,11 +358,16 @@ class WindowsUIAutomation:
                                 "is_sensitive": is_sensitive,
                                 "parent": ancestors[0] if ancestors else "",
                                 "ancestors": ancestors,
+                                "hwnd": root_hwnd,
+                                "window_title": win_title,
+                                "generation": self._snapshot_generation,
                                 "rect": (rect.left, rect.top, rect.right, rect.bottom),
                                 "center": (cx, cy),
                                 "element": el
                             })
                             if len(results) >= max_items:
+                                if i + 1 < total_len:
+                                    truncated = True
                                 break
                 except Exception:
                     continue
@@ -342,7 +375,8 @@ class WindowsUIAutomation:
         except Exception as e:
             logger.error(f"Error enumerating controls: {e}")
 
-        if control_type_id is None and not include_disabled and not include_sensitive and results:
+        self._last_snapshot_truncated = truncated
+        if is_snapshot and results:
             self._ref_cache = {c["ref"]: c for c in results}
 
         return results
@@ -357,14 +391,67 @@ class WindowsUIAutomation:
             s = s[1:]
         return len(s) >= 2 and s[0] == "e" and s[1:].isdigit()
 
-    def get_control_by_ref(self, ref_id: str) -> Optional[Dict[str, Any]]:
-        """Resolves a cached snapshot element reference ('@e4' or 'e4') in O(1) time."""
+    def get_control_by_ref(
+        self,
+        ref_id: str,
+        window_identifier: Union[str, int, None] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Resolves a cached snapshot element reference ('@e4' or 'e4') with window/generation
+        binding and live property re-validation.
+        """
         if not ref_id:
             return None
         norm = ref_id.strip().lower()
         if not norm.startswith("@"):
             norm = "@" + norm
-        return self._ref_cache.get(norm)
+        entry = self._ref_cache.get(norm)
+        if not isinstance(entry, dict):
+            return None
+
+        cur_gen = getattr(self, "_snapshot_generation", None)
+        if cur_gen is not None and entry.get("generation") is not None and entry.get("generation") != cur_gen:
+            return None
+
+        entry_hwnd = entry.get("hwnd")
+        if window_identifier not in (None, "") and entry_hwnd is not None:
+            if isinstance(window_identifier, int):
+                req_hwnd = window_identifier
+            else:
+                try:
+                    req_hwnd = self.find_window_handle(str(window_identifier))
+                except Exception:
+                    req_hwnd = None
+            if req_hwnd is None or req_hwnd != entry_hwnd:
+                return None
+
+        el = entry.get("element")
+        if el is not None:
+            try:
+                live_name = el.CurrentName
+                live_aid = el.CurrentAutomationId
+                raw_en = el.CurrentIsEnabled
+                raw_pw = el.CurrentIsPassword
+            except Exception:
+                return None
+            live_name_s = live_name.strip() if isinstance(live_name, str) else entry.get("name", "")
+            live_aid_s = live_aid.strip() if isinstance(live_aid, str) else entry.get("automation_id", "")
+            if isinstance(live_name, str) and entry.get("name") and live_name_s.lower() != entry["name"].lower():
+                return None
+            if isinstance(live_aid, str) and entry.get("automation_id") and live_aid_s != entry["automation_id"]:
+                return None
+            live_enabled = not (raw_en is False or raw_en == 0)
+            live_pw = (raw_pw is True or raw_pw == 1)
+            live_sens = is_sensitive_ui_control(live_name_s, live_aid_s, is_password=live_pw)
+            return {
+                **entry,
+                "name": live_name_s,
+                "automation_id": live_aid_s,
+                "enabled": live_enabled,
+                "is_password": live_pw,
+                "is_sensitive": live_sens,
+            }
+        return entry
 
     def find_first_control(
         self,
@@ -473,32 +560,34 @@ class WindowsUIAutomation:
             )
         )
 
-    def find_control_detailed(
+    def _find_control_with_status(
         self,
         window_identifier: Union[str, int],
         target_name: str,
         control_type: Optional[str] = None,
-    ) -> Tuple[Optional[Dict[str, Any]], str]:
+    ) -> Tuple[Optional[Dict[str, Any]], str, str]:
         """
         Resolves a unique, enabled, non-sensitive control matching target_name
         (optionally parent-qualified via 'Parent > Control').
-        Rejects ambiguous, disabled, and sensitive controls.
+        Returns (control_dict_or_None, message, error_code).
         """
+        max_scan = 1000
         try:
             controls = self.list_controls(
                 window_identifier,
-                max_items=250,
+                max_items=max_scan,
                 include_disabled=True,
                 include_sensitive=True,
             )
         except TypeError:
-            controls = self.list_controls(window_identifier, max_items=250)
+            controls = self.list_controls(window_identifier, max_items=max_scan)
         if not controls:
-            return None, f"Could not find control '{target_name}' in window '{window_identifier}'."
+            return None, f"Could not find control '{target_name}' in window '{window_identifier}'.", "not_found"
 
+        snapshot_truncated = bool(getattr(self, "_last_snapshot_truncated", False))
         parent_parts, q = self._parse_qualified_target(target_name)
         if not q:
-            return None, "Empty target control name."
+            return None, "Empty target control name.", "not_found"
 
         type_filter = control_type.lower() if control_type else None
         scoped = [
@@ -519,11 +608,11 @@ class WindowsUIAutomation:
             sensitive_hits = [c for c in tier_matches if self._is_control_sensitive(c)]
             non_sensitive = [c for c in tier_matches if not self._is_control_sensitive(c)]
             if not non_sensitive and sensitive_hits:
-                return None, f"Refusing to access sensitive or password UI control '{target_name}'."
+                return None, f"Refusing to access sensitive or password UI control '{target_name}'.", "sensitive"
 
             eligible = [c for c in non_sensitive if c.get("enabled", True) is not False]
             if not eligible:
-                return None, f"UI control '{target_name}' is disabled and cannot be used."
+                return None, f"UI control '{target_name}' is disabled and cannot be used.", "disabled"
 
             deduped: List[Dict[str, Any]] = []
             seen_keys = set()
@@ -542,10 +631,34 @@ class WindowsUIAutomation:
                     None,
                     f"Ambiguous UI target '{target_name}' matched {len(deduped)} controls ({labels}). "
                     "Use a '@eN' ref or 'Parent > Control' to disambiguate.",
+                    "ambiguous",
                 )
-            return deduped[0], ""
+            if snapshot_truncated:
+                return (
+                    None,
+                    f"UI snapshot for window '{window_identifier}' was incomplete (truncated); cannot confirm '{target_name}' is unique. "
+                    "Use a '@eN' ref or narrower 'Parent > Control'.",
+                    "ambiguous",
+                )
+            return deduped[0], "", ""
 
-        return None, f"Could not find control '{target_name}' in window '{window_identifier}'."
+        if snapshot_truncated:
+            return (
+                None,
+                f"UI snapshot for window '{window_identifier}' was incomplete (truncated); target '{target_name}' could not be reliably resolved.",
+                "ambiguous",
+            )
+        return None, f"Could not find control '{target_name}' in window '{window_identifier}'.", "not_found"
+
+    def find_control_detailed(
+        self,
+        window_identifier: Union[str, int],
+        target_name: str,
+        control_type: Optional[str] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], str]:
+        """Resolves a unique, enabled, non-sensitive control and returns (control, error_message)."""
+        ctrl, err, _ = self._find_control_with_status(window_identifier, target_name, control_type=control_type)
+        return ctrl, err
 
     def find_control(
         self,
@@ -554,33 +667,43 @@ class WindowsUIAutomation:
         control_type: Optional[str] = None
     ) -> Optional[Dict[str, Any]]:
         """Finds a unique, enabled, non-sensitive control inside a window."""
-        ctrl, _ = self.find_control_detailed(window_identifier, target_name, control_type=control_type)
+        ctrl, _, _ = self._find_control_with_status(window_identifier, target_name, control_type=control_type)
         return ctrl
 
     # ──────────────────────── Background Control Execution ────────────────────────
+    def _resolve_target_control_with_status(
+        self,
+        window_identifier: Union[str, int],
+        target_name: str,
+        control_type: Optional[str] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], str, str]:
+        """Resolves a control by window-bound '@eN' snapshot ref or UIA tree search."""
+        if self._is_ref_id(target_name):
+            ctrl = self.get_control_by_ref(target_name, window_identifier=window_identifier)
+            if not ctrl:
+                return None, f"Snapshot reference '{target_name}' is stale or does not belong to window '{window_identifier}'. Run uia_list first.", "stale_ref"
+            if self._is_control_sensitive(ctrl):
+                return None, f"Refusing to access sensitive or password UI control '{target_name}'.", "sensitive"
+            if ctrl.get("enabled", True) is False:
+                return None, f"UI control '{target_name}' is disabled and cannot be used.", "disabled"
+            return ctrl, "", ""
+
+        ctrl, err, code = self._find_control_with_status(window_identifier, target_name, control_type=control_type)
+        if not ctrl and control_type and code == "not_found":
+            ctrl, err, code = self._find_control_with_status(window_identifier, target_name)
+        if not ctrl:
+            return None, err or f"Could not find control '{target_name}' in window '{window_identifier}'.", code or "not_found"
+        return ctrl, "", ""
+
     def _resolve_target_control(
         self,
         window_identifier: Union[str, int],
         target_name: str,
         control_type: Optional[str] = None
     ) -> Tuple[Optional[Dict[str, Any]], str]:
-        """Resolves a control by cached '@eN' snapshot ref or by searching the window UIA tree."""
-        if self._is_ref_id(target_name):
-            ctrl = self.get_control_by_ref(target_name)
-            if not ctrl:
-                return None, f"Snapshot reference '{target_name}' not found. Run uia_list first."
-            if self._is_control_sensitive(ctrl):
-                return None, f"Refusing to access sensitive or password UI control '{target_name}'."
-            if ctrl.get("enabled", True) is False:
-                return None, f"UI control '{target_name}' is disabled and cannot be used."
-            return ctrl, ""
-
-        ctrl, err = self.find_control_detailed(window_identifier, target_name, control_type=control_type)
-        if not ctrl and control_type and err.startswith("Could not find"):
-            ctrl, err = self.find_control_detailed(window_identifier, target_name)
-        if not ctrl:
-            return None, err or f"Could not find control '{target_name}' in window '{window_identifier}'."
-        return ctrl, ""
+        """Backward-compatible wrapper returning (control_or_None, error_message)."""
+        ctrl, err, _ = self._resolve_target_control_with_status(window_identifier, target_name, control_type=control_type)
+        return ctrl, err
 
     def click_control(self, window_identifier: Union[str, int], target_name: str) -> Dict[str, Any]:
         """
@@ -588,14 +711,18 @@ class WindowsUIAutomation:
         Uses InvokePattern first (100% background, zero mouse movement).
         Falls back to clicking the bounding box center with cursor restoration.
         """
-        ctrl, err = self._resolve_target_control(window_identifier, target_name)
+        ctrl, err, err_code = self._resolve_target_control_with_status(window_identifier, target_name)
         if not ctrl:
-            return {"success": False, "message": err}
+            rejected = err_code in ("ambiguous", "disabled", "sensitive", "stale_ref")
+            return {"success": False, "rejected": rejected, "error_code": err_code, "message": err}
 
         el = ctrl["element"]
         raw_en = getattr(el, "CurrentIsEnabled", True)
         if raw_en is False or raw_en == 0:
-            return {"success": False, "message": f"UI control '{ctrl['name']}' is disabled and cannot be clicked."}
+            return {"success": False, "rejected": True, "error_code": "disabled", "message": f"UI control '{ctrl['name']}' is disabled and cannot be clicked."}
+        raw_pw = getattr(el, "CurrentIsPassword", False)
+        if is_sensitive_ui_control(ctrl.get("name", ""), ctrl.get("automation_id", ""), is_password=(raw_pw is True or raw_pw == 1)):
+            return {"success": False, "rejected": True, "error_code": "sensitive", "message": f"Refusing to click sensitive or password UI control '{ctrl['name']}'."}
 
         # 1. Try InvokePattern (Zero physical mouse movement)
         try:
@@ -648,43 +775,62 @@ class WindowsUIAutomation:
         Uses ValuePattern first (100% background, zero focus/keystroke hijacking).
         Falls back to setting focus and clipboard paste.
         """
-        ctrl, err = self._resolve_target_control(window_identifier, target_name, control_type="edit")
+        ctrl, err, err_code = self._resolve_target_control_with_status(window_identifier, target_name, control_type="edit")
         if not ctrl:
-            return {"success": False, "message": err}
+            rejected = err_code in ("ambiguous", "disabled", "sensitive", "stale_ref")
+            return {"success": False, "rejected": rejected, "error_code": err_code, "message": err}
 
         el = ctrl["element"]
         raw_en = getattr(el, "CurrentIsEnabled", True)
         if raw_en is False or raw_en == 0:
-            return {"success": False, "message": f"UI control '{ctrl['name']}' is disabled and cannot accept input."}
+            return {"success": False, "rejected": True, "error_code": "disabled", "message": f"UI control '{ctrl['name']}' is disabled and cannot accept input."}
         raw_pw = getattr(el, "CurrentIsPassword", False)
         if is_sensitive_ui_control(ctrl.get("name", ""), ctrl.get("automation_id", ""), is_password=(raw_pw is True or raw_pw == 1)):
-            return {"success": False, "message": f"Refusing to enter text into sensitive or password control '{ctrl['name']}'."}
+            return {"success": False, "rejected": True, "error_code": "sensitive", "message": f"Refusing to enter text into sensitive or password control '{ctrl['name']}'."}
 
-        # 1. Try ValuePattern (100% background input)
+        # 1. Try ValuePattern (100% background input); separate mutation from readback verification
+        val_pat = None
+        mutated = False
         try:
             punk = el.GetCurrentPattern(uia_client.UIA_ValuePatternId)
             if punk:
                 val_pat = punk.QueryInterface(uia_client.IUIAutomationValuePattern)
                 val_pat.SetValue(text)
-                readback = getattr(val_pat, "CurrentValue", None)
-                if isinstance(readback, str) and text.strip() and readback.strip() != text.strip():
-                    return {
-                        "success": False,
-                        "verified": False,
-                        "control": ctrl["name"],
-                        "message": f"Verification failed after setting text on '{ctrl['name']}'.",
-                    }
-                logger.info(f"⚡ UIA background text set for '{ctrl['name']}': '{text[:30]}'")
+                mutated = True
+        except Exception as e:
+            logger.debug(f"ValuePattern.SetValue failed before mutation for '{target_name}': {e}")
+
+        if mutated and val_pat is not None:
+            try:
+                readback = val_pat.CurrentValue
+            except Exception:
                 return {
-                    "success": True,
-                    "verified": isinstance(readback, str),
+                    "success": False,
+                    "verified": False,
+                    "uncertain": True,
                     "method": "value_pattern",
                     "control": ctrl["name"],
                     "center": ctrl["center"],
-                    "message": f"Set text in '{ctrl['name']}' via UI Automation.",
+                    "message": f"Updated '{ctrl['name']}' via UI Automation, but readback verification failed (not retrying).",
                 }
-        except Exception as e:
-            logger.debug(f"ValuePattern failed for '{target_name}': {e}")
+            if isinstance(readback, str) and text.strip() and readback.strip() != text.strip():
+                return {
+                    "success": False,
+                    "verified": False,
+                    "method": "value_pattern",
+                    "control": ctrl["name"],
+                    "center": ctrl["center"],
+                    "message": f"Verification failed after setting text on '{ctrl['name']}'.",
+                }
+            logger.info(f"⚡ UIA background text set for '{ctrl['name']}' (len={len(text)})")
+            return {
+                "success": True,
+                "verified": isinstance(readback, str),
+                "method": "value_pattern",
+                "control": ctrl["name"],
+                "center": ctrl["center"],
+                "message": f"Set text in '{ctrl['name']}' via UI Automation.",
+            }
 
         # 2. Fallback: Set Focus to element
         try:
@@ -705,9 +851,10 @@ class WindowsUIAutomation:
 
     def get_text(self, window_identifier: Union[str, int], target_name: str) -> Dict[str, Any]:
         """Reads text from an element via ValuePattern or CurrentName (accepts '@eN' ref or name)."""
-        ctrl, err = self._resolve_target_control(window_identifier, target_name)
+        ctrl, err, err_code = self._resolve_target_control_with_status(window_identifier, target_name)
         if not ctrl:
-            return {"success": False, "message": err}
+            rejected = err_code in ("ambiguous", "disabled", "sensitive", "stale_ref")
+            return {"success": False, "rejected": rejected, "error_code": err_code, "message": err}
 
         el = ctrl["element"]
         raw_pw = getattr(el, "CurrentIsPassword", False)

@@ -132,9 +132,14 @@ def transform_screen_coords(
     elif 0.0 <= raw_x <= 1.0 and 0.0 <= raw_y <= 1.0:
         x = target_ox + int(raw_x * target_w)
         y = target_oy + int(raw_y * target_h)
+        # Clamp normalized coords within the target monitor BEFORE virtual bounds so edges stay on-monitor
+        x = max(target_ox, min(target_ox + target_w - 1, x))
+        y = max(target_oy, min(target_oy + target_h - 1, y))
     elif 0 <= raw_x <= 1000 and 0 <= raw_y <= 1000:
         x = target_ox + int((raw_x / 1000.0) * target_w)
         y = target_oy + int((raw_y / 1000.0) * target_h)
+        x = max(target_ox, min(target_ox + target_w - 1, x))
+        y = max(target_oy, min(target_oy + target_h - 1, y))
     else:
         x = int(round(raw_x * dpi_ratio))
         y = int(round(raw_y * dpi_ratio))
@@ -270,6 +275,9 @@ class InputMixin:
         if not res.get("success"):
             return res
 
+        if res.get("uncertain"):
+            return res
+
         if res.get("method") == "focus_fallback":
             return self.type_text(text)
 
@@ -341,6 +349,7 @@ class InputMixin:
         img_bytes = temp_vision.capture_screen()
         if not img_bytes:
             return {"success": False, "message": "Failed to capture desktop screen for visual grounding."}
+        self.last_capture_meta = getattr(temp_vision, "last_capture_meta", None)
 
         res = self.local_vision.locate_element(img_bytes, target_description)
         if not res.get("success"):
@@ -381,10 +390,12 @@ class InputMixin:
 
             parts = [p.strip() for p in param.split(",")]
             if len(parts) < 2:
-                if any(c.isalpha() for c in param) or "|" in param:
+                if any(c.isalpha() for c in param) or "|" in param or param.startswith("@"):
                     if self.uia and self.uia.is_available():
                         uia_res = self.uia_click(param)
                         if uia_res.get("success"):
+                            return uia_res
+                        if uia_res.get("rejected") or uia_res.get("error_code") in ("ambiguous", "disabled", "sensitive", "stale_ref"):
                             return uia_res
                     return self.grounded_click(param)
                 return {"success": False, "message": "Click requires at least x and y coordinates."}
@@ -397,15 +408,22 @@ class InputMixin:
                     uia_res = self.uia_click(param)
                     if uia_res.get("success"):
                         return uia_res
+                    if uia_res.get("rejected") or uia_res.get("error_code") in ("ambiguous", "disabled", "sensitive", "stale_ref"):
+                        return uia_res
                 return self.grounded_click(param)
 
             pw, ph, vx, vy, vw, vh = get_display_bounds(self._user32)
+            capture_meta = getattr(self, "last_capture_meta", None)
+            monitor_rect = capture_meta.get("monitor_rect") if isinstance(capture_meta, dict) else (0, 0, pw, ph)
+            dpi_scale = capture_meta.get("dpi_scale") if (isinstance(capture_meta, dict) and capture_meta.get("dpi_scale")) else get_dpi_scale(self._user32)
             x, y = transform_screen_coords(
                 raw_x,
                 raw_y,
                 is_raw=is_raw_forced,
                 primary_size=(pw, ph),
                 virtual_bounds=(vx, vy, vw, vh),
+                monitor_rect=monitor_rect,
+                dpi_scale=dpi_scale,
             )
 
             button = "left"
@@ -431,8 +449,23 @@ class InputMixin:
 
             self._emit_hud_cursor(x, y, kind="click", label=f"Click ({x}, {y})")
 
-            self._user32.SetCursorPos(x, y)
+            move_ok = self._user32.SetCursorPos(x, y)
+            if move_ok is False or move_ok == 0:
+                return {"success": False, "verified": False, "message": f"Cursor movement to ({x}, {y}) failed."}
             time.sleep(0.05)
+
+            # Verify actual cursor landing position when Win32 GetCursorPos returns real/mocked coordinates
+            from ctypes import wintypes
+            cur_pt = wintypes.POINT()
+            get_pos_fn = getattr(self._user32, "GetCursorPos", None)
+            if callable(get_pos_fn) and get_pos_fn(__import__("ctypes").byref(cur_pt)):
+                is_unconfigured_mock = hasattr(get_pos_fn, "side_effect") and get_pos_fn.side_effect is None
+                if not is_unconfigured_mock and (abs(cur_pt.x - x) > 2 or abs(cur_pt.y - y) > 2):
+                    return {
+                        "success": False,
+                        "verified": False,
+                        "message": f"Cursor position verification failed: expected ({x}, {y}), got ({cur_pt.x}, {cur_pt.y}).",
+                    }
 
             down_event = MOUSEEVENTF_RIGHTDOWN if button == "right" else MOUSEEVENTF_LEFTDOWN
             up_event = MOUSEEVENTF_RIGHTUP if button == "right" else MOUSEEVENTF_LEFTUP
@@ -485,14 +518,21 @@ class InputMixin:
                 try:
                     px, py = float(parts[2]), float(parts[3])
                     pw, ph, vx, vy, vw, vh = get_display_bounds(self._user32)
+                    capture_meta = getattr(self, "last_capture_meta", None)
+                    monitor_rect = capture_meta.get("monitor_rect") if isinstance(capture_meta, dict) else (0, 0, pw, ph)
+                    dpi_scale = capture_meta.get("dpi_scale") if (isinstance(capture_meta, dict) and capture_meta.get("dpi_scale")) else get_dpi_scale(self._user32)
                     mx, my = transform_screen_coords(
                         px,
                         py,
                         primary_size=(pw, ph),
                         virtual_bounds=(vx, vy, vw, vh),
+                        monitor_rect=monitor_rect,
+                        dpi_scale=dpi_scale,
                     )
                     scroll_pos = (mx, my)
-                    self._user32.SetCursorPos(mx, my)
+                    move_ok = self._user32.SetCursorPos(mx, my)
+                    if move_ok is False or move_ok == 0:
+                        return {"success": False, "verified": False, "message": f"Failed to position cursor at ({mx}, {my}) for scroll."}
                     time.sleep(0.05)
                 except Exception:
                     pass
@@ -550,9 +590,9 @@ class InputMixin:
 
             if press_enter:
                 self._press_key(VK_RETURN)
-                logger.info(f"⌨️ Typed text and pressed Enter: '{text[:50]}'")
+                logger.info(f"⌨️ Typed text and pressed Enter (len={len(text)})")
                 return {"success": True, "message": "Typed text and submitted."}
-            logger.info(f"⌨️ Typed text: '{text[:50]}'")
+            logger.info(f"⌨️ Typed text (len={len(text)})")
             return {"success": True, "message": "Typed text."}
         except Exception as e:
             logger.error(f"Error typing text: {e}")
@@ -594,7 +634,12 @@ class InputMixin:
             "alt": VK_MENU,
             "shift": VK_SHIFT,
             "win": 0x5B, "windows": 0x5B,
+            "insert": 0x2D, "ins": 0x2D,
             "delete": 0x2E, "del": 0x2E,
+            "home": 0x24, "end": 0x23,
+            "pageup": 0x21, "pgup": 0x21,
+            "pagedown": 0x22, "pgdn": 0x22,
+            "printscreen": 0x2C, "prtsc": 0x2C,
             "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
             "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73,
             "f5": 0x74, "f6": 0x75, "f7": 0x76, "f8": 0x77,

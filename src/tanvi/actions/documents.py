@@ -5,6 +5,7 @@ Protected against overwriting core project/system files.
 
 import io
 import os
+import zipfile
 from tanvi.actions.registry import action
 from tanvi.actions.common import logger
 from tanvi.actions.write_paths import (
@@ -57,6 +58,14 @@ class DocumentsMixin:
         else:
             with open(filepath, "wb") as f:
                 f.write(data)
+        if not os.path.isfile(filepath) or os.path.getsize(filepath) != len(data):
+            raise ValueError(f"Written Word document size mismatch for '{os.path.basename(filepath)}'.")
+        try:
+            with zipfile.ZipFile(filepath, "r") as zf:
+                if "word/document.xml" not in zf.namelist():
+                    raise ValueError("Generated Word document is missing word/document.xml.")
+        except zipfile.BadZipFile as bz:
+            raise ValueError(f"Generated Word document failed archive validation: {bz}")
         return filepath
 
     def _plan_word_report(self, param: str):

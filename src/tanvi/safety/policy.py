@@ -8,7 +8,7 @@ except the path anchor.
 
 import os
 import re
-from typing import Any, Tuple
+from typing import Any, Dict, Tuple
 
 from tanvi.paths import PROJECT_ROOT
 
@@ -70,7 +70,7 @@ DANGEROUS_HOTKEYS = {
     "control+return", "win+x", "windows+x", "ctrl+shift+esc", "control+shift+esc",
 }
 
-WINDOW_CLOSE_HOTKEYS = {"alt+f4", "ctrl+w", "ctrl+f4"}
+WINDOW_CLOSE_HOTKEYS = {"alt+f4", "ctrl+w", "ctrl+f4", "ctrl+q"}
 PASTE_HOTKEYS = {"ctrl+v", "shift+insert", "ctrl+shift+v"}
 
 TERMINAL_PROCESS_NAMES = {
@@ -114,10 +114,34 @@ _SENSITIVE_CONTROL_RE = re.compile(
 
 
 def normalize_hotkey(keys: str) -> str:
-    """Normalizes hotkey combo strings cleanly (aliases + whitespace)."""
-    alias = {"windows": "win", "control": "ctrl", "return": "enter", "escape": "esc"}
+    """Normalizes hotkey combo strings cleanly (aliases + deterministic modifier order)."""
+    alias = {
+        "windows": "win",
+        "lwin": "win",
+        "rwin": "win",
+        "control": "ctrl",
+        "return": "enter",
+        "escape": "esc",
+        "ins": "insert",
+        "del": "delete",
+        "bksp": "backspace",
+        "pgup": "pageup",
+        "pgdn": "pagedown",
+    }
+    mod_order = {"ctrl": 0, "alt": 1, "shift": 2, "win": 3}
     parts = [alias.get(p.strip().lower(), p.strip().lower()) for p in (keys or "").split("+") if p.strip()]
-    return "+".join(parts)
+    mods = []
+    seen_mods = set()
+    keys_rest = []
+    for p in parts:
+        if p in mod_order:
+            if p not in seen_mods:
+                seen_mods.add(p)
+                mods.append(p)
+        else:
+            keys_rest.append(p)
+    mods.sort(key=lambda m: mod_order[m])
+    return "+".join(mods + keys_rest)
 
 
 def is_terminal_window(title: str = "", process: str = "") -> bool:
@@ -148,22 +172,48 @@ def is_sensitive_ui_control(name: str = "", automation_id: str = "", is_password
     return bool(combined and _SENSITIVE_CONTROL_RE.search(combined))
 
 
-def resolve_foreground_context(hands: Any) -> Tuple[str, str]:
-    """Safely extracts (active_window_title, active_process) from hands without trusting MagicMocks."""
-    get_win = getattr(hands, "get_active_window", None)
-    if not callable(get_win):
-        return "", ""
+def resolve_foreground_identity(hands: Any) -> Dict[str, Any]:
+    """
+    Safely inspects foreground window identity ({hwnd, pid, title, process, uncertain})
+    using the lightweight foreground probe without unnecessary window enumeration or handle leaks.
+    """
+    empty = {"hwnd": None, "pid": None, "title": "", "process": "", "uncertain": False}
+    hands_dict = getattr(hands, "__dict__", None)
+    prefer_active_override = isinstance(hands_dict, dict) and "get_active_window" in hands_dict
+    probe = None if prefer_active_override else getattr(hands, "get_foreground_window_info", None)
     try:
-        info = get_win()
+        info = probe() if callable(probe) else None
     except Exception:
-        return "", ""
+        return {**empty, "uncertain": True}
     if not isinstance(info, dict):
-        return "", ""
+        alt = getattr(hands, "get_active_window", None)
+        if not callable(alt):
+            return empty
+        try:
+            info = alt()
+        except Exception:
+            return {**empty, "uncertain": True}
+    if not isinstance(info, dict):
+        return empty
+    if info.get("success") is False:
+        return {**empty, "uncertain": True}
+
     raw_title = info.get("active_title")
     raw_proc = info.get("active_process")
+    raw_hwnd = info.get("active_hwnd")
+    raw_pid = info.get("active_pid")
     title = raw_title if isinstance(raw_title, str) else ""
     proc = raw_proc if isinstance(raw_proc, str) else ""
-    return title, proc
+    hwnd = raw_hwnd if (isinstance(raw_hwnd, int) and not isinstance(raw_hwnd, bool) and raw_hwnd > 0) else None
+    pid = raw_pid if (isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0) else None
+    uncertain = bool(info.get("uncertain")) or (not title and not proc and hwnd is None)
+    return {"hwnd": hwnd, "pid": pid, "title": title, "process": proc, "uncertain": uncertain}
+
+
+def resolve_foreground_context(hands: Any) -> Tuple[str, str]:
+    """Safely extracts (active_window_title, active_process) from hands without trusting MagicMocks."""
+    ident = resolve_foreground_identity(hands)
+    return ident["title"], ident["process"]
 
 
 def is_protected_path(candidate_path: str) -> bool:

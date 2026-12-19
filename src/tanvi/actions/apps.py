@@ -36,8 +36,50 @@ class AppsMixin:
             return False, f"exited immediately with status {rc}"
         return True, ""
 
+    def _is_app_detectable(self, app_name: str, candidates: list = None, proc=None) -> bool:
+        """Verifies whether a launched app is active via PID, running process name, or UIA window."""
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int) and pid > 0:
+            try:
+                if psutil.pid_exists(pid):
+                    rc = proc.poll() if callable(getattr(proc, "poll", None)) else None
+                    if rc is None:
+                        return True
+            except Exception:
+                pass
+        if self.uia and self.uia.is_available():
+            try:
+                if self.uia.find_window_handle(app_name):
+                    return True
+            except Exception:
+                pass
+        exact_exes = set()
+        clean = (app_name or "").strip().lower().replace(".exe", "")
+        if clean:
+            exact_exes.add(f"{clean}.exe")
+        for cand in (candidates or []):
+            base = os.path.basename((cand or "").strip().lower())
+            if base and not base.endswith(":"):
+                exact_exes.add(base if base.endswith(".exe") else f"{base}.exe")
+        for p in psutil.process_iter(["name"]):
+            try:
+                pname = (p.info.get("name") or "").lower()
+                if pname and pname in exact_exes:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _close_desktop_handle(self, h_desk) -> None:
+        if h_desk and callable(getattr(self._user32, "CloseDesktop", None)):
+            try:
+                self._user32.CloseDesktop(h_desk)
+            except Exception:
+                pass
+
     def _bring_window_to_foreground(self, title_substring: str) -> int:
         """Restores a minimized desktop window matching title_substring and brings it to focus."""
+        h_desk = None
         try:
             h_desk = self._user32.OpenInputDesktop(0, False, 0x01FF) or self._user32.OpenInputDesktop(0, False, 0x10000000)
             if h_desk:
@@ -55,7 +97,47 @@ class AppsMixin:
                 return hwnd
         except Exception as e:
             logger.debug(f"Could not bring '{title_substring}' to foreground: {e}")
+        finally:
+            self._close_desktop_handle(h_desk)
         return 0
+
+    def get_foreground_window_info(self) -> dict:
+        """Lightweight foreground identity probe (no OpenInputDesktop allocation or window enumeration)."""
+        try:
+            fg_hwnd = self._user32.GetForegroundWindow()
+            if not isinstance(fg_hwnd, int) or isinstance(fg_hwnd, bool) or fg_hwnd <= 0:
+                return {
+                    "success": True,
+                    "active_hwnd": 0,
+                    "active_title": "",
+                    "active_pid": None,
+                    "active_process": "",
+                    "uncertain": True,
+                }
+            length = self._user32.GetWindowTextLengthW(fg_hwnd)
+            buff = ctypes.create_unicode_buffer((length if isinstance(length, int) and length > 0 else 0) + 1)
+            if isinstance(length, int) and length > 0:
+                self._user32.GetWindowTextW(fg_hwnd, buff, length + 1)
+            fg_title = buff.value
+            fg_pid = None
+            fg_process = ""
+            try:
+                _, pid = win32process.GetWindowThreadProcessId(fg_hwnd)
+                if pid:
+                    fg_pid = int(pid)
+                    fg_process = psutil.Process(pid).name()
+            except Exception:
+                fg_process = ""
+            return {
+                "success": True,
+                "active_hwnd": fg_hwnd,
+                "active_title": fg_title,
+                "active_pid": fg_pid,
+                "active_process": fg_process,
+                "uncertain": (not fg_title and not fg_process),
+            }
+        except Exception as e:
+            return {"success": False, "active_hwnd": 0, "active_title": "", "active_pid": None, "active_process": "", "uncertain": True, "message": str(e)}
 
     @action(
         name="get_active_window",
@@ -67,25 +149,15 @@ class AppsMixin:
         param_required=False,
     )
     def get_active_window(self, param: str = "") -> dict:
-        """Returns the current foreground window title and list of visible open windows."""
+        """Returns the current foreground window identity and visible open window titles."""
         try:
-            h_desk = self._user32.OpenInputDesktop(0, False, 0x01FF) or self._user32.OpenInputDesktop(0, False, 0x10000000)
-            if h_desk:
-                self._user32.SetThreadDesktop(h_desk)
-            fg_hwnd = self._user32.GetForegroundWindow()
-            length = self._user32.GetWindowTextLengthW(fg_hwnd) if fg_hwnd else 0
-            buff = ctypes.create_unicode_buffer(length + 1)
-            if fg_hwnd and length > 0:
-                self._user32.GetWindowTextW(fg_hwnd, buff, length + 1)
-            fg_title = buff.value
-            fg_process = ""
-            if fg_hwnd:
-                try:
-                    _, pid = win32process.GetWindowThreadProcessId(fg_hwnd)
-                    if pid:
-                        fg_process = psutil.Process(pid).name()
-                except Exception:
-                    fg_process = ""
+            fg_info = self.get_foreground_window_info()
+            if not fg_info.get("success"):
+                return {"success": False, "message": f"Could not inspect active window: {fg_info.get('message', 'unknown')}"}
+            fg_hwnd = fg_info["active_hwnd"]
+            fg_title = fg_info["active_title"]
+            fg_process = fg_info["active_process"]
+            fg_pid = fg_info.get("active_pid")
 
             open_titles = []
             if self.uia and self.uia.is_available():
@@ -95,6 +167,7 @@ class AppsMixin:
             return {
                 "success": True,
                 "active_hwnd": fg_hwnd,
+                "active_pid": fg_pid,
                 "active_title": fg_title,
                 "active_process": fg_process,
                 "open_windows": open_titles,
@@ -175,8 +248,9 @@ class AppsMixin:
             try:
                 if candidate.endswith(":") and not cmd_args:
                     os.startfile(candidate)
-                    logger.info(f"🚀 Launched '{app_name}' via URI protocol: {candidate}")
-                    return {"success": True, "message": f"Opened {app_name}."}
+                    ready = self._is_app_detectable(app_name, candidates)
+                    logger.info(f"🚀 Launched '{app_name}' via URI protocol: {candidate} (verified={ready})")
+                    return {"success": True, "verified": ready, "message": f"Opened {app_name}." if ready else f"Dispatched {app_name} (readiness unverified)."}
 
                 exe_path = shutil.which(candidate) if not os.path.isabs(candidate) else candidate
                 if exe_path and os.path.exists(exe_path):
@@ -188,15 +262,21 @@ class AppsMixin:
                     alive_ok, err_detail = self._verify_spawned_process(proc)
                     if not alive_ok:
                         return {"success": False, "verified": False, "message": f"Failed to open {app_name}: {err_detail}."}
+                    ready = self._is_app_detectable(app_name, candidates, proc=proc)
                     arg_str = f" with {arg_val}" if arg_val else ""
-                    logger.info(f"🚀 Launched '{app_name}'{arg_str} → {exe_path}")
-                    return {"success": True, "verified": True, "message": f"Opened {app_name}{arg_str}."}
+                    logger.info(f"🚀 Launched '{app_name}'{arg_str} → {exe_path} (verified={ready})")
+                    return {
+                        "success": True,
+                        "verified": ready,
+                        "message": f"Opened {app_name}{arg_str}." if ready else f"Dispatched {app_name}{arg_str} (readiness unverified).",
+                    }
 
                 if not cmd_args:
                     try:
                         os.startfile(candidate)
-                        logger.info(f"🚀 Launched '{app_name}' via os.startfile: {candidate}")
-                        return {"success": True, "message": f"Opened {app_name}."}
+                        ready = self._is_app_detectable(app_name, candidates)
+                        logger.info(f"🚀 Launched '{app_name}' via os.startfile: {candidate} (verified={ready})")
+                        return {"success": True, "verified": ready, "message": f"Opened {app_name}." if ready else f"Dispatched {app_name} (readiness unverified)."}
                     except OSError:
                         continue
             except Exception as e:
@@ -220,8 +300,9 @@ class AppsMixin:
                                     alive_ok, err_detail = self._verify_spawned_process(proc)
                                     if not alive_ok:
                                         return {"success": False, "verified": False, "message": f"Failed to open {app_name}: {err_detail}."}
-                                    logger.info(f"🚀 Launched '{app_name}' from LocalAppData: {exe_path}")
-                                    return {"success": True, "verified": True, "message": f"Opened {app_name}."}
+                                    ready = self._is_app_detectable(app_name, [exe_path], proc=proc)
+                                    logger.info(f"🚀 Launched '{app_name}' from LocalAppData: {exe_path} (verified={ready})")
+                                    return {"success": True, "verified": ready, "message": f"Opened {app_name}." if ready else f"Dispatched {app_name} (readiness unverified)."}
                                 except Exception as e:
                                     logger.debug(f"Failed to launch from LocalAppData: {e}")
 
@@ -238,8 +319,9 @@ class AppsMixin:
                         lnk_path = os.path.join(root, f)
                         try:
                             os.startfile(lnk_path)
-                            logger.info(f"🚀 Launched '{app_name}' via Start Menu shortcut: {lnk_path}")
-                            return {"success": True, "message": f"Opened {app_name}."}
+                            ready = self._is_app_detectable(app_name, candidates)
+                            logger.info(f"🚀 Launched '{app_name}' via Start Menu shortcut: {lnk_path} (verified={ready})")
+                            return {"success": True, "verified": ready, "message": f"Opened {app_name}." if ready else f"Dispatched {app_name} (readiness unverified)."}
                         except Exception as e:
                             logger.debug(f"Failed to launch shortcut: {e}")
 
@@ -275,13 +357,25 @@ class AppsMixin:
         if not clean_name or clean_name in ("window", "this", "active", "current", "this window"):
             logger.info("🖥️ Closing active window via Alt+F4")
             fg = self._user32.GetForegroundWindow()
-            before_hwnd = fg if isinstance(fg, int) and fg > 0 else None
+            before_hwnd = fg if isinstance(fg, int) and not isinstance(fg, bool) and fg > 0 else None
             res = self.press_hotkey("alt+f4")
             if res.get("success") and before_hwnd is not None:
-                time.sleep(0.15)
+                for _ in range(5):
+                    still_exists = self._user32.IsWindow(before_hwnd)
+                    if isinstance(still_exists, (bool, int)) and not still_exists:
+                        res["verified"] = True
+                        return res
+                    time.sleep(0.05)
                 still_exists = self._user32.IsWindow(before_hwnd)
                 cur_fg = self._user32.GetForegroundWindow()
-                if isinstance(still_exists, (bool, int)) and still_exists and cur_fg == before_hwnd:
+                if isinstance(still_exists, (bool, int)) and still_exists:
+                    if cur_fg != before_hwnd:
+                        return {
+                            "success": False,
+                            "verified": False,
+                            "pending_dialog": True,
+                            "message": "Sent Alt+F4; a confirmation/save dialog appeared and the target window is still open.",
+                        }
                     return {
                         "success": False,
                         "verified": False,
@@ -297,6 +391,7 @@ class AppsMixin:
             "chrome": ["chrome.exe"],
             "edge": ["msedge.exe"],
             "notepad": ["notepad.exe"],
+            "notepad++": ["notepad++.exe"],
             "calc": ["calculatorapp.exe", "calc.exe"],
             "calculator": ["calculatorapp.exe", "calc.exe"],
             "vscode": ["code.exe"],
@@ -304,25 +399,38 @@ class AppsMixin:
             "spotify": ["spotify.exe"],
             "terminal": ["windowsterminal.exe", "wt.exe"],
         }
-        target_names = proc_aliases.get(clean_name, [clean_name, f"{clean_name}.exe"])
+        exact_targets = set()
+        if clean_name in proc_aliases:
+            exact_targets.update(t.lower() for t in proc_aliases[clean_name])
+        else:
+            raw_base = os.path.basename((app_name or "").strip().lower())
+            if raw_base:
+                exact_targets.add(raw_base if raw_base.endswith(".exe") else f"{raw_base}.exe")
 
-        killed_procs = []
-        for proc in psutil.process_iter(["name"]):
+        matched_procs = []
+        matched_names = []
+        for proc in psutil.process_iter(["pid", "name"]):
             try:
-                p_name = proc.info["name"].lower() if proc.info["name"] else ""
-                if any(t in p_name for t in target_names):
-                    proc.terminate()
-                    killed_procs.append(proc)
+                p_name = (proc.info.get("name") or "").lower()
+                if p_name and p_name in exact_targets:
+                    matched_procs.append(proc)
+                    matched_names.append(p_name)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
 
-        if killed_procs:
-            psutil.wait_procs(killed_procs, timeout=0.6)
-            still_alive = []
-            for proc in psutil.process_iter(["name"]):
+        if matched_procs:
+            # Prefer graceful termination first; force-kill only stubborn remaining exact targets if requested
+            for proc in matched_procs:
                 try:
-                    p_name = proc.info["name"].lower() if proc.info["name"] else ""
-                    if any(t in p_name for t in target_names):
+                    proc.terminate()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+            psutil.wait_procs(matched_procs, timeout=0.6)
+            still_alive = []
+            for proc in psutil.process_iter(["pid", "name"]):
+                try:
+                    p_name = (proc.info.get("name") or "").lower()
+                    if p_name and p_name in exact_targets:
                         still_alive.append(p_name)
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     continue
@@ -330,17 +438,18 @@ class AppsMixin:
                 return {
                     "success": False,
                     "verified": False,
-                    "message": f"'{app_name}' is still running ({len(still_alive)} process(es) did not close).",
+                    "message": f"'{app_name}' is still running ({len(still_alive)} exact process(es) did not close).",
                 }
-            logger.info(f"🛑 Closed {len(killed_procs)} process(es) for '{app_name}'.")
-            return {"success": True, "verified": True, "message": f"Closed {app_name}."}
-        try:
-            res = subprocess.run(["taskkill", "/F", "/IM", f"{clean_name}.exe"], capture_output=True)
-            if res.returncode == 0:
-                return {"success": True, "verified": True, "message": f"Closed {app_name}."}
-        except Exception:
-            pass
-        return {"success": False, "message": f"Could not find running process for '{app_name}'."}
+            closed_pids = [getattr(p, "pid", None) for p in matched_procs if getattr(p, "pid", None) is not None]
+            logger.info(f"🛑 Closed {len(matched_procs)} exact process(es) for '{app_name}': {sorted(set(matched_names))}")
+            return {
+                "success": True,
+                "verified": True,
+                "closed_processes": sorted(set(matched_names)),
+                "closed_pids": closed_pids,
+                "message": f"Closed {app_name}.",
+            }
+        return {"success": False, "message": f"Could not find running exact process for '{app_name}'."}
 
     @action(
         name="play_youtube",

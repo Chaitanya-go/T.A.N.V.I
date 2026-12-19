@@ -181,6 +181,10 @@ def handle_reply(
                 has_typed=perm_has_typed,
                 is_messaging_turn=perm_is_messaging,
                 confirmed=True,
+                active_window_title=approval.active_window_title,
+                active_process=approval.active_process,
+                active_hwnd=approval.expected_hwnd,
+                active_pid=approval.expected_pid,
             )
             res = execute_approved_through_gate(
                 send_call, approval, send_ctx, taken_gen,
@@ -308,6 +312,10 @@ def handle_reply(
             has_typed=perm_has_typed,
             is_messaging_turn=perm_is_messaging,
             confirmed=True,
+            active_window_title=approval.active_window_title,
+            active_process=approval.active_process,
+            active_hwnd=approval.expected_hwnd,
+            active_pid=approval.expected_pid,
         )
         res = execute_approved_through_gate(
             approved_call, active_approval, exec_ctx, taken_gen,

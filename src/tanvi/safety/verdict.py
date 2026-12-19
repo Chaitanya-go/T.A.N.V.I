@@ -4,6 +4,7 @@ src/tanvi/safety/verdict.py — Typed decision, turn context, and rule-tagged Ve
 
 from dataclasses import dataclass
 from enum import Enum
+from typing import Optional
 
 from tanvi.actions.call import ActionCall
 
@@ -25,6 +26,9 @@ class TurnContext:
     confirmed: bool = False
     active_window_title: str = ""
     active_process: str = ""
+    active_hwnd: Optional[int] = None
+    active_pid: Optional[int] = None
+    foreground_uncertain: bool = False
 
 
 @dataclass(frozen=True)

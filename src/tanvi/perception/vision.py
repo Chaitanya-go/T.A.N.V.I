@@ -10,6 +10,7 @@ class ScreenVision:
     def __init__(self, max_dimension: int = 1600, jpeg_quality: int = 80):
         self.max_dimension = max_dimension
         self.jpeg_quality = jpeg_quality
+        self.last_capture_meta = None
         
         # Explicit visual-screen intent only (never trigger desktop screenshot capture on bare words like 'call'/'select'/'tap'/'scroll'/'click')
         self.visual_patterns = [
@@ -42,12 +43,33 @@ class ScreenVision:
         """
         try:
             logger.info("📸 Capturing desktop screenshot...")
-            
-            # Ensure thread desktop handle has access to interactive desktop on Windows
+
             user32 = ctypes.windll.user32
             h_desk = user32.OpenInputDesktop(0, False, 0x10000000)
             if h_desk:
-                user32.SetThreadDesktop(h_desk)
+                try:
+                    user32.SetThreadDesktop(h_desk)
+                finally:
+                    if callable(getattr(user32, "CloseDesktop", None)):
+                        try:
+                            user32.CloseDesktop(h_desk)
+                        except Exception:
+                            pass
+
+            try:
+                pw = int(user32.GetSystemMetrics(0) or 1920)
+                ph = int(user32.GetSystemMetrics(1) or 1080)
+            except Exception:
+                pw, ph = 1920, 1080
+            monitor_rect = (0, 0, pw, ph)
+            dpi_scale = 1.0
+            try:
+                if callable(getattr(user32, "GetDpiForSystem", None)):
+                    dpi = user32.GetDpiForSystem()
+                    if isinstance(dpi, int) and dpi >= 96:
+                        dpi_scale = dpi / 96.0
+            except Exception:
+                dpi_scale = 1.0
 
             # Capture desktop image with mss fallback
             img = None
@@ -59,11 +81,18 @@ class ScreenVision:
                     import mss
                     with mss.MSS() as sct:
                         mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                        monitor_rect = (int(mon["left"]), int(mon["top"]), int(mon["left"] + mon["width"]), int(mon["top"] + mon["height"]))
                         shot = sct.grab(mon)
                         img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
                 except Exception as mss_err:
                     logger.error(f"Both ImageGrab and mss failed: {mss_err}")
                     return None
+
+            self.last_capture_meta = {
+                "monitor_rect": monitor_rect,
+                "dpi_scale": dpi_scale,
+                "image_size": img.size,
+            }
             
             # Downscale proportionally if larger than max_dimension
             w, h = img.size

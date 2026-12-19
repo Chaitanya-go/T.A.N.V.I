@@ -658,6 +658,9 @@ class TanviOrchestrator:
                 hud.set_state("vision", "Capturing screen")
             logger.info("👁️ Screen vision triggered: capturing desktop screenshot...")
             active_image = self.vision.capture_screen()
+            cap_meta = getattr(self.vision, "last_capture_meta", None)
+            if isinstance(cap_meta, dict) and getattr(self, "hands", None) is not None:
+                self.hands.last_capture_meta = cap_meta
 
         tainted = initial_tainted or (active_image is not None)
         external_tainted = bool(initial_external_tainted)
@@ -833,6 +836,9 @@ class TanviOrchestrator:
                 if on_before_blocking_tool:
                     on_before_blocking_tool("Let me take a look at your screen.")
                 captured_screen = self.vision.capture_screen()
+                cap_meta = getattr(self.vision, "last_capture_meta", None)
+                if isinstance(cap_meta, dict) and getattr(self, "hands", None) is not None:
+                    self.hands.last_capture_meta = cap_meta
                 tainted = True
                 turn_had_observation = True
                 screen_obs = (

@@ -32,6 +32,7 @@ from tanvi.safety.policy import (
     looks_like_shell_launch,
     normalize_hotkey,
     resolve_foreground_context,
+    resolve_foreground_identity,
 )
 from tanvi.safety.verdict import Decision, TurnContext, Verdict
 from tanvi.utils.logger import get_logger
@@ -154,21 +155,37 @@ class ActionGate:
                 call,
             )
 
-        # 3. Resolve cached @eN UIA references BEFORE risk evaluation
+        # 3. Resolve cached @eN UIA references & explicit UI window targets BEFORE risk evaluation
         resolved_ui_target = ""
-        if canonical in ("uia_click", "uia_type"):
+        explicit_ui_window = ""
+        ui_target_part = ""
+        if canonical in ("uia_click", "uia_type", "click", "grounded_click"):
             parts = [p.strip() for p in param.split("|")]
-            if canonical == "uia_click":
-                target_token = parts[1] if len(parts) >= 2 else parts[0]
+            if canonical == "uia_type":
+                ui_target_part = parts[1] if len(parts) >= 3 else parts[0]
+                explicit_ui_window = parts[0] if len(parts) >= 3 else ""
             else:
-                target_token = parts[1] if len(parts) >= 3 else parts[0]
-            if _REF_ID_RE.match(target_token) and uia is not None and uia.is_available():
-                ref_ctrl = uia.get_control_by_ref(target_token)
+                ui_target_part = parts[-1]
+                explicit_ui_window = parts[0] if len(parts) >= 2 else ""
+
+            ref_lookup_needed = _REF_ID_RE.match(ui_target_part) and (
+                canonical in ("uia_click", "uia_type") or (canonical == "click" and len(parts) == 1) or (canonical == "click" and _REF_ID_RE.match(ui_target_part))
+            )
+            if ref_lookup_needed and uia is not None and uia.is_available():
+                win_arg = explicit_ui_window or context.active_hwnd or (context.active_window_title or None)
+                try:
+                    sig_p = inspect.signature(uia.get_control_by_ref).parameters
+                    if "window_identifier" in sig_p and win_arg is not None:
+                        ref_ctrl = uia.get_control_by_ref(ui_target_part, window_identifier=win_arg)
+                    else:
+                        ref_ctrl = uia.get_control_by_ref(ui_target_part)
+                except Exception:
+                    ref_ctrl = uia.get_control_by_ref(ui_target_part)
                 if not isinstance(ref_ctrl, dict):
                     return self._verdict(
                         Decision.DENY,
                         "high",
-                        f"UI element reference '{target_token}' is stale or missing.",
+                        f"UI element reference '{ui_target_part}' is stale, mismatched, or missing.",
                         "uia.stale_ref",
                         call,
                         dry_run_block=self.dry_run,
@@ -177,7 +194,7 @@ class ActionGate:
                     return self._verdict(
                         Decision.DENY,
                         "high",
-                        f"UI element reference '{target_token}' is disabled.",
+                        f"UI element reference '{ui_target_part}' is disabled.",
                         "uia.disabled_control",
                         call,
                         dry_run_block=self.dry_run,
@@ -188,12 +205,14 @@ class ActionGate:
                     return self._verdict(
                         Decision.DENY,
                         "high",
-                        f"UI element reference '{target_token}' points to a sensitive/password control.",
+                        f"UI element reference '{ui_target_part}' points to a sensitive/password control.",
                         "uia.sensitive_control",
                         call,
                         dry_run_block=self.dry_run,
                     )
                 resolved_ui_target = ctrl_name
+                if not explicit_ui_window and isinstance(ref_ctrl.get("window_title"), str):
+                    explicit_ui_window = ref_ctrl["window_title"]
 
         # 4. Determine the highest-priority triggering safety rule (preserving rule_id in dry-run)
         risk = spec.risk
@@ -230,11 +249,11 @@ class ActionGate:
             triggered_rule is None
             and not confirmed
             and canonical == "hotkey"
-            and is_messaging_window(fg_title, fg_proc)
+            and (is_messaging_window(fg_title, fg_proc) or is_messaging_window(explicit_ui_window, explicit_ui_window))
             and norm_hotkey in ({"enter", "ctrl+enter", "shift+enter", "alt+enter"} | PASTE_HOTKEYS)
         ):
             triggered_rule = "foreground.messaging_shortcut"
-            triggered_reason = f"Shortcut '{norm_hotkey}' inside active messaging window requires confirmation."
+            triggered_reason = f"Shortcut '{norm_hotkey}' inside messaging window requires confirmation."
             triggered_risk = "high"
 
         if triggered_rule is None and not confirmed and canonical in ("click", "uia_click", "grounded_click") and context.has_typed:
@@ -276,19 +295,34 @@ class ActionGate:
                 triggered_reason = f"Closing window/application '{close_target}' requires confirmation."
                 triggered_risk = "high"
 
-        # 4b2. Foreground-aware sensitive app & terminal input guards
-        if triggered_rule is None and not confirmed and is_sensitive_app_window(fg_title, fg_proc):
+        # 4b2. Foreground-aware sensitive app, terminal input & uncertain-foreground guards
+        if triggered_rule is None and not confirmed and (
+            is_sensitive_app_window(fg_title, fg_proc) or is_sensitive_app_window(explicit_ui_window, explicit_ui_window)
+        ):
             if canonical in ("type", "uia_type", "type_enter", "click", "uia_click", "grounded_click", "hotkey", "close_app", "open_app", "desktop"):
                 triggered_rule = "foreground.sensitive_app"
-                triggered_reason = f"Active window '{fg_title or fg_proc}' is a sensitive application; '{canonical}' requires confirmation."
+                triggered_reason = f"Target window '{explicit_ui_window or fg_title or fg_proc}' is a sensitive application; '{canonical}' requires confirmation."
                 triggered_risk = "high"
 
-        if triggered_rule is None and not confirmed and is_terminal_window(fg_title, fg_proc):
+        if triggered_rule is None and not confirmed and (
+            is_terminal_window(fg_title, fg_proc) or is_terminal_window(explicit_ui_window, explicit_ui_window)
+        ):
             terminal_hotkeys = {"enter", "ctrl+enter", "shift+enter", "alt+enter", "ctrl+c", "ctrl+d", "ctrl+z", "ctrl+l"} | PASTE_HOTKEYS
             if canonical in ("type", "uia_type", "type_enter") or (canonical == "hotkey" and norm_hotkey in terminal_hotkeys):
                 triggered_rule = "foreground.terminal_input"
-                triggered_reason = f"Sending input '{canonical}' into terminal window '{fg_title or fg_proc}' requires confirmation."
+                triggered_reason = f"Sending input '{canonical}' into terminal window '{explicit_ui_window or fg_title or fg_proc}' requires confirmation."
                 triggered_risk = "high"
+
+        if (
+            triggered_rule is None
+            and not confirmed
+            and context.foreground_uncertain
+            and not explicit_ui_window
+            and canonical in ("type", "uia_type", "type_enter", "click", "uia_click", "grounded_click", "hotkey", "close_app", "desktop")
+        ):
+            triggered_rule = "foreground.uncertain"
+            triggered_reason = f"Foreground window identity could not be verified before '{canonical}'; confirmation required."
+            triggered_risk = "high"
 
         # 4c. High-risk / sensitive UI click/type targets (literal text or resolved @eN control name)
         if triggered_rule is None and not confirmed and canonical in ("click", "uia_click", "grounded_click", "uia_type"):
@@ -438,11 +472,16 @@ class ActionGate:
 
         if approval is None:
             base_ctx = ctx if ctx is not None else TurnContext(confirmed=False)
-            fg_title, fg_proc = (
-                (base_ctx.active_window_title, base_ctx.active_process)
-                if (base_ctx.active_window_title or base_ctx.active_process)
-                else resolve_foreground_context(target_hands)
-            )
+            if base_ctx.active_window_title or base_ctx.active_process or base_ctx.active_hwnd is not None or base_ctx.foreground_uncertain:
+                fg_ident = {
+                    "hwnd": base_ctx.active_hwnd,
+                    "pid": base_ctx.active_pid,
+                    "title": base_ctx.active_window_title,
+                    "process": base_ctx.active_process,
+                    "uncertain": base_ctx.foreground_uncertain,
+                }
+            else:
+                fg_ident = resolve_foreground_identity(target_hands)
             unconfirmed_ctx = TurnContext(
                 user_text=base_ctx.user_text,
                 tainted=base_ctx.tainted,
@@ -450,8 +489,11 @@ class ActionGate:
                 has_typed=base_ctx.has_typed,
                 is_messaging_turn=base_ctx.is_messaging_turn,
                 confirmed=False,
-                active_window_title=fg_title,
-                active_process=fg_proc,
+                active_window_title=fg_ident["title"],
+                active_process=fg_ident["process"],
+                active_hwnd=fg_ident["hwnd"],
+                active_pid=fg_ident["pid"],
+                foreground_uncertain=fg_ident["uncertain"],
             )
             verdict = self.check(call, unconfirmed_ctx, uia=uia)
             if not isinstance(verdict, Verdict) or verdict.call != call:
@@ -527,6 +569,34 @@ class ActionGate:
         if approval.expired(post_now):
             return {"success": False, "expired": True, "rule_id": "approval.expired", "message": "That approval expired before execution, so I cancelled it."}
 
+        def _foreground_matches() -> Optional[str]:
+            """Verifies foreground HWND, PID, and window title match the approved context."""
+            is_wa_confirm = (
+                approval.is_send_message
+                and isinstance(approval.raw_action_type, str)
+                and approval.raw_action_type.lower() == "whatsapp_draft"
+            )
+            if is_wa_confirm:
+                return None
+            if not (approval.bind_foreground or approval.expected_hwnd is not None or approval.expected_pid is not None):
+                return None
+            cur_fg = resolve_foreground_identity(target_hands)
+            if cur_fg["uncertain"] and approval.rule_id != "foreground.uncertain":
+                return "Foreground window identity became uncertain; cancelling approved action."
+            if approval.expected_hwnd is not None and cur_fg["hwnd"] != approval.expected_hwnd:
+                return "Active window changed after approval; cancelling action for safety."
+            if approval.expected_pid is not None and cur_fg["pid"] is not None and cur_fg["pid"] != approval.expected_pid:
+                return "Foreground application process changed after approval; cancelling action for safety."
+            if approval.expected_hwnd is None and approval.active_window_title and cur_fg["title"]:
+                if cur_fg["title"].lower() != approval.active_window_title.lower():
+                    return "Active window changed after approval; cancelling action for safety."
+            return None
+
+        fg_mismatch = _foreground_matches()
+        if fg_mismatch:
+            logger.warning(f"🛡️ ActionGate.execute cancelled due to foreground mismatch for action={call.name}, id={call.tool_call_id or 'none'}.")
+            return {"success": False, "denied": True, "rule_id": "fail_closed.foreground_changed", "message": fg_mismatch}
+
         # Single-use authorization issued after affirmative confirmation must be present & unconsumed
         if not isinstance(authorization, ExecutionAuthorization):
             logger.warning(f"🛡️ ActionGate.execute rejected un-authorized approval replay/bypass for action={call.name}.")
@@ -551,12 +621,19 @@ class ActionGate:
                 return False
             if self.dry_run:
                 return False
+            if _foreground_matches() is not None:
+                return False
             t_now = now_fn() if now_fn is not None else (time.monotonic() if now is None else now)
             if approval.expired(t_now) or t_now > authorization.expires_at:
                 return False
             if not auth_store.is_valid_generation(authorization.generation):
                 return False
             return True
+
+        fg_mismatch_final = _foreground_matches()
+        if fg_mismatch_final:
+            logger.warning(f"🛡️ ActionGate.execute pre-dispatch foreground check failed for action={call.name}.")
+            return {"success": False, "denied": True, "rule_id": "fail_closed.foreground_changed", "message": fg_mismatch_final}
 
         if (
             approval.is_send_message

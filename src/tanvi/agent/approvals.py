@@ -73,7 +73,11 @@ class PendingApproval:
     expected_recipient: str = ""
     expected_draft: str = ""
     expected_hwnd: Optional[int] = None
+    expected_pid: Optional[int] = None
     expected_control_name: str = ""
+    active_window_title: str = ""
+    active_process: str = ""
+    bind_foreground: bool = False
     has_typed: bool = False
     is_messaging_turn: bool = False
     external_tainted: bool = False
@@ -120,7 +124,11 @@ class PendingApproval:
             "expected_recipient": self.expected_recipient,
             "expected_draft": self.expected_draft,
             "expected_hwnd": self.expected_hwnd,
+            "expected_pid": self.expected_pid,
             "expected_control_name": self.expected_control_name,
+            "active_window_title": self.active_window_title,
+            "active_process": self.active_process,
+            "bind_foreground": self.bind_foreground,
             "has_typed": self.has_typed,
             "is_messaging_turn": self.is_messaging_turn,
             "overwrite_confirmed_path": os.path.abspath(self.overwrite_confirmed_path) if self.overwrite_confirmed_path else "",
@@ -175,6 +183,11 @@ class PendingApproval:
         external_tainted: bool = False,
         has_typed: bool = False,
         is_messaging_turn: bool = False,
+        expected_hwnd: Optional[int] = None,
+        expected_pid: Optional[int] = None,
+        active_window_title: str = "",
+        active_process: str = "",
+        bind_foreground: bool = False,
         overwrite_confirmed_path: Optional[str] = None,
         ttl_seconds: float = 45.0,
         created_at: Optional[float] = None,
@@ -210,6 +223,11 @@ class PendingApproval:
             created_at=time.monotonic() if created_at is None else float(created_at),
             ttl_seconds=float(ttl_seconds),
             kind="send_message" if is_send else "action",
+            expected_hwnd=expected_hwnd,
+            expected_pid=expected_pid,
+            active_window_title=active_window_title,
+            active_process=active_process,
+            bind_foreground=bool(bind_foreground),
             has_typed=bool(has_typed),
             is_messaging_turn=bool(is_messaging_turn),
             overwrite_confirmed_path=os.path.abspath(overwrite_confirmed_path) if overwrite_confirmed_path else None,
@@ -230,6 +248,11 @@ class PendingApproval:
         external_tainted: bool = False,
         has_typed: bool = False,
         is_messaging_turn: bool = False,
+        expected_hwnd: Optional[int] = None,
+        expected_pid: Optional[int] = None,
+        active_window_title: str = "",
+        active_process: str = "",
+        bind_foreground: bool = False,
         ttl_seconds: float = 45.0,
         created_at: Optional[float] = None,
     ) -> "PendingApproval":
@@ -264,8 +287,12 @@ class PendingApproval:
             kind="send_message" if is_send else "action",
             expected_recipient=str(result.get("expected_recipient") or ""),
             expected_draft=str(result.get("expected_draft") or ""),
-            expected_hwnd=result.get("expected_hwnd"),
+            expected_hwnd=result.get("expected_hwnd") if result.get("expected_hwnd") is not None else expected_hwnd,
+            expected_pid=result.get("expected_pid") if result.get("expected_pid") is not None else expected_pid,
             expected_control_name=str(result.get("expected_control_name") or ""),
+            active_window_title=active_window_title,
+            active_process=active_process,
+            bind_foreground=bool(bind_foreground),
             has_typed=bool(has_typed),
             is_messaging_turn=bool(is_messaging_turn),
             overwrite_confirmed_path=os.path.abspath(overwrite_raw) if overwrite_raw else None,
@@ -285,6 +312,11 @@ class PendingApproval:
         external_tainted: bool = False,
         has_typed: bool = False,
         is_messaging_turn: bool = False,
+        expected_hwnd: Optional[int] = None,
+        expected_pid: Optional[int] = None,
+        active_window_title: str = "",
+        active_process: str = "",
+        bind_foreground: bool = False,
         ttl_seconds: float = 45.0,
         now: Optional[float] = None,
     ) -> "PendingApproval":
@@ -328,8 +360,12 @@ class PendingApproval:
             kind="send_message" if is_send else "action",
             expected_recipient=str(perm_dict.get("expected_recipient") or ""),
             expected_draft=str(perm_dict.get("expected_draft") or ""),
-            expected_hwnd=perm_dict.get("expected_hwnd"),
+            expected_hwnd=perm_dict.get("expected_hwnd") if perm_dict.get("expected_hwnd") is not None else expected_hwnd,
+            expected_pid=perm_dict.get("expected_pid") if perm_dict.get("expected_pid") is not None else expected_pid,
             expected_control_name=str(perm_dict.get("expected_control_name") or ""),
+            active_window_title=active_window_title,
+            active_process=active_process,
+            bind_foreground=bool(bind_foreground),
             has_typed=bool(has_typed),
             is_messaging_turn=bool(is_messaging_turn),
             overwrite_confirmed_path=(
