@@ -394,9 +394,10 @@ class TextToSpeech:
             epoch = self._turn_epoch
 
         self._ensure_workers()
-        from tanvi.utils.logger import redact_sensitive_text
+        from tanvi.utils.logger import redact_sensitive_text, show_transcript
         for chunk in chunks:
             logger.info(f"Speaking: {redact_sensitive_text(chunk, 'speech')}")
+            show_transcript("TANVI", chunk)
             self.audio_queue.put((epoch, chunk))
 
     def wait_until_finished(self):

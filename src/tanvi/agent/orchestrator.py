@@ -42,7 +42,7 @@ from tanvi.safety.policy import normalize_hotkey
 from tanvi.safety.verdict import Decision, TurnContext, Verdict
 from tanvi.ui.hud import TanviHUD
 from tanvi.utils.config import load_config
-from tanvi.utils.logger import get_logger
+from tanvi.utils.logger import get_logger, show_transcript
 from tanvi.voice.hotkey import HotkeyDetector, PanicMonitor
 from tanvi.voice.stt import SpeechToText
 from tanvi.voice.tts import TextToSpeech
@@ -1043,6 +1043,7 @@ class TanviOrchestrator:
         audio = self.stt.record_push_to_talk(self.hotkey.is_pressed)
         self.hotkey.play_stop_chime()
         user_interruption = self.stt.transcribe(audio) if len(audio) > 0 else ""
+        show_transcript("You", user_interruption)
         self.tts.reset_turn_tracking()
         if not user_interruption.strip() or self._execute_pending_permission(user_interruption):
             return None
@@ -1080,6 +1081,7 @@ class TanviOrchestrator:
                     continue
 
                 logger.info(f"User turn received (len={len(user_text.strip())}).")
+                show_transcript("You", user_text)
                 self.tts.reset_turn_tracking()
 
                 def _emit_sentence(sent: str):

@@ -93,6 +93,10 @@ Copy-Item config/settings.example.yaml config/settings.yaml
 ```powershell
 python main.py
 ```
+The terminal shows the live conversation (`You: ...` / `TANVI: ...`). It is never written to `data/logs/tanvi.log`, which only stores redacted lengths.
+
+- Hide the terminal transcript (e.g. while screen sharing): `$env:TANVI_HIDE_TRANSCRIPT = "1"; python main.py`
+- Also write full conversation text into the log file for debugging: `$env:TANVI_DIAGNOSTIC_LOGGING = "1"; python main.py`
 
 ### 4. Run Tests
 Offline unit & security regression tests (also run in GitHub Actions on `windows-latest`):

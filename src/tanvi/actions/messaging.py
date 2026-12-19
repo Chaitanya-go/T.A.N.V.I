@@ -9,6 +9,7 @@ Hardened against:
 
 import re
 import subprocess
+import unicodedata
 import time
 from typing import Any, Callable, Optional
 import urllib.parse
@@ -22,10 +23,42 @@ from tanvi.safety.policy import resolve_foreground_identity
 _UNKNOWN_RECIPIENTS = {"unknown", "unknown recipient", "recipient", ""}
 
 
+def _clean_display_name(name: str) -> str:
+    """
+    Normalizes a WhatsApp chat/contact name for comparison and display: NFKC form, invisible
+    formatting characters removed (direction marks such as U+200E/U+202A, zero-width spaces),
+    the "~" WhatsApp shows for unsaved numbers dropped, and a trailing self-chat "(You)" removed.
+    """
+    text = unicodedata.normalize("NFKC", name or "")
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    text = " ".join(text.split())
+    text = text.lstrip("~").strip()
+    text = re.sub(r"\s*\(you\)\s*$", "", text, flags=re.IGNORECASE)
+    return text.strip()
+
+
 def _tokenize_name(name: str) -> list:
-    """Splits a Unicode name on whitespace/punctuation cleanly without stripping non-ASCII letters."""
-    cleaned = re.sub(r"\s*\(you\)\s*$", "", (name or "").casefold().strip())
-    return [t for t in re.split(r"[\s,.;:!?()\[\]{}<>/\\|\"'`—–-]+", cleaned) if t]
+    """Splits a Unicode name into comparable words, ignoring invisible marks and symbol-only bits (~, emoji)."""
+    cleaned = _clean_display_name(name).casefold()
+    tokens = re.split(r"[\s,.;:!?()\[\]{}<>/\\|\"'`—–-]+", cleaned)
+    return [t for t in tokens if t and any(ch.isalnum() for ch in t)]
+
+
+def _partial_name_match(spoken: str, detected: str) -> bool:
+    """
+    True when one name's words are all contained (as whole words) in the other, e.g. 'Chaitanya'
+    vs 'Chaitanya Joshi'. Used only to ASK the user to confirm, never to draft or send by itself.
+    """
+    s_tokens = _tokenize_name(spoken)
+    d_tokens = _tokenize_name(detected)
+    if not s_tokens or not d_tokens:
+        return False
+    if " ".join(d_tokens) in _UNKNOWN_RECIPIENTS or " ".join(s_tokens) in _UNKNOWN_RECIPIENTS:
+        return False
+    if not any(len(t) >= 2 for t in s_tokens):
+        return False
+    s_set, d_set = set(s_tokens), set(d_tokens)
+    return s_set <= d_set or d_set <= s_set
 
 
 def _recipients_match(expected: str, detected: str) -> bool:
@@ -459,20 +492,27 @@ class MessagingMixin:
             }
 
         if contact and not is_pronoun_or_current and not _recipients_match(contact, detected_recipient):
-            logger.warning("🛡️ WhatsApp recipient mismatch; cancelled without drafting.")
-            c_tokens = _tokenize_name(contact)
-            d_tokens = _tokenize_name(detected_recipient)
-            if c_tokens and d_tokens and len(d_tokens) > len(c_tokens) and d_tokens[:len(c_tokens)] == c_tokens:
+            shown_name = _clean_display_name(detected_recipient)
+            if _partial_name_match(contact, detected_recipient) and shown_name:
+                # Ask instead of failing: a "yes" re-runs the draft bound to this exact chat name
+                # (and the exact-name check runs again), anything else cancels. Nothing is typed now.
+                logger.info("🛡️ WhatsApp chat name only partially matches the request; asking the user to confirm.")
                 return {
                     "success": False,
-                    "message": (
-                        f"Safety check: You asked for '{contact}', and WhatsApp opened '{detected_recipient}'. "
-                        f"Did you mean '{detected_recipient}'? Cancelled without drafting."
-                    ),
+                    "requires_permission": True,
+                    "action_type": "whatsapp_draft",
+                    "target": shown_name,
+                    "param": f"{shown_name} | {message}",
+                    "rule_id": "whatsapp.confirm_partial_name",
+                    "message": f"WhatsApp opened '{shown_name}'. Did you mean {shown_name}? Shall I draft the message there?",
                 }
+            logger.warning("🛡️ WhatsApp recipient mismatch; cancelled without drafting.")
             return {
                 "success": False,
-                "message": f"Safety check: You asked for '{contact}', but WhatsApp reports '{detected_recipient or 'unknown recipient'}'. Cancelled without drafting.",
+                "message": (
+                    f"Safety check: You asked for '{contact}', but WhatsApp opened "
+                    f"'{shown_name or 'an unknown chat'}'. Cancelled without drafting."
+                ),
             }
 
         g = _guard()

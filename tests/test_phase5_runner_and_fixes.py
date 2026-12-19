@@ -1071,8 +1071,12 @@ def test_whatsapp_self_chat_you_suffix_allowed_and_partial_name_suggests():
         return_value=({"name": "Type a message to Alex Kumar", "center": (900, 820)}, "Alex Kumar", None)
     )
     res = hands.whatsapp_draft("Alex | Hi")
+    # A partial name now asks for confirmation (bound to the exact chat name) instead of failing outright
     assert res["success"] is False
-    assert "did you mean 'alex kumar'" in res["message"].lower()
+    assert res.get("requires_permission") is True
+    assert "did you mean alex kumar?" in res["message"].lower()
+    assert res["param"] == "Alex Kumar | Hi"
+    assert [c.args[0] for c in hands.type_text.call_args_list] == ["Alex"]  # only the search, never the message
 
 
 

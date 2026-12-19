@@ -27,6 +27,45 @@ def redact_sensitive_text(text: object, label: str = "text") -> str:
     return f"<{label}: redacted len={len(s)}>"
 
 _FILE_HANDLER = None
+_TRANSCRIPT_LOGGER = None
+_TRANSCRIPT_COLORS = {"You": Fore.CYAN + Style.BRIGHT, "TANVI": Fore.GREEN + Style.BRIGHT}
+
+
+def is_terminal_transcript_enabled() -> bool:
+    """The live conversation is shown in the terminal unless TANVI_HIDE_TRANSCRIPT=1 (e.g. while screen sharing)."""
+    return os.getenv("TANVI_HIDE_TRANSCRIPT", "").strip().lower() not in ("1", "true", "yes", "on")
+
+
+def _get_transcript_logger() -> logging.Logger:
+    """Console-only logger: transcript lines never reach data/logs/tanvi.log."""
+    global _TRANSCRIPT_LOGGER
+    if _TRANSCRIPT_LOGGER is None:
+        lg = logging.getLogger("tanvi.transcript")
+        lg.setLevel(logging.INFO)
+        lg.propagate = False
+        if not lg.handlers:
+            handler = logging.StreamHandler(sys.stdout)
+            handler.setFormatter(logging.Formatter("%(message)s"))
+            lg.addHandler(handler)
+        _TRANSCRIPT_LOGGER = lg
+    return _TRANSCRIPT_LOGGER
+
+
+def show_transcript(speaker: str, text: object) -> None:
+    """
+    Prints one line of the conversation ("You: ..." / "TANVI: ...") to the terminal only.
+    The log file keeps its redacted form unless TANVI_DIAGNOSTIC_LOGGING is enabled.
+    """
+    if text is None or not is_terminal_transcript_enabled():
+        return
+    s = str(text).strip()
+    if not s:
+        return
+    color = _TRANSCRIPT_COLORS.get(speaker, Fore.WHITE)
+    try:
+        _get_transcript_logger().info(f"{color}{speaker}:{Style.RESET_ALL} {s}")
+    except Exception:
+        pass
 
 
 class ColoredFormatter(logging.Formatter):
