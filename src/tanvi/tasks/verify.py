@@ -1,0 +1,143 @@
+"""
+src/tanvi/tasks/verify.py — The goal check: is the user's goal actually achieved? If not, what is missing?
+
+Runs whenever the planner says it is done (finish_task or a plain-text ending). Two layers:
+
+1. Deterministic checks (always, no model): evidence the records can prove or disprove for any task —
+   claims without matching operations, unscanned candidates from the survey, scans that didn't cover
+   everything, failed or skipped operations, uncertain results nobody reported.
+2. A goal checker (a separate model call with a fresh context, no tools): given the brief, the success
+   checks and a compact evidence record, it answers achieved / unmet / next steps / question for the user.
+   It judges only from the evidence, never from the planner's own claims.
+
+If the goal is not met, the engine sends the planner back with exactly what is missing (bounded rounds).
+Works for any task (files, apps, browser, messages): the evidence is the task log and results.
+"""
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Callable, List, Optional
+
+from tanvi.utils.logger import get_logger
+
+logger = get_logger("GoalCheck")
+
+MAX_VERIFY_ROUNDS = 3
+
+CHECKER_PROMPT = """You are the goal checker of a desktop assistant. Decide strictly from the EVIDENCE whether the
+user's goal has been achieved. The planner's own summary is a claim, not evidence.
+
+USER GOAL (their words): {goal}
+TASK BRIEF: {brief}
+PLANNER'S FINAL SUMMARY (claim): {summary}
+
+EVIDENCE (tool results and records, newest last):
+{evidence}
+
+Rules:
+- achieved=true only if every success check is supported by the evidence, or a check is impossible and the
+  summary says so honestly (then put it under 'unmet' with the reason and set achieved=false unless the user
+  must decide, in which case set needs_user).
+- If part of the scope was never examined (e.g. candidates not scanned), the goal is not achieved yet.
+- next_steps must be concrete actions with the available tools, not advice to the user.
+- needs_user: a short question only if progress truly requires the user's decision; otherwise "".
+Reply with JSON only: {{"achieved": true|false, "unmet": ["..."], "next_steps": ["..."], "needs_user": ""}}"""
+
+
+@dataclass
+class GoalVerdict:
+    achieved: bool
+    unmet: List[str] = field(default_factory=list)
+    next_steps: List[str] = field(default_factory=list)
+    needs_user: str = ""
+    source: str = "deterministic"
+
+
+def evidence_record(state, toolbox, limit: int = 60) -> str:
+    lines = []
+    for e in state.log[-limit:]:
+        lines.append(f"[{'ok' if e.get('ok') else 'FAILED'}] {e.get('tool')}: {e.get('summary')}")
+    for rs in state.result_sets.values():
+        meta = rs.meta or {}
+        if rs.kind == "scan":
+            lines.append(f"set {rs.set_id} (scan): counts={meta.get('counts')} complete={meta.get('complete')}")
+        elif rs.kind == "classification":
+            lines.append(f"set {rs.set_id} (classification '{meta.get('label')}'): counts={meta.get('counts')} "
+                         f"needs_review={meta.get('needs_review')}")
+        elif rs.kind == "candidates":
+            lines.append(f"set {rs.set_id} (survey candidates): {len(rs.items)} candidates of "
+                         f"{meta.get('total_files')} files; excluded={meta.get('excluded')}")
+    done = toolbox._done_counts() if toolbox is not None else {}
+    if done:
+        lines.append(f"verified file operations (journal): {done}")
+    return "\n".join(lines) or "(no evidence recorded)"
+
+
+def deterministic_problems(state, toolbox, summary: str) -> List[str]:
+    problems = []
+    if toolbox is not None:
+        problems += [f"unsupported claim: {p}" for p in toolbox.unsupported_claims(summary)]
+    scanned = set()
+    for rs in state.result_sets.values():
+        if rs.kind == "scan":
+            scanned.update(it.get("path") for it in rs.items)
+    for rs in state.result_sets.values():
+        if rs.kind == "candidates" and rs.items:
+            never = [it for it in rs.items if it["path"] not in scanned]
+            if scanned and never:
+                kinds = {}
+                for it in never:
+                    kinds[it.get("kind", "file")] = kinds.get(it.get("kind", "file"), 0) + 1
+                desc = ", ".join(f"{n} {k}s" for k, n in kinds.items())
+                problems.append(f"{len(never)} candidate files from {rs.set_id} were never examined ({desc}); "
+                                f"scan them (scan_documents from_set='{rs.set_id}') or explain why they can't be relevant")
+            elif not scanned and state.brief and _looks_like_file_goal(state.brief):
+                problems.append(f"no candidates from {rs.set_id} were examined at all")
+    if toolbox is not None:
+        assessment = toolbox.assessment()
+        for note in assessment["notes"]:
+            if "need your review" in note and "review" not in (summary or "").lower():
+                problems.append(f"{note}, but the summary doesn't tell the user")
+    return problems
+
+
+def _looks_like_file_goal(brief: dict) -> bool:
+    return bool(brief.get("likely_forms"))
+
+
+def _parse(raw: str) -> Optional[dict]:
+    raw = (raw or "").strip()
+    m = re.search(r"\{.*\}", raw, re.DOTALL)
+    if not m:
+        return None
+    try:
+        obj = json.loads(m.group(0))
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) and "achieved" in obj else None
+
+
+class GoalChecker:
+    def __init__(self, check_fn: Optional[Callable[[str], str]] = None):
+        self.check_fn = check_fn  # prompt -> JSON text, from a separate model call (no tools, fresh context)
+
+    def verify(self, state, toolbox, summary: str) -> GoalVerdict:
+        problems = deterministic_problems(state, toolbox, summary)
+        if problems:
+            return GoalVerdict(False, problems, [p.split(";")[-1].strip() for p in problems], source="deterministic")
+        if self.check_fn is None:
+            return GoalVerdict(True, source="deterministic")
+        prompt = CHECKER_PROMPT.format(
+            goal=state.goal, brief=json.dumps(state.brief or {}, ensure_ascii=False)[:2500],
+            summary=(summary or "")[:800], evidence=evidence_record(state, toolbox)[:9000])
+        try:
+            parsed = _parse(self.check_fn(prompt))
+        except Exception as e:
+            logger.warning(f"Goal checker unavailable ({type(e).__name__}); using record checks only.")
+            parsed = None
+        if parsed is None:
+            return GoalVerdict(True, source="deterministic (checker gave no answer)")
+        as_list = lambda v: [str(x) for x in v] if isinstance(v, list) else ([str(v)] if v else [])
+        return GoalVerdict(bool(parsed.get("achieved")), as_list(parsed.get("unmet")), as_list(parsed.get("next_steps")),
+                           str(parsed.get("needs_user") or ""), source="checker")

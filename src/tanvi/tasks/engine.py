@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from tanvi.tasks.state import TaskState
 from tanvi.tasks.tools import ApprovalRequest, TaskToolbox, ToolOutcome
+from tanvi.tasks.verify import MAX_VERIFY_ROUNDS, GoalChecker
 from tanvi.utils.logger import get_logger
 
 logger = get_logger("TaskEngine")
@@ -27,20 +28,29 @@ You receive one goal in the user's own words and carry it out completely by call
 until the goal is verifiably achieved. Nobody is watching the intermediate steps; the user hears only your
 questions and your final summary.
 
-How to work:
-1. Understand: what outcome does the user want, over which files/apps, with what constraints?
-   If something essential is ambiguous, ask_user once, briefly. Otherwise pick sensible defaults.
-2. Plan with update_plan (short steps). Revise it when you learn something.
-3. Act with the most direct structured tool:
-   - Questions about what documents CONTAIN (find every X, which are about Y, totals, dates, deadlines):
-     scan_documents (reads every file, locally) -> classify_documents and/or extract_information -> compute.
+How to work (Understand -> Assess -> Plan -> Act -> Observe -> Adapt -> Verify):
+1. Understand FIRST with define_task: the outcome the user wants, what done looks like, what is involved and
+   the forms it realistically takes (think like a person: certificates are PDFs, Word files or photos/scans;
+   a receipt is a PDF or a screenshot; never a video, program, model checkpoint or raw dataset), where,
+   constraints, checkable success_checks and the cheapest reliable strategy. If something essential is
+   ambiguous, ask_user once, briefly. Otherwise pick sensible defaults.
+2. Assess the environment before acting: survey_folders for file tasks (metadata only: it skips datasets,
+   code projects and model folders and ranks candidates); get_active_window / uia_list for app tasks.
+3. Plan with update_plan (short steps), cheapest methods first: names and metadata, then document text,
+   then OCR of images, then model judgement. Revise the plan when you learn something.
+4. Act with the most direct structured tool:
+   - What documents CONTAIN (find every X, which are about Y, totals, dates, deadlines):
+     scan_documents(from_set=<candidates>) -> classify_documents and/or extract_information -> compute.
      Never decide by filename alone. Derive classification criteria from the user's words; write good
      positive_signals (words a matching document would contain) and negative_signals (look-alikes).
-   - Organising files: create_folder / move_files / copy_files / rename_files. These verify themselves.
+   - Organising files: move_files / copy_files / rename_files. These verify themselves.
    - Apps and windows: the desktop tools (open_app, uia_list, uia_click, uia_type, whatsapp_draft, ...).
-4. Observe each result. Sets like scan_1 / classify_2 hold the full results; use list_set to inspect them.
-5. Verify before finishing: the tool results must show the goal is met (counts, verified moves).
-6. Adapt when a step fails: try another way; do not repeat an identical failing call.
+5. Observe each result. Sets like candidates_1 / scan_2 / classify_3 hold full results; list_set inspects them.
+6. Adapt: if a strategy finds nothing or fails, reconsider it yourself (other plausible forms or places within
+   the authorised scope) before concluding; never repeat an identical failing call. Involve the user only for
+   decisions that are theirs.
+7. Verify, then finish: when you call finish_task, a goal check compares your success_checks with the evidence.
+   If it says the goal is not met, keep working on exactly what it lists.
 
 Rules:
 - Process everything in scope. The tools handle any number of files; never stop at a sample.
@@ -77,6 +87,7 @@ class TaskEngine:
         on_finish: Optional[Callable[["TaskEngine"], None]] = None,
         max_steps: int = MAX_STEPS,
         max_seconds: float = MAX_SECONDS,
+        goal_checker: Optional[GoalChecker] = None,
     ):
         self.state = state
         self.llm = llm
@@ -96,6 +107,8 @@ class TaskEngine:
         self._thread: Optional[threading.Thread] = None
         self._eta_announced: set = set()
         self._save_warned = False
+        self.goal_checker = goal_checker or GoalChecker()
+        self._last_unmet: list = []
         toolbox.on_progress = self._on_progress
 
     # ── control (called from the voice loop) ──
@@ -139,17 +152,20 @@ class TaskEngine:
 
     # ── loop ──
     def _on_progress(self):
+        """Announces the remaining time once per phase, and only after the estimate is based on real work."""
         p = self.state.progress
         phase, done, total = p.get("phase"), p.get("done", 0), p.get("total", 0)
-        if not phase or phase in self._eta_announced or not total or done < 3:
+        if not phase or phase in self._eta_announced or not total or done >= total:
             return
-        elapsed = time.monotonic() - float(p.get("started", time.monotonic()))
-        remaining = elapsed / max(1, done) * (total - done)
-        if remaining > 20:
-            self._eta_announced.add(phase)
-            mins = int(remaining / 60) + 1
-            eta = f"about {mins} minute{'s' if mins != 1 else ''}" if remaining >= 90 else f"about {int(remaining) + 5} seconds"
-            self.notify(f"{phase}: {done} of {total} done so far. This will take {eta}; you can keep talking to me.")
+        eta = self.state.eta_seconds()
+        if eta is None:
+            return
+        self._eta_announced.add(phase)
+        if eta > 20:
+            from tanvi.tasks.estimate import format_duration
+
+            self.notify(f"{phase}: {done} of {total} done. The rest will take {format_duration(eta)}; "
+                        "you can keep talking to me.")
 
     def _run(self):
         try:
@@ -179,7 +195,9 @@ class TaskEngine:
         started = time.monotonic()
         prompt: Optional[str] = (
             f"The user's goal, in their words: \"{st.goal}\"\n"
-            "Work out what they want and carry it out completely with the tools. Start with update_plan."
+            "First understand it: call define_task (objective, deliverable, the forms the target takes, scope, "
+            "success checks, strategy). Then assess the environment, act, and verify. Your finish will be checked "
+            "against the success checks."
         )
         repeats: Dict[str, int] = {}
         nudged = False
@@ -197,20 +215,27 @@ class TaskEngine:
             prompt = None
             if not calls:
                 if text.strip() and nudged:
-                    # A plain-text ending gets the same evidence check as finish_task
+                    # A plain-text ending goes through the same goal check as finish_task
                     unsupported = self.toolbox.unsupported_claims(text)
                     if unsupported:
                         st.final_report = ("I couldn't confirm that the task was completed: the records don't show "
                                            + "; ".join(unsupported) + ".")
                         return self._finalize(blocked_reason="the result could not be verified")
                     st.final_report = text.strip()
-                    return self._finalize()
+                    feedback = self._goal_check(text)
+                    if feedback is None:
+                        return self._finalize()
+                    if feedback == "":
+                        return self._finalize(unmet=True)
+                    prompt = feedback
+                    nudged = False
+                    continue
                 nudged = True
                 prompt = ("System: continue by calling tools. When the goal is verifiably achieved, call finish_task "
                           "with a short summary; if you need the user, call ask_user.")
                 continue
             nudged = False
-            results, finished = [], False
+            results, finished, unmet_final = [], False, False
             for call in calls:
                 name = str(call.get("name", ""))
                 args = call.get("args") if isinstance(call.get("args"), dict) else {}
@@ -221,7 +246,7 @@ class TaskEngine:
                     outcome = ToolOutcome("Not executed: the task was already finished.", ok=False)
                 elif self.cancel_event.is_set():
                     outcome = ToolOutcome("Not executed: the task was cancelled.", ok=False)
-                elif repeats[sig] > REPEAT_LIMIT and name not in ("list_set", "update_plan"):
+                elif repeats[sig] > REPEAT_LIMIT and name not in ("list_set", "update_plan", "finish_task"):
                     outcome = ToolOutcome(
                         f"Stopped: you already called {name} with these exact arguments {REPEAT_LIMIT} times. "
                         "Change approach, ask_user, or finish_task(blocked=true).", ok=False)
@@ -238,7 +263,15 @@ class TaskEngine:
                         outcome = self._await_desktop(outcome.output)
                 results.append(self._result(call, outcome))
                 if outcome.finished:
-                    finished = True
+                    feedback = self._goal_check(self.state.final_report)
+                    if feedback is None:
+                        finished = True
+                    elif feedback == "":
+                        finished, unmet_final = True, True
+                    else:  # the goal is not met yet: back to work with exactly what's missing
+                        results[-1]["output"] = feedback
+                        st.final_report = ""
+                        st.blocker = ""
             with st._lock:
                 updates, st.user_updates = list(st.user_updates), []
             if updates and results:
@@ -249,9 +282,37 @@ class TaskEngine:
                 self.notify("Heads up: I can't save progress checkpoints for this task, so it can't be recovered "
                             "if TANVI restarts. I'll keep going.")
             if finished:
-                return self._finalize()
+                return self._finalize(unmet=unmet_final)
             if self.cancel_event.is_set():
                 return self._finish_cancelled()
+
+    def _goal_check(self, summary: str) -> Optional[str]:
+        """
+        None  -> goal achieved (or the planner honestly reported it blocked): finish.
+        str   -> feedback for the planner: what is unmet and what to do next (keep working).
+        ""    -> still unmet after the allowed rounds: finish, reported as partial.
+        """
+        st = self.state
+        if st.blocker:
+            return None
+        verdict = self.goal_checker.verify(st, self.toolbox, summary)
+        st.record("goal_check", ("achieved" if verdict.achieved else "NOT achieved: " + "; ".join(verdict.unmet))
+                  + f" ({verdict.source})", verdict.achieved)
+        if verdict.achieved:
+            return None
+        st.verify_rounds += 1
+        self._last_unmet = verdict.unmet
+        if st.verify_rounds > MAX_VERIFY_ROUNDS:
+            return ""
+        lines = ["Not finished yet — the goal check found the goal is NOT achieved:"]
+        lines += [f"- unmet: {u}" for u in verdict.unmet[:8]]
+        if verdict.next_steps:
+            lines += [f"- next: {n}" for n in verdict.next_steps[:6]]
+        if verdict.needs_user:
+            lines.append(f"- this needs the user: call ask_user with: {verdict.needs_user}")
+        lines.append(f"Continue working toward the goal (check round {st.verify_rounds} of {MAX_VERIFY_ROUNDS}). "
+                     "If it truly cannot be achieved, finish_task(blocked=true) and say why.")
+        return "\n".join(lines)
 
     @staticmethod
     def _result(call: dict, outcome: ToolOutcome) -> dict:
@@ -337,22 +398,29 @@ class TaskEngine:
         st.final_report = msg
         self.notify(msg)
 
-    def _finalize(self, blocked_reason: str = ""):
+    def _finalize(self, blocked_reason: str = "", unmet: bool = False):
         st = self.state
         if blocked_reason:
             st.blocker = st.blocker or blocked_reason
         report = (st.final_report or st.blocker or "I finished the task.").strip()
+        if unmet and self._last_unmet:
+            # The goal check never confirmed success: don't repeat the planner's claim as if it were true
+            report = "I couldn't confirm that this is done. Still missing: " + "; ".join(
+                u.split(";")[0] for u in self._last_unmet[:3]) + "."
         extras = []
-        unread = sum(
-            rs.meta.get("counts", {}).get("unreadable", 0) + rs.meta.get("counts", {}).get("empty", 0)
-            for rs in st.result_sets.values() if rs.kind == "scan"
-        )
+        scans = [rs for rs in st.result_sets.values() if rs.kind == "scan"]
+        unread = sum(rs.meta.get("counts", {}).get("unreadable", 0) for rs in scans)
+        empty = sum(rs.meta.get("counts", {}).get("empty", 0) for rs in scans)
         low = report.lower()
-        if unread and not any(w in low for w in ("unreadable", "couldn't read", "could not read", "empty", "damaged", "password")):
-            extras.append(f"{unread} file{'s' if unread != 1 else ''} couldn't be read")
+        if unread and not any(w in low for w in ("unreadable", "couldn't read", "could not read", "damaged", "password")):
+            extras.append(f"{unread} file{'s' if unread != 1 else ''} couldn't be opened")
+        if empty and not any(w in low for w in ("no text", "empty", "blank")):
+            extras.append(f"{empty} file{'s' if empty != 1 else ''} had no readable text (for example photos without writing)")
         if blocked_reason and blocked_reason.lower() not in low:
             extras.append(blocked_reason)
         assessment = self.toolbox.assessment()
+        if unmet and self._last_unmet:
+            assessment = {"partial": True, "notes": assessment["notes"]}
         for note in assessment["notes"]:
             if note.lower() not in low:
                 extras.append(note)

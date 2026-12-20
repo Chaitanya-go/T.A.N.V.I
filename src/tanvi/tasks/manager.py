@@ -38,11 +38,26 @@ _STATUS_RE = re.compile(
     r"where are you|how is it going|time (?:will|is) (?:it|this))\b", re.IGNORECASE)
 _PAUSE_RE = re.compile(r"^(?:please\s+)?(?:pause|hold on|wait a (?:minute|moment|sec(?:ond)?))\b(?: (?:the|this) task| it)?[.! ]*$", re.IGNORECASE)
 _RESUME_RE = re.compile(r"^(?:please\s+)?(?:resume|continue|carry on|go on|keep going)\b(?: (?:the|this) task| with it)?[.! ]*$", re.IGNORECASE)
-_CANCEL_RE = re.compile(r"^(?:please\s+)?(?:cancel|stop|abort)(?: (?:the|this) task| it| that| everything| working)?[.! ]*$", re.IGNORECASE)
+_CANCEL_RE = re.compile(
+    r"^(?:(?:i\s+said|please|okay|ok|no)[,\s]+)*(?:cancel|stop|abort|quit|end)(?:\s+(?:the|this)\s+task|\s+it|\s+that|"
+    r"\s+everything|\s+working|\s+now)?[.!,\s]*(?:(?:abort|cancel|stop)\s+(?:the|this)\s+task[.!\s]*)?$", re.IGNORECASE)
+STOP_ACK = "Stopping now."
+_PLAN_RE = re.compile(
+    r"\b(?:what(?:\s+exactly)?\s+(?:are|will)\s+you\s+(?:going\s+to\s+)?do(?:ing)?|what'?s\s+(?:the|your)\s+plan|"
+    r"how\s+(?:are|will)\s+you\s+(?:going\s+to\s+)?(?:do|find|sort|handle)|what\s+(?:are|will)\s+you\s+(?:look(?:ing)?|search(?:ing)?)\s+for|"
+    r"which\s+files\s+(?:are|will)\s+you)\b", re.IGNORECASE)
 _UNDO_RE = re.compile(r"^(?:please\s+)?(?:undo|revert|reverse)(?: (?:it|that|this|the last(?: (?:change|move|operation|one))?|everything|what you did))?[.! ]*$", re.IGNORECASE)
 _SHOW_RE = re.compile(r"\b(?:(?:show|tell) me what you (?:found|did)|what did you (?:find|do)|which (?:ones|files) (?:did you|are they))\b", re.IGNORECASE)
 
 RECENT_TASK_SECONDS = 30 * 60
+
+
+class TaskBriefWords:
+    @staticmethod
+    def of(brief: dict) -> list:
+        """Distinctive words of the running task's target (to recognise follow-ups about the same task)."""
+        target = (brief or {}).get("target", "")
+        return [w for w in re.findall(r"[a-z]{5,}", target.lower())]
 
 
 class TaskManager:
@@ -57,7 +72,11 @@ class TaskManager:
         include_desktop_tools: bool = True,
         is_dry_run: Optional[Callable[[], bool]] = None,
         planner_is_cloud: bool = True,
+        goal_checker_factory: Optional[Callable[[], Any]] = None,
+        require_brief: bool = True,
     ):
+        self.goal_checker_factory = goal_checker_factory
+        self.require_brief = require_brief
         self.llm_factory = llm_factory
         self.notify = notify
         self.analyst_factory = analyst_factory or (lambda: DocumentAnalyst())
@@ -114,15 +133,23 @@ class TaskManager:
             return "What would you like me to do?"
         with self._lock:
             if self.active:
-                return (f"I'm still working on: {self.engine.state.goal}. Say cancel to stop it, "
-                        "or tell me how to change it.")
+                import difflib
+
+                cur = self.engine.state.goal
+                same = difflib.SequenceMatcher(None, cur.lower(), goal.lower()).ratio() > 0.5 or any(
+                    w in goal.lower() for w in (TaskBriefWords.of(self.engine.state.brief)))
+                if same:  # the user is asking about the task, not for a new one: explain it
+                    return self.plan_text()
+                return (f"I'm still working on: {cur}. Say cancel to stop it first, or tell me how to change it. "
+                        f"{self.status_text()}")
             state = TaskState(goal=goal)
             toolbox = TaskToolbox(state, scanner=self.scanner or DocumentScanner(), analyst=self.analyst_factory(),
                                   desktop_executor=self._desktop_executor(state) if self.run_desktop else None,
                                   is_dry_run=self.is_dry_run, planner_is_cloud=self.planner_is_cloud,
-                                  speak=self.notify)
+                                  speak=self.notify, require_brief=self.require_brief)
+            checker = self.goal_checker_factory() if self.goal_checker_factory else None
             self.engine = TaskEngine(state, self.llm_factory(), toolbox, self._tool_declarations(),
-                                     notify=self.notify, on_finish=self._on_finish)
+                                     notify=self.notify, on_finish=self._on_finish, goal_checker=checker)
             self._pending_undo = None
             self.engine.start()
         logger.info(f"🧭 Task {state.task_id} started.")
@@ -210,11 +237,17 @@ class TaskManager:
 
         if self.active and eng.pending is not None:
             req = eng.pending
+            combined = self._yes_plus_question(t, req)
+            if combined is not None:
+                return combined
+            if _PLAN_RE.search(t) and req.kind != "question":
+                return f"{self.plan_text()} First I need your answer: {req.question}"
             if _STATUS_RE.search(t) and req.kind != "question":
-                return f"I'm waiting for your answer: {req.question}"
+                est = f" {req.estimate_text}" if getattr(req, "estimate_text", "") else ""
+                return f"I'm waiting for your answer: {req.question}{est}"
             if _CANCEL_RE.match(t) and req.kind == "question":
                 eng.cancel()
-                return ""
+                return STOP_ACK
             if req.kind == "question":
                 eng.answer("answer", t)
                 return ""
@@ -229,7 +262,7 @@ class TaskManager:
                 return msg  # the approval stays pending, nothing happens
             if _CANCEL_RE.match(t):
                 eng.cancel()
-                return ""
+                return STOP_ACK
             return None  # something else: the assistant answers it; the question stays pending
 
         if self.active:
@@ -239,13 +272,15 @@ class TaskManager:
                 return None  # the normal approval flow handles yes/no and reports back to the task
             if _CANCEL_RE.match(t):
                 eng.cancel()
-                return ""
+                return STOP_ACK
             if _PAUSE_RE.match(t):
                 eng.pause()
                 return "Paused. Say continue when you want me to carry on."
             if _RESUME_RE.match(t):
                 eng.resume()
                 return "Continuing."
+            if _PLAN_RE.search(t):
+                return self.plan_text()
             if _STATUS_RE.search(t):
                 return self.status_text()
 
@@ -269,6 +304,51 @@ class TaskManager:
             eng.resume()
             return "Continuing."
         return None
+
+    _YES_THEN_Q = re.compile(r"^\s*(yes|yeah|yep|sure|ok|okay|go ahead|do it|alright)\b[\s,.!]*(?:and|but)?\s*(.+)$", re.IGNORECASE)
+
+    def _yes_plus_question(self, text: str, req) -> Optional[str]:
+        """'Yes, and how long will it take?' -> approve AND answer, instead of ignoring the yes."""
+        m = self._YES_THEN_Q.match(text)
+        if not m or req.kind == "question":
+            return None
+        rest = m.group(2).strip()
+        if not rest or not (_STATUS_RE.search(rest) or "?" in rest or _PLAN_RE.search(rest)):
+            return None
+        decision, msg = interpret_reply(m.group(1), req)
+        rest_conflict, conflict_msg = interpret_reply(rest.rstrip("?"), req)
+        if rest_conflict in ("conflict", "no"):
+            return conflict_msg or None  # "yes, but keep it local?" etc. is not a yes
+        if decision != "yes":
+            return None
+        self.engine.answer("yes")
+        if _STATUS_RE.search(rest):
+            est = getattr(req, "estimate_text", "")
+            return f"Okay, starting now. {est}".strip() if est else "Okay, starting now. I'll tell you how long once I've measured the first files."
+        if _PLAN_RE.search(rest):
+            return "Okay. " + self.plan_text()
+        return "Okay, starting now."
+
+    def plan_text(self) -> str:
+        st = self.state
+        if st is None:
+            return "I'm not working on any task right now."
+        brief = getattr(st, "brief", None) or {}
+        parts = []
+        if brief.get("objective"):
+            parts.append(f"The goal: {brief['objective']}.")
+        if brief.get("target") and brief.get("likely_forms"):
+            parts.append(f"I'm looking for {brief['target']} in these forms: {', '.join(brief['likely_forms'][:6])}.")
+        if brief.get("scope"):
+            parts.append(f"Where: {', '.join(brief['scope'][:4])}.")
+        if st.plan:
+            parts.append("Steps: " + "; ".join(st.plan[:6]) + ".")
+        if brief.get("deliverable"):
+            parts.append(f"When I'm done: {brief['deliverable']}.")
+        prog = st.progress_text()
+        if prog and st.active:
+            parts.append(f"Right now: {prog}.")
+        return " ".join(parts) or f"I'm working on: {st.goal}. I'm still working out the plan."
 
     def findings_text(self) -> str:
         st = self.state
@@ -321,9 +401,13 @@ class TaskManager:
         if self.active or (self.engine and self._recent()):
             st = self.state
             lines = [f"[ACTIVE TASK] Goal: {st.goal}", f"Status: {st.status}."]
+            if st.brief:
+                lines.append(f"Understood as: {self.plan_text()}")
             prog = st.progress_text()
             if prog:
                 lines.append(f"Progress: {prog}.")
+            lines.append("Answer the user's questions about this task (what you are doing, how long, what you found) "
+                         "from this section; never call start_task again for the same task.")
             if st.pending_question:
                 lines.append(f"Waiting for the user's answer to: {st.pending_question}")
             if st.final_report and not st.active:

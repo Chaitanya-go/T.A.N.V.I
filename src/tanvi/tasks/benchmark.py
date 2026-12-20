@@ -346,6 +346,95 @@ BENCHMARK_TASKS: Dict[str, dict] = {
 }
 
 
+def _text_image(path: str, text: str, dpi: int = 120):
+    """A photo/scan of a document: rendered text saved as an image (needs OCR to read)."""
+    import pymupdf
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=420, height=300)
+    page.insert_textbox(pymupdf.Rect(20, 20, 400, 280), text, fontsize=13, fontname="helv")
+    page.get_pixmap(dpi=dpi).save(path)
+    doc.close()
+
+
+def _noise_image(path: str, seed: int, size: int = 110):
+    import random as _r
+
+    import pymupdf
+
+    rr = _r.Random(seed)
+    data = bytes(rr.randrange(256) for _ in range(size * size * 3))
+    pymupdf.Pixmap(pymupdf.csRGB, size, size, data, False).save(path)
+
+
+def build_messy_downloads(folder: str, seed: int = 3) -> dict:
+    """
+    A realistic, messy Downloads folder for the 'understand the task first' benchmark.
+    Returns {"certificates": set of relative paths, "docs": count of real documents, "total": file count}.
+    """
+    r = random.Random(seed)
+    os.makedirs(folder, exist_ok=True)
+    certs = set()
+
+    def rel(p):
+        return os.path.relpath(p, folder)
+
+    def cert_text():
+        return _certificate(r)
+
+    for name in ("Coursera_Python_Certificate.pdf", "nptel_award.pdf", "document(7).pdf"):
+        _write_pdf(os.path.join(folder, name), cert_text())
+        certs.add(name)
+    _write_docx(os.path.join(folder, "achievement_letter.docx"), cert_text())
+    certs.add("achievement_letter.docx")
+    for name in ("cert_photo.png", "IMG_scan_0091.jpg"):
+        _text_image(os.path.join(folder, name), cert_text())
+        certs.add(name)
+    _write_pdf(os.path.join(folder, "resume.pdf"), _resume(r))
+    _write_pdf(os.path.join(folder, "fees_receipt.pdf"), _payment(r, 1500.0))
+    _write_txt(os.path.join(folder, "notes.txt"), _notes(r))
+    _write_docx(os.path.join(folder, "cover_letter.docx"), _cover_letter(r))
+    _noise_image(os.path.join(folder, "wallpaper.png"), 1)
+
+    cam = os.path.join(folder, "Camera")
+    os.makedirs(cam, exist_ok=True)
+    for i in range(30):
+        _noise_image(os.path.join(cam, f"IMG_20250{i % 9 + 1}{i:02d}_1{i:03d}.jpg"), 100 + i)
+    _text_image(os.path.join(cam, "IMG_20251204_120000.jpg"), cert_text())
+    certs.add(os.path.join("Camera", "IMG_20251204_120000.jpg"))
+
+    frames = os.path.join(folder, "train_data", "frames")
+    shards = os.path.join(folder, "train_data", "shards")
+    os.makedirs(frames, exist_ok=True)
+    os.makedirs(shards, exist_ok=True)
+    tiny = b"BM" + b"\x00" * 20000
+    for i in range(300):
+        with open(os.path.join(frames, f"frame_{i:05d}.bmp"), "wb") as fh:
+            fh.write(tiny)
+    for i in range(200):
+        with open(os.path.join(shards, f"part-{i:05d}.dat"), "wb") as fh:
+            fh.write(b"\x00" * 256)
+    ck = os.path.join(folder, "checkpoints")
+    os.makedirs(ck, exist_ok=True)
+    for i in range(5):
+        with open(os.path.join(ck, f"model_epoch{i}.pth"), "wb") as fh:
+            fh.write(b"\x80\x02" + b"\x00" * 4096)
+    proj = os.path.join(folder, "my_app")
+    os.makedirs(os.path.join(proj, ".git"), exist_ok=True)
+    os.makedirs(os.path.join(proj, "src"), exist_ok=True)
+    _write_txt(os.path.join(proj, "package.json"), '{"name": "my_app"}')
+    for i in range(50):
+        _write_txt(os.path.join(proj, "src", f"mod{i}.js"), f"export const x{i} = {i};")
+    _write_pdf(os.path.join(proj, "certificate_template.pdf"), "CERTIFICATE OF COMPLETION\n[Name]\n[Course]")
+    for name, data in (("setup.exe", b"MZ" + b"\x00" * 4096), ("driver.msi", b"\xd0\xcf" + b"\x00" * 4096),
+                       ("photos.zip", b"PK\x05\x06" + b"\x00" * 18), ("lecture.mp4", b"\x00" * 4096),
+                       ("song.mp3", b"ID3" + b"\x00" * 4096)):
+        with open(os.path.join(folder, name), "wb") as fh:
+            fh.write(data)
+    total = sum(len(fs) for _, _, fs in os.walk(folder))
+    return {"certificates": certs, "total": total}
+
+
 def score(confirmed: set, needs_review: set, truth: set, total_docs: int = 0) -> dict:
     """
     confirmed    = matches decided automatically (no review needed)

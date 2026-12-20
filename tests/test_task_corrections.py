@@ -79,7 +79,7 @@ def docs_dir(tmp_path):
 
 def _manager(planner, spoken, analyst, **kw):
     return TaskManager(llm_factory=lambda: planner, notify=spoken.append, scanner=DocumentScanner(),
-                       analyst_factory=lambda: analyst, **kw)
+                       analyst_factory=lambda: analyst, **{"require_brief": False, **kw})
 
 
 def test_yes_keep_them_local_does_not_send_anything(docs_dir):

@@ -44,6 +44,8 @@ class TaskState:
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     plan: List[str] = field(default_factory=list)
+    brief: Dict[str, Any] = field(default_factory=dict)  # TaskBrief.to_dict(): the understood goal
+    verify_rounds: int = 0  # how many times the goal check sent the planner back to work
     log: List[Dict[str, Any]] = field(default_factory=list)
     # Read grants, for this task only (never persisted into a new task, never resumed after restart):
     #   folder grant: {"path", "recursive"}  — documents under that folder
@@ -85,23 +87,35 @@ class TaskState:
             self.log.append({"t": round(time.time(), 1), "tool": tool, "ok": ok, "summary": summary[:300]})
             self.updated_at = time.time()
 
-    def set_progress(self, phase: str, done: int, total: int):
+    def set_progress(self, phase: str, done: int, total: int, eta: Optional[float] = None):
         with self._lock:
             if self.progress.get("phase") != phase:
-                self.progress = {"phase": phase, "done": done, "total": total, "started": time.monotonic()}
+                self.progress = {"phase": phase, "done": done, "total": total, "started": time.monotonic(), "eta": eta}
             else:
                 self.progress.update(done=done, total=total)
+                if eta is not None:
+                    self.progress["eta"] = eta
+                    self.progress["eta_at"] = time.monotonic()
+
+    def eta_seconds(self) -> Optional[float]:
+        """Remaining seconds from the workload-aware estimator (None until it is trustworthy)."""
+        p = dict(self.progress)
+        eta = p.get("eta")
+        if eta is None:
+            return None
+        return max(0.0, float(eta) - (time.monotonic() - float(p.get("eta_at", time.monotonic()))))
 
     def progress_text(self) -> str:
+        from tanvi.tasks.estimate import format_duration
+
         p = dict(self.progress)
         if not p or not p.get("total"):
             return ""
         done, total = int(p.get("done", 0)), int(p["total"])
         text = f"{p.get('phase', 'working')}: {done} of {total}"
-        elapsed = time.monotonic() - float(p.get("started", time.monotonic()))
-        if 0 < done < total and elapsed > 1:
-            remaining = elapsed / done * (total - done)
-            text += f", about {int(remaining) + 1} seconds left" if remaining < 90 else f", about {int(remaining / 60) + 1} minutes left"
+        if done < total:
+            eta = self.eta_seconds()
+            text += f", {format_duration(eta)} left" if eta is not None else ", still measuring how long the rest will take"
         return text
 
     @staticmethod

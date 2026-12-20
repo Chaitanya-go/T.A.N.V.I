@@ -45,6 +45,7 @@ from tanvi.tasks.doc_index import DocumentIndex
 from tanvi.tasks.engine import TASK_SYSTEM_PROMPT
 from tanvi.tasks.manager import TaskManager
 from tanvi.tasks.scanner import DocumentScanner
+from tanvi.tasks.verify import GoalChecker
 from tanvi.ui.hud import TanviHUD
 from tanvi.utils.config import load_config
 from tanvi.utils.logger import get_logger, show_transcript
@@ -212,7 +213,19 @@ class TanviOrchestrator:
             run_desktop=self._task_run_desktop,
             is_dry_run=self._is_dry_run,
             planner_is_cloud=(self.config.llm.provider or "").lower() != "ollama",
+            goal_checker_factory=self._make_goal_checker,
         )
+
+    def _make_goal_checker(self) -> GoalChecker:
+        """A separate model call (fresh context, no tools) that judges completion from the evidence."""
+        c = self.config
+        try:
+            if (c.llm.provider or "").lower() == "gemini" and c.llm.api_key:
+                return GoalChecker(gemini_judge(c.llm.api_key, c.tasks.model or c.llm.model))
+            return GoalChecker(ollama_judge(model=c.llm.fallback_model, host=c.local_vision.host))
+        except Exception as e:
+            logger.warning(f"Goal checker model unavailable ({type(e).__name__}); using record checks only.")
+            return GoalChecker()
 
     def _make_task_llm(self) -> LLMClient:
         c = self.config
@@ -1232,6 +1245,10 @@ class TanviOrchestrator:
         active_chat = self._active_whatsapp_chat()
         if active_chat and hasattr(self.stt, "add_context_terms"):
             self.stt.add_context_terms([active_chat["recipient"]])
+        tm = getattr(self, "task_manager", None)
+        if tm is not None and tm.active and hasattr(self.stt, "add_context_terms"):
+            # Bias recognition toward task commands ("Cancel it" was heard as "Answer it")
+            self.stt.add_context_terms(["cancel", "cancel it", "cancel the task", "stop the task", "pause", "continue"])
         return user_text
 
     def _capture_barge_in_prompt(self) -> Optional[str]:
@@ -1245,6 +1262,14 @@ class TanviOrchestrator:
         user_interruption = self.stt.transcribe(audio) if len(audio) > 0 else ""
         show_transcript("You", user_interruption)
         self.tts.reset_turn_tracking()
+        tm = getattr(self, "task_manager", None)
+        if tm is not None and user_interruption.strip():
+            # Talking over TANVI must reach the running task too ("cancel", "how long?", "yes")
+            task_reply = tm.route(user_interruption)
+            if task_reply is not None:
+                if task_reply:
+                    self.tts.speak(task_reply)
+                return None
         if not user_interruption.strip() or self._execute_pending_permission(user_interruption):
             return None
         spoken_summary = " ".join(int_data.get("spoken", []))

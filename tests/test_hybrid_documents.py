@@ -223,7 +223,7 @@ def _run(folder, steps, local, cloud, mode="hybrid"):
     planner = ScriptedPlanner(steps)
     spoken = []
     tm = TaskManager(llm_factory=lambda: planner, notify=spoken.append, scanner=DocumentScanner(),
-                     analyst_factory=lambda: DocumentAnalyst(judge=local, cloud_judge=cloud, mode=mode))
+                     analyst_factory=lambda: DocumentAnalyst(judge=local, cloud_judge=cloud, mode=mode), require_brief=False)
     return tm, planner, spoken
 
 

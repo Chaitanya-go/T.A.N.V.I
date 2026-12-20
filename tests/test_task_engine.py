@@ -366,7 +366,7 @@ def _manager(planner, spoken, analyst=None, run_desktop=None, **kw):
         analyst_factory=lambda: analyst or DocumentAnalyst(judge=_content_judge(), mode="local"),
         scanner=DocumentScanner(),
         run_desktop=run_desktop,
-        **kw,
+        **{"require_brief": False, **kw},
     )
 
 
@@ -410,7 +410,7 @@ def test_one_instruction_two_approvals_verified_outcome(work_copy):
     assert "how_to_write_resume.docx" in os.listdir(folder)  # look-alike left alone (signal baseline marks guides 'possible')
     report = tm.state.final_report
     assert tm.state.status == "done"
-    assert "couldn't be read" in report and "undo" in report
+    assert "3 files couldn't be opened" in report and "1 file had no readable text" in report and "undo" in report
     # verified-move evidence reached the planner
     move_result = planner.tool_results[3][0]["output"]
     assert "Moved 12 of 12 files" in move_result and "verified" in move_result
@@ -477,7 +477,7 @@ def test_cancel_stops_the_task(tmp_path):
     tm.start_task("tidy up")
     _wait(lambda: tm.state.status == "awaiting_user")
     assert spoken[-1] == "Which folder?"
-    assert tm.route("cancel") == ""
+    assert tm.route("cancel") == "Stopping now."
     _wait(lambda: not tm.active)
     assert tm.state.status == "cancelled"
 

@@ -26,7 +26,10 @@ from tanvi.tasks import fileops
 from tanvi.tasks.analyst import Criteria, DocInput, DocumentAnalyst, aggregate, doc_cache_key, parse_number
 from tanvi.tasks.extract import extract_document
 from tanvi.tasks.privacy import redact, sensitivity_reasons
+from tanvi.tasks.brief import TaskBrief
+from tanvi.tasks.estimate import format_duration, pre_estimate
 from tanvi.tasks.scanner import DocumentScanner, ScanReport
+from tanvi.tasks import survey as survey_mod
 from tanvi.tasks.scope import DOCUMENT_EXTENSIONS, IMAGE_EXTENSIONS, KNOWN_FOLDERS, display_path, resolve_root, walk_files
 from tanvi.tasks.state import ResultSet, TaskState
 from tanvi.utils.logger import get_logger
@@ -56,6 +59,7 @@ class ApprovalRequest:
     tool_name: str = ""
     created: float = field(default_factory=time.monotonic)
     ttl_seconds: float = 600.0
+    estimate_text: str = ""  # e.g. "Reading them will take about 3 minutes." (answers 'how long?' while pending)
 
     def expired(self) -> bool:
         return time.monotonic() - self.created > self.ttl_seconds
@@ -118,6 +122,31 @@ def _arr(desc: str) -> dict:
 def task_tool_declarations() -> List[dict]:
     S = {"type": "string"}
     return [
+        {"name": "define_task", "description": (
+            "ALWAYS FIRST. Write down what the user actually wants before doing anything: the outcome, what done "
+            "looks like, what is involved and in which forms (e.g. certificates are PDFs, Word files or photos/scans; "
+            "never videos, programs, model files or raw datasets), where, constraints, checkable success conditions "
+            "and the cheapest reliable strategy. Works for any task: files, apps, web, messages."),
+         "parameters": {"type": "object", "properties": {
+             "objective": {**S, "description": "The outcome the user wants, restated precisely"},
+             "deliverable": {**S, "description": "What 'done' looks like, concretely"},
+             "target": {**S, "description": "What the task is about, e.g. 'certificates', 'the Spotify app'"},
+             "likely_forms": _arr("Forms the target takes, e.g. pdf, word, photo, scan, screenshot, .png"),
+             "unlikely_forms": _arr("Forms it never takes, e.g. video, program, model file, dataset"),
+             "scope": _arr("Where to work: folders, apps, sites"),
+             "constraints": _arr("What must not happen / limits"),
+             "success_checks": _arr("Checkable conditions that prove the goal is met"),
+             "strategy": _arr("Cheapest reliable steps first, escalating only when needed"),
+             "open_questions": _arr("Only questions that genuinely need the user")},
+             "required": ["objective", "deliverable", "success_checks"]}},
+        {"name": "survey_folders", "description": (
+            "Assess folders from metadata only (nothing is opened, no permission needed): counts by kind, recognises "
+            "code projects, model folders and datasets to skip, and returns ranked candidate files in the forms your "
+            "brief allows, with a time estimate. Use it before scanning."),
+         "parameters": {"type": "object", "properties": {
+             "folders": _arr("Folders such as Downloads, Documents, Desktop, or full paths"),
+             "recursive": {"type": "boolean", "description": "Include subfolders (default true)"}},
+             "required": ["folders"]}},
         {"name": "update_plan", "description": "Record or revise your step-by-step plan for the goal. Call it first, and again when the plan changes.",
          "parameters": {"type": "object", "properties": {"steps": _arr("Ordered steps")}, "required": ["steps"]}},
         {"name": "find_files", "description": "Find files by name, type or date in folders (names only, nothing is opened). Covers every file, any number. Returns a set id.",
@@ -131,7 +160,8 @@ def task_tool_declarations() -> List[dict]:
         {"name": "scan_documents", "description": "Read the text of EVERY document in the folders (or in a set from find_files), locally on this computer, including scanned PDFs via OCR. Needed before judging documents by their content. Returns a set id and an account of every file.",
          "parameters": {"type": "object", "properties": {
              "folders": _arr("Folders to read"),
-             "from_set": {**S, "description": "Alternatively, a set id from find_files"},
+             "from_set": {**S, "description": "Alternatively, a set id from survey_folders (candidates) or find_files"},
+             "kinds": _arr("Optional: only 'document' or only 'image' items of the set (cheap documents first, OCR later)"),
              "include_images": {"type": "boolean", "description": "Also OCR images (receipts/screenshots are often images)"},
              "recursive": {"type": "boolean", "description": "Include subfolders (default true)"}}}},
         {"name": "classify_documents", "description": "Decide by CONTENT which scanned documents match criteria you derive from the user's request (any kind: a resume, a paper on a topic, a receipt, an exam form...). Never judge by filename alone; use this instead.",
@@ -208,6 +238,7 @@ class TaskToolbox:
         is_dry_run: Optional[Callable[[], bool]] = None,
         planner_is_cloud: bool = True,
         speak: Optional[Callable[[str], None]] = None,
+        require_brief: bool = False,
     ):
         self.state = state
         self.scanner = scanner or DocumentScanner()
@@ -217,6 +248,7 @@ class TaskToolbox:
         self.on_progress = on_progress
         self.is_dry_run = is_dry_run or (lambda: False)
         self.planner_is_cloud = planner_is_cloud
+        self.require_brief = require_brief
         self.speak = speak  # tell_user: speaks results to the user without passing them through the planner
         self._docs: Dict[str, Dict[str, str]] = {}  # scan set id -> path -> text (memory only)
         self._keys: Dict[str, str] = {}  # path -> document-version key for the decision cache
@@ -243,7 +275,18 @@ class TaskToolbox:
         return self.analyst.mode != "local" and self.state.cloud_consent and not self.state.cloud_declined
 
     # ── dispatch ──
+    _NEEDS_NO_BRIEF = {"define_task", "ask_user", "update_plan", "list_set"}
+
+    @property
+    def brief(self) -> Optional[TaskBrief]:
+        return TaskBrief.from_dict(self.state.brief)
+
     def execute(self, name: str, args: Dict[str, Any]) -> ToolOutcome:
+        if (self.require_brief and not self.state.brief and name not in self._NEEDS_NO_BRIEF
+                and not (name == "finish_task" and (args or {}).get("blocked"))):
+            return ToolOutcome(
+                "Not done: understand the task first. Call define_task with the objective, deliverable, the forms "
+                "the target takes, scope and success_checks, then act.", ok=False)
         handler = getattr(self, f"_t_{name}", None)
         if handler is None:
             if self.desktop_executor is None or name in EXCLUDED_DESKTOP_ACTIONS:
@@ -264,7 +307,7 @@ class TaskToolbox:
         if req.kind not in ("question",) and req.expired():
             return ToolOutcome("That approval expired before it could be used; nothing was done.", ok=False)
         if req.kind == "read":
-            if req.payload.get("paths") is not None:  # specific files: grant exactly those versions
+            if req.payload.get("paths") is not None and not req.payload.get("folder_grant"):  # exactly those versions
                 for p in req.payload["paths"]:
                     self.state.grant_file(p, get_file_identity(p))
             else:
@@ -349,8 +392,8 @@ class TaskToolbox:
         return payload["finish"]()
 
     def _progress(self, phase: str):
-        def _cb(done: int, total: int):
-            self.state.set_progress(phase, done, total)
+        def _cb(done: int, total: int, eta: Optional[float] = None):
+            self.state.set_progress(phase, done, total, eta)
             if self.on_progress:
                 self.on_progress()
         return _cb
@@ -387,6 +430,57 @@ class TaskToolbox:
     def _t_update_plan(self, steps=None) -> ToolOutcome:
         self.state.plan = _str_list(steps)
         return ToolOutcome("Plan recorded.")
+
+    def _t_define_task(self, objective: str = "", deliverable: str = "", target: str = "", likely_forms=None,
+                       unlikely_forms=None, scope=None, constraints=None, success_checks=None, strategy=None,
+                       open_questions=None) -> ToolOutcome:
+        brief = TaskBrief(
+            objective=(objective or "").strip(), deliverable=(deliverable or "").strip(), target=(target or "").strip(),
+            likely_forms=_str_list(likely_forms), unlikely_forms=_str_list(unlikely_forms), scope=_str_list(scope),
+            constraints=_str_list(constraints), success_checks=_str_list(success_checks),
+            strategy=_str_list(strategy), open_questions=_str_list(open_questions),
+        )
+        problems = brief.problems()
+        if problems:
+            return ToolOutcome("Brief not accepted: " + "; ".join(problems) + ". Call define_task again.", ok=False)
+        self.state.brief = brief.to_dict()
+        if brief.strategy and not self.state.plan:
+            self.state.plan = list(brief.strategy)
+        self.state.record("define_task", brief.objective)
+        out = [f"Brief recorded. Objective: {brief.objective}. Done when: {brief.deliverable}."]
+        if brief.likely_forms:
+            out.append(f"File forms to examine (if this is a file task): {', '.join(brief.extensions())}.")
+        out.append("Next: assess the environment before acting (survey_folders for files; get_active_window / "
+                   "uia_list for apps), then follow the cheapest reliable strategy.")
+        if brief.open_questions:
+            out.append("You listed open questions: ask_user only if the answer changes what you will do.")
+        return ToolOutcome(" ".join(out))
+
+    def _t_survey_folders(self, folders=None, recursive=True) -> ToolOutcome:
+        roots, errors = self._resolve_folders(folders)
+        if not roots:
+            return ToolOutcome("No usable folder. " + " ".join(errors), ok=False)
+        brief = self.brief or TaskBrief(objective="(no brief)")
+        cached = [p for p in self._keys]
+        res = survey_mod.survey(roots, brief.extensions(), brief.target_words(), recursive=bool(recursive), cached=cached)
+        sid = self.state.new_set_id("candidates")
+        self.state.add_set(ResultSet(sid, "candidates", f"candidates in {', '.join(map(display_path, roots))}",
+                                     [dict(c) for c in res.candidates],
+                                     {"roots": roots, "recursive": bool(recursive), "total_files": res.total_files,
+                                      "excluded": dict(res.excluded), "estimate_seconds": res.estimate_seconds,
+                                      "collections": [(c.path, c.kind, c.files, c.excluded) for c in res.collections]}))
+        lines = [f"{sid}: " + survey_mod.describe(res)[0]] + survey_mod.describe(res)[1:]
+        lines.append(f"Reading all {len(res.candidates)} candidates should take {format_duration(res.estimate_seconds)} "
+                     "(images need OCR and are slower).")
+        named = [c for c in res.candidates if "name matches" in c["why"]][:10]
+        if named:
+            lines.append("Names that match the target: " + ", ".join(os.path.basename(c["path"]) for c in named))
+        lines.append(f"Next: scan_documents(from_set='{sid}') — candidates are ordered most-likely first; you can "
+                     "scan kinds=['document'] first and images after.")
+        if errors:
+            lines.append("Folder problems: " + " ".join(errors))
+        self.state.record("survey_folders", lines[0])
+        return ToolOutcome("\n".join(lines))
 
     def _t_ask_user(self, question: str = "") -> ToolOutcome:
         q = (question or "").strip() or "How should I continue?"
@@ -508,20 +602,58 @@ class TaskToolbox:
         self.state.record("find_files", f"{len(files)} files")
         return ToolOutcome(f"{rs.set_id}: {len(files)} files.\n" + "\n".join(lines) + more + (("\nNotes: " + "; ".join(notes)) if notes else ""))
 
-    def _t_scan_documents(self, folders=None, from_set=None, include_images=False, recursive=True) -> ToolOutcome:
+    def _t_scan_documents(self, folders=None, from_set=None, include_images=False, recursive=True, kinds=None) -> ToolOutcome:
         paths = None
+        brief = self.brief
+        extensions = list(brief.extensions()) if brief else None
+        include_images = bool(include_images) or bool(brief and brief.includes_images)
+        if extensions is not None and not include_images:
+            extensions = [e for e in extensions if e not in IMAGE_EXTENSIONS]
+        survey_meta = None
         if from_set:
             src = self._set(from_set)
             if src is None:
                 return ToolOutcome(f"Unknown set '{from_set}'.", ok=False)
-            paths = src.paths()
-            roots = sorted({os.path.dirname(p) for p in paths})
+            want = {k.strip().lower() for k in _str_list(kinds)}
+            items = [it for it in src.items if not want or it.get("kind", "document") in want]
+            paths = [it["path"] for it in items]
+            if src.kind == "candidates":
+                survey_meta = src.meta
+                roots = list(src.meta.get("roots", [])) or sorted({os.path.dirname(p) for p in paths})
+                recursive = src.meta.get("recursive", True)
+            else:
+                roots = sorted({os.path.dirname(p) for p in paths})
             errors = []
         else:
             roots, errors = self._resolve_folders(folders)
             if not roots:
                 return ToolOutcome("No usable folder. " + " ".join(errors), ok=False)
-        payload = {"roots": roots, "paths": paths, "include_images": bool(include_images), "recursive": bool(recursive), "errors": errors}
+        payload = {"roots": roots, "paths": paths, "include_images": include_images, "recursive": bool(recursive),
+                   "errors": errors, "extensions": extensions}
+        if survey_meta is not None and paths is not None:
+            # A survey already chose the candidates: one folder-level approval covers exactly that selection
+            ungranted = [r for r in roots if not self._folder_granted(r, bool(recursive))]
+            if not ungranted:
+                return self._run_scan(payload)
+            docs = sum(1 for p in paths if os.path.splitext(p)[1].lower() not in IMAGE_EXTENSIONS)
+            imgs = len(paths) - docs
+            skipped = sum(n for n in survey_meta.get("excluded", {}).values())
+            groups = [c for c in survey_meta.get("collections", []) if c[3]]
+            where = ", ".join(display_path(r) for r in roots)
+            what = f"{docs} documents" + (f" and {imgs} images" if imgs else "")
+            eta = format_duration(pre_estimate(paths, self._keys))
+            q = f"May I read the {what} in {where} that could be relevant? I read them here on your computer."
+            if groups:
+                q += (f" I'll skip {len(groups)} folder{'s' if len(groups) != 1 else ''} that look like datasets, "
+                      f"code or model files")
+                q += f", and {skipped} files in total that can't be what you're looking for." if skipped else "."
+            elif skipped:
+                q += f" I'll skip {skipped} files that can't be what you're looking for."
+            q += f" It should take {eta}."
+            return ToolOutcome("", approval=ApprovalRequest(
+                "read", q, {**payload, "folder_grant": True},
+                frozenset({"read", "scan", "check", "them", "all", "documents", "files", "it", "go"}),
+                tool_name="scan_documents", estimate_text=f"Reading them should take {eta}."))
         if paths is not None:  # specific files: each needs its own grant (a folder grant may cover them)
             ungranted = [p for p in paths if not self.state.is_read_granted(p, get_file_identity(p))]
         else:
@@ -554,6 +686,7 @@ class TaskToolbox:
         report: ScanReport = self.scanner.scan(
             payload["roots"], include_images=payload.get("include_images", False), recursive=payload.get("recursive", True),
             paths=payload.get("paths"), progress=self._progress("Reading documents"), cancel=self.cancel_event,
+            extensions=payload.get("extensions"),
         )
         sid = self.state.new_set_id("scan")
         self._docs[sid] = {r.path: r.text for r in report.records if r.status == "ok"}
@@ -579,6 +712,12 @@ class TaskToolbox:
         lines = [f"{sid}: {c['eligible']} eligible documents. Read {c['readable']}, empty {c['empty']}, "
                  f"unreadable {c['unreadable']}, skipped {c['skipped']}. Every file accounted for: {report.accounted()}. "
                  f"Coverage complete: {report.complete()}" + (f" (NOT complete: {', '.join(incomplete)})" if incomplete else "") + "."]
+        if report.excluded:
+            kinds = {}
+            for _p, why in report.excluded:
+                kinds[why] = kinds.get(why, 0) + 1
+            lines.append("Not read because they are not a form this task needs: "
+                         + "; ".join(f"{n} {w}" for w, n in sorted(kinds.items(), key=lambda kv: -kv[1])[:6]) + ".")
         if partly:
             lines.append(f"{partly} long document(s) were only partly read (sampled pages); a 'no match' for them is "
                          "not certain.")

@@ -17,7 +17,8 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 from tanvi.tasks.doc_index import DocumentIndex
 from tanvi.tasks.extract import Extraction, extract_document
-from tanvi.tasks.scope import DOCUMENT_EXTENSIONS, IMAGE_EXTENSIONS, walk_files
+from tanvi.tasks.estimate import ThroughputEstimator, file_cost
+from tanvi.tasks.scope import DOCUMENT_EXTENSIONS, IMAGE_EXTENSIONS, is_sensitive_file, walk_files
 from tanvi.utils.logger import get_logger
 
 logger = get_logger("Scanner")
@@ -54,6 +55,7 @@ class ScanReport:
     elapsed: float = 0.0
     from_cache: int = 0
     denied_roots: List[tuple] = field(default_factory=list)  # (folder, reason): never silently ignored
+    excluded: List[tuple] = field(default_factory=list)  # (path, reason): not eligible for this task, never read
 
     def by_status(self, status: str) -> List[DocRecord]:
         return [r for r in self.records if r.status == status]
@@ -119,11 +121,21 @@ class DocumentScanner:
     ) -> ScanReport:
         started = time.monotonic()
         report = ScanReport(roots=list(roots))
+        exts = tuple(e.lower() for e in extensions) if extensions else DOCUMENT_EXTENSIONS + (IMAGE_EXTENSIONS if include_images else ())
         if paths is not None:
-            candidates = [os.path.abspath(p) for p in paths]
-            skipped = []
+            # An explicit list is filtered exactly like a folder walk: only readable document types are read;
+            # everything else (programs, models, datasets, videos...) is excluded with a reason, never queued.
+            candidates, skipped = [], []
+            for p in paths:
+                full = os.path.abspath(p)
+                ext = os.path.splitext(full)[1].lower()
+                if ext not in exts:
+                    report.excluded.append((full, f"not a document type for this task ({ext or 'no extension'})"))
+                elif is_sensitive_file(full):
+                    skipped.append((full, "may contain secrets"))
+                else:
+                    candidates.append(full)
         else:
-            exts = tuple(extensions) if extensions else DOCUMENT_EXTENSIONS + (IMAGE_EXTENSIONS if include_images else ())
             walk = walk_files(roots, extensions=exts, recursive=recursive, max_files=max_files)
             candidates, skipped, report.truncated = walk.files, walk.skipped, walk.truncated
             report.denied_roots = list(walk.denied_roots)
@@ -134,6 +146,18 @@ class DocumentScanner:
         report.records.extend(todo)
         total, done = len(todo), 0
         lock = threading.Lock()
+        costs = {}
+        for rec in todo:
+            cached = False
+            if self.index is not None:
+                try:
+                    st = os.stat(rec.path)
+                    cached = self.index.get(rec.path, int(st.st_size), int(st.st_mtime_ns)) is not None
+                except OSError:
+                    pass
+            costs[rec.path] = (file_cost(rec.path), cached)
+        estimator = ThroughputEstimator(sum(0.0 if c else u for u, c in costs.values()))
+        self.last_estimator = estimator
 
         def _work(rec: DocRecord) -> bool:
             if cancel is not None and cancel.is_set():
@@ -141,22 +165,35 @@ class DocumentScanner:
                 return False
             return self._extract_one(rec)
 
-        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+        pool = ThreadPoolExecutor(max_workers=self.workers)
+        try:
             futures = {pool.submit(_work, rec): rec for rec in todo}
             for fut in as_completed(futures):
                 rec = futures[fut]
+                was_cached = False
                 try:
-                    if fut.result():
+                    was_cached = bool(fut.result())
+                    if was_cached:
                         report.from_cache += 1
                 except Exception as e:
                     rec.status, rec.reason = "unreadable", f"reading failed ({type(e).__name__})"
+                units, _ = costs.get(rec.path, (1.0, False))
+                estimator.done(0.0 if was_cached else units, was_cached)
                 with lock:
                     done += 1
                     if progress:
                         try:
+                            progress(done, total, estimator.eta_seconds() if estimator.stable else None)
+                        except TypeError:
                             progress(done, total)
                         except Exception:
                             pass
+                if cancel is not None and cancel.is_set():
+                    for f in futures:
+                        f.cancel()  # queued files are dropped at once; only files mid-read finish
+                    break
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
         for rec in todo:
             if rec.status == "pending":
                 rec.status, rec.reason = "skipped", "cancelled"
