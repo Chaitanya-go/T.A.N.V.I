@@ -133,11 +133,16 @@ class DocumentScanner:
             except Exception as e:  # cache problems must never fail a scan
                 logger.debug(f"Index read skipped: {type(e).__name__}")
                 ex, store = None, True
+        else:
+            fp = file_digest(rec.path)
         cached = ex is not None
         if ex is None:
             ex = self.extractor(rec.path)
         now = get_file_identity(rec.path)
-        if now is None or (now[2], now[3]) != (rec.size, rec.mtime_ns) or (expected is not None and now != tuple(expected)):
+        fp_now = file_digest(rec.path) if fp else ""
+        if (now is None or (now[2], now[3]) != (rec.size, rec.mtime_ns)
+                or (expected is not None and now != tuple(expected))
+                or (fp and fp_now != fp)):
             rec.status, rec.reason = "skipped", "changed while it was being read"
             return False
         rec.status = ex.status if ex.status in ("ok", "empty", "unreadable") else "unreadable"

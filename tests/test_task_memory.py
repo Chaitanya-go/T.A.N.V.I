@@ -408,3 +408,267 @@ def test_correction_given_while_declining_is_learned(downloads, tmp_path):
     assert any(o.startswith("Recorded: cert_template.pdf is NOT certificate") for o in outputs), outputs
     assert s.memory.concepts() == [("certificate", 1, 0)]
     assert not os.path.exists(os.path.join(downloads, "certificates", "cert_template.pdf"))
+
+
+# ───────────────────────────── Phase 5 review fixes ─────────────────────────────
+
+def test_cloud_consent_not_bypassed_by_keep_local_plus_eta(downloads, tmp_path):
+    from tanvi.tasks.confirm import yes_with_time_question
+
+    assert not yes_with_time_question("Yes, keep it local, and how long will it take?")
+
+    s = Stores(tmp_path / "data")
+    cloud_calls = []
+
+    def cloud(prompt):
+        cloud_calls.append(prompt)
+        return json.dumps({"results": []})
+
+    def unsure_local(prompt):
+        out = []
+        for doc_id in re.findall(r'<document id="([^"]+)"', prompt):
+            out.append({"id": doc_id, "verdict": "possible", "confidence": 0.5, "reason": "uncertain"})
+        return json.dumps({"results": out})
+    unsure_local.batch_size = 8
+    unsure_local.backend = "fake-local"
+
+    planner = ScriptedPlanner([
+        [("define_task", CERT_BRIEF)],
+        [("scan_documents", {"folders": [downloads]})],
+        [("classify_documents", {"scan_set": "scan_1", **CERT_CRIT})],
+        [("finish_task", {"summary": "Kept documents local; uncertain ones need your review.", "blocked": True})],
+    ])
+    m = TaskManager(
+        llm_factory=lambda: planner,
+        notify=lambda _t: None,
+        scanner=s.scanner,
+        analyst_factory=lambda: DocumentAnalyst(judge=unsure_local, cloud_judge=cloud, mode="hybrid"),
+    )
+    m.start_task("find my certificates")
+    _wait(lambda: m.engine.pending is not None and m.engine.pending.kind == "read")
+    m.route("yes")
+    _wait(lambda: m.engine.pending is not None and m.engine.pending.kind == "cloud")
+    reply = m.route("Yes, keep it local, and how long will it take?")
+    assert "keep everything on this computer" in reply.lower()
+    _wait(lambda: not m.active)
+    assert cloud_calls == [] and m.state.cloud_declined and not m.state.cloud_consent
+
+
+def test_cross_drive_undo_integrity_and_missing_fingerprint_fail_safe(downloads, tmp_path, monkeypatch):
+    import shutil
+    from tanvi.tasks import fileops
+
+    src = os.path.join(downloads, "python_cert.pdf")
+    before = fileops.file_digest(src)
+    rec = fileops.execute_plan(fileops.plan_transfer("move", [src], str(tmp_path / "dest")))
+    moved = rec.items[0].dest
+    assert os.path.isfile(moved) and not os.path.exists(src)
+
+    real_rename = os.rename
+    real_copy2 = shutil.copy2
+
+    def xdrive_rename(a, b):
+        if os.path.abspath(a) == os.path.abspath(moved):
+            err = OSError("different drive")
+            err.winerror = 17
+            raise err
+        return real_rename(a, b)
+
+    def corrupt_copy(a, b, *args, **kwargs):
+        real_copy2(a, b, *args, **kwargs)
+        data = bytearray(open(b, "rb").read())
+        data[len(data) // 2] ^= 0xFF
+        open(b, "wb").write(bytes(data))
+        return b
+
+    monkeypatch.setattr(fileops.os, "rename", xdrive_rename)
+    monkeypatch.setattr(fileops.shutil, "copy2", corrupt_copy)
+    ok, msg = fileops.undo_operation(rec.op_id)
+    assert not ok and "intact file was kept" in msg
+    assert os.path.isfile(moved) and fileops.file_digest(moved) == before
+    assert not os.path.exists(src)
+    assert fileops.load_operation(rec.op_id).undone is False
+
+    # Missing fingerprint must fail safely without moving or deleting the source
+    monkeypatch.setattr(fileops, "file_digest", lambda _p: "")
+    plan = fileops.plan_transfer("move", [moved], str(tmp_path / "dest2"))
+    rec2 = fileops.execute_plan(plan)
+    assert rec2.items[0].status == "failed" and "unavailable" in rec2.items[0].reason
+    assert os.path.isfile(moved) and not os.path.exists(rec2.items[0].dest)
+
+
+def test_sort_goal_cannot_forge_correction_or_wipe_all_and_dry_run_blocks_memory(downloads, stores):
+    st, tb = stores.task("Sort all my certificates")
+    scan_and_classify(tb, downloads)
+    stores.memory.learn("fp-med", "medical bill", True, "user", note="doctor receipt")
+
+    bad_corr = tb.execute("remember_correction", {
+        "files": ["invoice.pdf"], "label": "certificate", "belongs": True, "user_words": "all my certificates",
+    })
+    assert not bad_corr.ok and stores.memory.facts_for(["fp-med"], "medical bill")
+
+    bad_forget = tb.execute("forget_memory", {"label": "", "user_words": "all my certificates"})
+    assert not bad_forget.ok and stores.memory.facts_for(["fp-med"], "medical bill")
+
+    # Even explicit forget-all with global wording is rejected if the user only asked to sort certificates
+    st.user_said.append("forget all my certificates")
+    bad_global = tb.execute("forget_memory", {"label": "", "user_words": "forget all my certificates"})
+    assert not bad_global.ok and stores.memory.facts_for(["fp-med"], "medical bill")
+
+    # Dry-run blocks both remembering and forgetting even with genuine user words
+    dry_st = TaskState(goal="forget everything and mark workshop as certificate")
+    dry_st.user_said.append("the workshop one is a certificate")
+    dry_tb = TaskToolbox(dry_st, scanner=stores.scanner, analyst=DocumentAnalyst(judge=stores.judge, mode="local"),
+                         memory=stores.memory, is_dry_run=lambda: True, require_brief=True)
+    assert dry_tb.execute("define_task", CERT_BRIEF).ok
+    scan_and_classify(dry_tb, downloads)
+    dry_rem = dry_tb.execute("remember_correction", {
+        "files": ["workshop.pdf"], "label": "certificate", "belongs": True,
+        "user_words": "the workshop one is a certificate",
+    })
+    assert "Dry-run" in dry_rem.output
+    assert stores.memory.facts_for(["fp-med"], "medical bill")
+    assert all(f.fingerprint != dry_tb._fps.get(os.path.join(downloads, "workshop.pdf"))
+               for f in stores.memory.facts_for(dry_tb._fps.values(), "certificate").values())
+    dry_fgt = dry_tb.execute("forget_memory", {"label": "", "user_words": "forget everything"})
+    assert "Dry-run" in dry_fgt.output
+    assert stores.memory.facts_for(["fp-med"], "medical bill")
+
+
+def test_unrelated_or_private_memory_labels_never_leak_to_cloud_planner(stores):
+    stores.memory.learn("fp-med", "hiv medical lab report", True, "user")
+    stores.memory.learn("fp-tax", "tax return", True, "approved")
+    stores.memory.learn("fp-cert", "certificate", True, "approved")
+
+    st = TaskState(goal="sort my certificates")
+    tb = TaskToolbox(st, scanner=stores.scanner, analyst=DocumentAnalyst(judge=stores.judge, mode="local"),
+                     memory=stores.memory, planner_is_cloud=True, require_brief=True)
+    out = tb.execute("define_task", CERT_BRIEF)
+    assert "'certificate'" in out.output
+    assert "medical" not in out.output.lower() and "hiv" not in out.output.lower() and "tax" not in out.output.lower()
+
+
+def test_same_size_same_mtime_replacement_invalidates_scan_classify_and_transfer(downloads, stores):
+    target = os.path.join(downloads, "python_cert.pdf")
+    _write_pdf(target, REAL + " " * 80)
+    raw = open(target, "rb").read()
+    size = len(raw)
+    stat_before = os.stat(target)
+
+    st, tb = stores.task()
+    scan_res = run(tb, "scan_documents", {"folders": [downloads]})
+    scan_id = set_id(scan_res.output, "scan")
+    cls_res = run(tb, "classify_documents", {"scan_set": scan_id, **CERT_CRIT})
+    cls_id = set_id(cls_res.output, "classify")
+    assert verdicts(st, cls_id)["python_cert.pdf"]["verdict"] == "match"
+
+    # Replace python_cert.pdf on disk with an invoice PDF of IDENTICAL byte size and IDENTICAL timestamp
+    _write_pdf(target, INVOICE)
+    cur_bytes = open(target, "rb").read()
+    assert len(cur_bytes) < size
+    cur_bytes = cur_bytes + b"\n" + b"%" * (size - len(cur_bytes) - 1)
+    with open(target, "wb") as fh:
+        fh.write(cur_bytes)
+    os.utime(target, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns))
+    assert os.path.getsize(target) == size and os.stat(target).st_mtime_ns == stat_before.st_mtime_ns
+
+    # Cached index, transfer planning and fresh scan must all reject the replaced file
+    assert stores.index.lookup(target, size, stat_before.st_mtime_ns) is None
+    move_out = tb.execute("move_files", {"destination": "certificates", "set_id": cls_id})
+    if move_out.approval is not None:
+        assert "python_cert.pdf" not in move_out.approval.question
+    else:
+        assert "changed" in move_out.output or "No files" in move_out.output
+    direct_move = tb.execute("move_files", {"destination": "certificates", "paths": [target]})
+    assert not direct_move.ok and direct_move.approval is None and "changed" in direct_move.output
+
+    st2, tb2 = stores.task()
+    cls2 = scan_and_classify(tb2, downloads)
+    assert verdicts(st2, set_id(cls2.output, "classify"))["python_cert.pdf"]["verdict"] == "no_match"
+
+
+def test_narrow_constraints_prevent_blind_memory_reuse_and_learning_binds_to_source_set(downloads, stores):
+    # 1. User marks workshop.pdf as a broad "certificate" in Task 1
+    st1, tb1 = stores.task()
+    scan_and_classify(tb1, downloads)
+    st1.user_said.append("the workshop one is a certificate")
+    assert tb1.execute("remember_correction", {
+        "files": ["workshop.pdf"], "label": "certificate", "belongs": True,
+        "user_words": "the workshop one is a certificate",
+    }).ok
+
+    # 2. Task 2 asks for Python completion certificates only: workshop.pdf must NOT be accepted from memory
+    st2 = TaskState(goal="move only my Python completion certificates into certificates")
+    tb2 = TaskToolbox(st2, scanner=stores.scanner, analyst=DocumentAnalyst(judge=stores.judge, mode="local", cache=stores.cache),
+                      memory=stores.memory, require_brief=True)
+    assert tb2.execute("define_task", {
+        **CERT_BRIEF,
+        "objective": "Move only Python completion certificates into certificates",
+        "target": "Python completion certificates",
+        "constraints": ["Only completion certificates for Python courses", "Exclude attendance workshops"],
+    }).ok
+    scan2 = run(tb2, "scan_documents", {"folders": [downloads]})
+    cls2 = run(tb2, "classify_documents", {
+        "scan_set": set_id(scan2.output, "scan"),
+        "label": "certificate",
+        "description": "Python course completion certificates only",
+        "positive_signals": ["python", "completed", "completion"],
+        "negative_signals": ["workshop", "attended"],
+    })
+    v2 = verdicts(st2, set_id(cls2.output, "classify"))
+    assert v2["workshop.pdf"]["verdict"] == "no_match" and v2["workshop.pdf"]["stage"] != "memory"
+    assert v2["python_cert.pdf"]["verdict"] == "match"
+
+    # 3. Approving transfer of one classification set must store ONLY that classification's label
+    st3, tb3 = stores.task("file my documents")
+    s3 = run(tb3, "scan_documents", {"folders": [downloads]})
+    scan3 = set_id(s3.output, "scan")
+    c_receipt = run(tb3, "classify_documents", {
+        "scan_set": scan3, "label": "billing document", "description": "invoices and bills",
+        "positive_signals": ["invoice", "amount due"], "negative_signals": ["certificate"],
+    })
+    receipt_cid = set_id(c_receipt.output, "classify")
+    for it in st3.result_sets[receipt_cid].items:
+        if os.path.basename(it["path"]) == "invoice.pdf":
+            it.update({"verdict": "match", "needs_review": False})
+        else:
+            it.update({"verdict": "no_match", "needs_review": False})
+    c_other = run(tb3, "classify_documents", {
+        "scan_set": scan3, "label": "tax document", "description": "tax filings",
+        "positive_signals": ["tax"], "negative_signals": [],
+    })
+    other_cid = set_id(c_other.output, "classify")
+    for it in st3.result_sets[other_cid].items:
+        if os.path.basename(it["path"]) == "invoice.pdf":
+            it.update({"verdict": "match", "needs_review": False})
+
+    moved = run(tb3, "move_files", {"destination": "bills", "set_id": receipt_cid})
+    assert moved.ok and "Moved 1 of 1" in moved.output
+    learned = {lbl for lbl, _u, _a in stores.memory.concepts()}
+    assert "billing document" in learned and "tax document" not in learned
+
+
+@pytest.mark.parametrize("bad_answer", [
+    # Duplicate criterion leaves second check unverified
+    {"checks": [
+        {"check": CERT_BRIEF["success_checks"][0], "met": True, "evidence": "moved 2 files"},
+        {"check": CERT_BRIEF["success_checks"][0], "met": True, "evidence": "moved 2 files"},
+    ], "achieved": True, "unmet": [], "next_steps": [], "needs_user": ""},
+    # Unrelated check instead of actual second criterion
+    {"checks": [
+        {"check": CERT_BRIEF["success_checks"][0], "met": True, "evidence": "moved 2 files"},
+        {"check": "weather forecast checked", "met": True, "evidence": "sunny"},
+    ], "achieved": True, "unmet": [], "next_steps": [], "needs_user": ""},
+    # Requests user clarification while claiming achieved=True
+    {"checks": [
+        {"check": CERT_BRIEF["success_checks"][0], "met": True, "evidence": "moved 2 files"},
+        {"check": CERT_BRIEF["success_checks"][1], "met": True, "evidence": "journal shows 2"},
+    ], "achieved": True, "unmet": [], "next_steps": [], "needs_user": "Should I include the workshop PDF?"},
+])
+def test_goal_verification_rejects_duplicate_unrelated_or_clarification_answers(bad_answer):
+    from tanvi.tasks.verify import GoalChecker
+
+    st = TaskState(goal="put my certificates in certificates")
+    st.brief = dict(CERT_BRIEF)
+    v = GoalChecker(lambda _p: json.dumps(bad_answer)).verify(st, None, "Done.")
+    assert not v.achieved

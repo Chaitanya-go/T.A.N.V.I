@@ -59,6 +59,52 @@ def quote_is_from_user(quote: str, said: Sequence[str]) -> bool:
     return any(q in _norm_words(s) for s in said if s)
 
 
+_CORRECTION_POS = re.compile(
+    r"\b(?:is|are|was|were|be|counts?|belong(?:s)?|include(?:d)?|classif(?:y|ied)|treat|mark|actually|"
+    r"correction|confirm(?:ed)?|yes|too|also|one\s+is)\b",
+    re.IGNORECASE,
+)
+_CORRECTION_NEG = re.compile(
+    r"\b(?:not|isn'?t|aren'?t|wasn'?t|weren'?t|doesn'?t|don'?t|didn'?t|won'?t|can'?t|cannot|"
+    r"no|never|wrong|incorrect|exclude|skip|leave\s+out|neither|instead)\b",
+    re.IGNORECASE,
+)
+_FORGET_VERB = re.compile(r"\b(?:forget|erase|clear|wipe|reset|remove|delete|drop)\b", re.IGNORECASE)
+_FORGET_GLOBAL = re.compile(
+    r"\b(?:everything|all\s+(?:memory|memories|facts|decisions|learned|what\s+you\s+(?:learned|know|remember(?:ed)?)|"
+    r"you\s+(?:learned|know|remember(?:ed)?)|of\s+(?:it|them|that))|forget\s+all(?:\s*$|[,.!?]))",
+    re.IGNORECASE,
+)
+_FORGET_TARGET = re.compile(
+    r"\b(?:memory|memories|learned|remember(?:ed)?|decisions?|facts?|corrections?|everything|"
+    r"what\s+you\s+(?:learned|know|remember(?:ed)?))\b",
+    re.IGNORECASE,
+)
+
+
+def has_correction_intent(quote: str, belongs: bool) -> bool:
+    """User words must explicitly express inclusion/classification or exclusion, not a plain task command."""
+    t = (quote or "").strip()
+    if len(_norm_words(t).split()) < 2:
+        return False
+    if belongs:
+        return bool(_CORRECTION_POS.search(t))
+    return bool(_CORRECTION_NEG.search(t))
+
+
+def has_forget_intent(quote: str, label: str = "") -> bool:
+    """User words must explicitly ask to forget/erase memory, and clearing everything requires global scope."""
+    t = (quote or "").strip()
+    if not _FORGET_VERB.search(t):
+        return False
+    if not (label or "").strip():
+        return bool(_FORGET_GLOBAL.search(t))
+    if _FORGET_TARGET.search(t):
+        return True
+    ck = concept_key(label)
+    return bool(ck and set(ck.split()) <= set(concept_key(t).split()))
+
+
 @dataclass
 class Fact:
     fingerprint: str

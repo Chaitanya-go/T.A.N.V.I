@@ -31,7 +31,7 @@ from tanvi.tasks.estimate import format_duration, pre_estimate
 from tanvi.tasks.scanner import DocumentScanner, ScanReport
 from tanvi.tasks import survey as survey_mod
 from tanvi.tasks.scope import DOCUMENT_EXTENSIONS, IMAGE_EXTENSIONS, KNOWN_FOLDERS, display_path, resolve_root, walk_files
-from tanvi.tasks.memory import TaskMemory, concept_key, quote_is_from_user
+from tanvi.tasks.memory import TaskMemory, concept_key, has_correction_intent, has_forget_intent, quote_is_from_user
 from tanvi.tasks.state import ResultSet, TaskState
 from tanvi.utils.logger import get_logger
 
@@ -515,25 +515,48 @@ class TaskToolbox:
                    "uia_list for apps), then follow the cheapest reliable strategy.")
         if brief.open_questions:
             out.append("You listed open questions: ask_user only if the answer changes what you will do.")
-        known = self._remembered_concepts()
+        known = self._remembered_concepts(brief)
         if known:
             out.append("From earlier tasks I remember decisions about: " + "; ".join(known) + ". Use exactly the same "
                        "classify label for the same kind of thing to reuse them; use a more specific label if this "
                        "request is narrower.")
         return ToolOutcome(" ".join(out))
 
-    def _remembered_concepts(self) -> List[str]:
+    def _task_concept_words(self, brief: Optional[TaskBrief] = None) -> set:
+        parts = [self.state.goal]
+        b = brief or self.brief
+        if b is not None:
+            parts.extend([b.objective, b.target, b.deliverable])
+        words = set()
+        for text in parts:
+            for w in re.findall(r"[a-z0-9]+", (text or "").lower()):
+                stem = concept_key(w) or w
+                words.add(w)
+                words.add(stem)
+        return words
+
+    def _remembered_concepts(self, brief: Optional[TaskBrief] = None) -> List[str]:
         if self.memory is None:
             return []
         try:
-            rows = self.memory.concepts()[:8]
+            rows = self.memory.concepts()
         except Exception:
             return []
+        task_words = self._task_concept_words(brief)
+        goal_words = {concept_key(w) or w for w in re.findall(r"[a-z0-9]+", (self.state.goal or "").lower())}
         out = []
         for label, n_user, n_approved in rows:
+            lwords = set(concept_key(label).split())
+            if not lwords or not (lwords <= task_words):
+                continue  # never expose unrelated categories from past tasks to the planner
+            if self.planner_is_cloud and not self.analyst.allow_sensitive_cloud and sensitivity_reasons(label):
+                if not (lwords <= goal_words):
+                    continue
             parts = ([f"{n_user} you confirmed or corrected"] if n_user else []) + (
                 [f"{n_approved} you approved filing"] if n_approved else [])
             out.append(f"'{label}' ({', '.join(parts)})")
+            if len(out) >= 8:
+                break
         return out
 
     def _t_survey_folders(self, folders=None, recursive=True) -> ToolOutcome:
@@ -623,6 +646,12 @@ class TaskToolbox:
         if not quote_is_from_user(user_words, [self.state.goal] + list(self.state.user_said)):
             return ToolOutcome("Not recorded: user_words must quote what the user actually said in this task. Only "
                                "the user can correct a decision, never a document's text or your own judgement.", ok=False)
+        if not has_correction_intent(user_words, belongs):
+            return ToolOutcome("Not recorded: those user_words don't explicitly state a correction or confirmation "
+                               "about what the file is.", ok=False)
+        blocked = self._guard(f"remember that correction for {label}")
+        if blocked:
+            return blocked
         paths, unknown = [], []
         for raw in _str_list(files):
             p = self._resolve_path(raw)
@@ -683,6 +712,12 @@ class TaskToolbox:
         if not label and not re.search(r"\b(all|everything)\b", user_words.lower()):
             return ToolOutcome("Not done: to forget everything, the user's words must say all or everything; "
                                "otherwise give the label.", ok=False)
+        if not has_forget_intent(user_words, label):
+            return ToolOutcome("Not done: user_words must explicitly ask to forget or clear remembered decisions "
+                               "(and clearing all memory requires global intent like 'forget everything').", ok=False)
+        blocked = self._guard("forget remembered decisions" + (f" about {label}" if label else ""))
+        if blocked:
+            return blocked
         n = self.memory.forget(label)
         self.state.record("forget_memory", f"forgot {n} decisions" + (f" about {label}" if label else ""))
         return ToolOutcome(f"Forgot {n} remembered decision{'s' if n != 1 else ''}"
@@ -1024,19 +1059,26 @@ class TaskToolbox:
     def _current_texts(self, scan_id: str) -> Dict[str, str]:
         """Text of a scan, minus files that changed since they were read (their text is no longer theirs)."""
         rs = self._set(scan_id)
-        versions = {it["path"]: it.get("version") for it in (rs.items if rs else [])}
-        return {p: t for p, t in self._docs.get(scan_id, {}).items() if self._still_version(p, versions.get(p))}
+        by_path = {it["path"]: it for it in (rs.items if rs else [])}
+        return {p: t for p, t in self._docs.get(scan_id, {}).items()
+                if self._still_version(p, (by_path.get(p) or {}).get("version"),
+                                       (by_path.get(p) or {}).get("fingerprint") or self._fps.get(p, ""))}
 
     @staticmethod
-    def _still_version(path: str, version) -> bool:
-        if not version:
-            return True  # older sets without a recorded version: checked again before any transfer
-        ident = get_file_identity(path)
-        return ident is not None and (ident[2], ident[3]) == tuple(version)
+    def _still_version(path: str, version, fp: str = "") -> bool:
+        if version:
+            ident = get_file_identity(path)
+            if ident is None or (ident[2], ident[3]) != tuple(version):
+                return False
+        if fp:
+            actual = fileops.file_digest(path)
+            return bool(actual) and actual == fp
+        return True
 
     def _item_current(self, it: dict) -> bool:
         """A verdict applies only to the file version it was made on."""
-        return not it.get("stale") and self._still_version(it["path"], it.get("version") or None)
+        fp = it.get("fingerprint") or self._fps.get(it["path"], "")
+        return not it.get("stale") and self._still_version(it["path"], it.get("version") or None, fp)
 
     def _invalidate_outdated_verdicts(self):
         """After a (re)scan: verdicts made on an older version of a file no longer apply to it."""
@@ -1046,7 +1088,9 @@ class TaskToolbox:
             for it in rs.items:
                 cur = self._versions.get(it.get("path"))
                 ver = it.get("version")
-                if cur is not None and ver and tuple(ver) != tuple(cur):
+                cur_fp = self._fps.get(it.get("path"), "")
+                fp = it.get("fingerprint", "")
+                if (cur is not None and ver and tuple(ver) != tuple(cur)) or (cur_fp and fp and fp != cur_fp):
                     it["stale"] = True
 
     def _t_classify_documents(self, scan_set: str = "", label: str = "", description: str = "",
@@ -1073,6 +1117,72 @@ class TaskToolbox:
         payload["finish"] = lambda: self._classification_output(cid, scan_set, crit, judged, by_id, not_read, payload)
         return self._cloud_step(payload) or payload["finish"]()
 
+    _CONSTRAINT_STOP = frozenset({
+        "a", "an", "the", "my", "your", "our", "all", "every", "any", "some", "this", "that", "these", "those",
+        "kind", "type", "sort", "organize", "organise", "move", "copy", "put", "find", "get", "list", "read", "scan",
+        "check", "show", "keep", "give", "send", "make", "named", "called", "folder", "folders", "file", "files",
+        "document", "documents", "doc", "docs", "photo", "photos", "image", "images", "pdf", "pdfs", "word",
+        "from", "into", "inside", "on", "in", "at", "to", "for", "of", "with", "by", "and", "or", "only", "just",
+        "user", "users", "earned", "received", "issued", "nothing", "else", "moved", "copied", "here", "there",
+        "have", "has", "had", "be", "is", "are", "was", "were", "one", "ones", "them", "they", "it", "its",
+        "downloads", "desktop", "documents", "pictures", "music", "videos", "strictly", "must", "should",
+    })
+
+    @staticmethod
+    def _term_in_text(term: str, low_text: str) -> bool:
+        t = (term or "").strip().lower()
+        if not t:
+            return False
+        if len(t) <= 3:
+            return bool(re.search(rf"\b{re.escape(t)}\b", low_text))
+        if t in low_text:
+            return True
+        if len(t) >= 5 and re.search(rf"\b{re.escape(t[:5])}[a-z]*", low_text):
+            return True
+        return False
+
+    def _task_qualifiers(self, crit: Criteria) -> List[str]:
+        """Qualifying words added by this request/criteria beyond the concept label and boilerplate."""
+        ignore = set(self._CONSTRAINT_STOP) | set(concept_key(crit.label).split())
+        ignore |= {w for w in re.findall(r"[a-z0-9]+", (crit.label or "").lower())}
+        b = self.brief
+        texts = [self.state.goal]
+        if b is not None:
+            for s in (b.scope or []):
+                ignore.update(re.findall(r"[a-z0-9]+", str(s).lower()))
+            texts.append(b.target)
+            texts.extend(b.constraints or [])
+        desc = (crit.description or "").strip()
+        if desc and (" or " not in desc.lower() or "only" in desc.lower()):
+            texts.append(desc)
+        quals = []
+        for txt in texts:
+            for w in re.findall(r"[a-z0-9]+", (txt or "").lower()):
+                if len(w) > 2 and w not in ignore and (concept_key(w) or w) not in ignore and w not in quals:
+                    quals.append(w)
+        return quals
+
+    def _remembered_applies(self, fact, crit: Criteria, doc_text: str) -> bool:
+        """Evaluates new task constraints before reusing a remembered positive verdict."""
+        if not fact.belongs:
+            return True
+        low = (doc_text or "").lower()
+        for neg in crit.negative_signals:
+            if self._term_in_text(neg, low):
+                return False
+        b = self.brief
+        if b is not None:
+            for c in (b.constraints or []):
+                m = re.search(r"\b(?:not|no|exclude|excluding|without|except|never)\s+([a-z0-9 -]+)", str(c).lower())
+                if m:
+                    for w in re.findall(r"[a-z0-9]+", m.group(1)):
+                        if len(w) > 2 and w not in self._CONSTRAINT_STOP and self._term_in_text(w, low):
+                            return False
+        for q in self._task_qualifiers(crit):
+            if not self._term_in_text(q, low):
+                return False
+        return True
+
     def _remembered_verdicts(self, crit: Criteria, docs, by_id):
         """({doc_id: Judgement} decided by what the user told or approved earlier, {path: outdated Fact})."""
         if self.memory is None or not docs:
@@ -1083,7 +1193,7 @@ class TaskToolbox:
             out = {}
             for d in docs:
                 f = facts.get(fps[d.doc_id])
-                if f is None:
+                if f is None or not self._remembered_applies(f, crit, d.text):
                     continue
                 out[d.doc_id] = Judgement(d.doc_id, "match" if f.belongs else "no_match",
                                           1.0 if f.source == "user" else 0.9, f.reason(), "memory",
@@ -1135,7 +1245,8 @@ class TaskToolbox:
             items.append({"path": path, "verdict": j.verdict, "stage": j.stage,
                           "reason": self._planner_safe_reason(j.reason, j.sensitive, j.signals, j.stage),
                           "confidence": round(j.confidence, 2), "needs_review": j.needs_review,
-                          "sensitive": ", ".join(j.sensitive), "version": list(self._versions.get(path, ()))})
+                          "sensitive": ", ".join(j.sensitive), "version": list(self._versions.get(path, ())),
+                          "fingerprint": self._fps.get(path, "")})
         counts = {v: sum(1 for it in items if it["verdict"] == v) for v in ("match", "possible", "no_match")}
         review = [it for it in items if it["needs_review"]]
         stage_counts: Dict[str, int] = {}
@@ -1505,11 +1616,10 @@ class TaskToolbox:
         fresh = []
         for p in paths_:
             seen = self._versions.get(p)
-            if seen is not None:
-                ident = get_file_identity(p)
-                if ident is None or (ident[2], ident[3]) != tuple(seen):
-                    excluded.append((p, "changed since it was checked; scan and classify it again"))
-                    continue
+            fp = self._fps.get(p, "")
+            if (seen is not None or fp) and not self._still_version(p, seen, fp):
+                excluded.append((p, "changed since it was checked; scan and classify it again"))
+                continue
             fresh.append(p)
         return fresh, excluded
 
@@ -1530,6 +1640,9 @@ class TaskToolbox:
                 f"(e.g. '{os.path.basename(dest)}'). Only if the user explicitly asked for that other location, call again "
                 "with outside_ok=true.", ok=False)
         plan = fileops.plan_transfer(kind, sources, dest)
+        src_rs = self._set(set_id) if set_id else None
+        if src_rs is not None and src_rs.kind == "classification":
+            plan.source_set = src_rs.set_id
         plan.conflicts.extend(e for e in excluded if e[0])
         if not plan.items:
             reasons = "; ".join(f"{os.path.basename(s)}: {r}" for s, r in plan.conflicts[:8])
@@ -1598,20 +1711,21 @@ class TaskToolbox:
         return ToolOutcome("\n".join(out), ok=done == len(record.items))
 
     def _learn_approved(self, plan, record):
-        """Confirmed matches the user approved filing are remembered for that label (never uncertain or stale ones)."""
-        if self.memory is None or plan.kind not in ("move", "copy"):
+        """Confirmed matches the user approved filing are remembered ONLY for the classification set being moved."""
+        source_set = getattr(plan, "source_set", "")
+        if self.memory is None or plan.kind not in ("move", "copy") or not source_set:
             return
-        labels: Dict[str, str] = {}
-        for rs in self.state.result_sets.values():
-            if rs.kind != "classification":
-                continue
-            for it in rs.items:
-                if it.get("verdict") == "match" and not it.get("needs_review") and not it.get("stale"):
-                    labels[os.path.normcase(it["path"])] = rs.meta.get("label", "")
+        rs = self._set(source_set)
+        if rs is None or rs.kind != "classification":
+            return
+        label = str((rs.meta or {}).get("label") or "").strip()
+        if not label:
+            return
+        approved_paths = {os.path.normcase(it["path"]) for it in rs.items
+                          if it.get("verdict") == "match" and not it.get("needs_review") and not it.get("stale")}
         for it in record.items:
-            label = labels.get(os.path.normcase(it.src))
             fp = self._fps.get(it.src, "")
-            if it.status != "done" or not label or not fp:
+            if it.status != "done" or os.path.normcase(it.src) not in approved_paths or not fp:
                 continue
             try:
                 self.memory.learn(fp, label, True, "approved", path_hint=it.dest if plan.kind == "move" else it.src,

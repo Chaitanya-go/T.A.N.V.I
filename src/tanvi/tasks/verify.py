@@ -187,6 +187,61 @@ def _parse(raw: str) -> Optional[dict]:
     return obj
 
 
+_PLACEHOLDER_EVIDENCE = {"n/a", "na", "none", "nothing", "unknown", "unverified", "todo", "tbd", "pending"}
+_CHECK_STOPWORDS = frozenset({
+    "a", "an", "the", "all", "every", "any", "and", "or", "in", "on", "at", "to", "for", "of", "from", "into",
+    "is", "are", "was", "were", "be", "been", "being", "that", "this", "it", "no", "not", "none", "only", "found",
+})
+
+
+def _check_tokens(text: str) -> set:
+    return {w for w in re.findall(r"[a-z0-9]+", (text or "").lower()) if w not in _CHECK_STOPWORDS}
+
+
+def _check_matches(returned: str, expected: str) -> bool:
+    rn = " ".join(re.findall(r"[a-z0-9]+", (returned or "").lower()))
+    en = " ".join(re.findall(r"[a-z0-9]+", (expected or "").lower()))
+    if not rn or not en:
+        return False
+    if rn == en or en in rn or rn in en:
+        return True
+    rt, et = _check_tokens(returned), _check_tokens(expected)
+    if not rt or not et:
+        return False
+    inter = rt & et
+    return len(inter) / len(et) >= 0.6 and len(inter) / len(rt | et) >= 0.4
+
+
+def _valid_evidence(text: str) -> bool:
+    s = (text or "").strip().lower()
+    if not s or s in _PLACEHOLDER_EVIDENCE:
+        return False
+    return bool(re.search(r"[a-z0-9]", s))
+
+
+def _unmatched_checks(checks: List[dict], expected_checks: List[str]) -> Optional[str]:
+    """One-to-one matching between brief success_checks and checker items; rejects duplicates and unrelated items."""
+    seen_titles = set()
+    for c in checks:
+        norm = " ".join(re.findall(r"[a-z0-9]+", (c.get("check") or "").lower()))
+        if norm and norm in seen_titles:
+            return "duplicate success check in goal-checker answer"
+        if norm:
+            seen_titles.add(norm)
+    if not expected_checks:
+        return None if len(checks) >= 1 and len(seen_titles) == len(checks) else "the goal checker did not name every success check"
+    used = set()
+    for c in checks:
+        match_idx = next((i for i, exp in enumerate(expected_checks)
+                          if i not in used and _check_matches(c.get("check", ""), exp)), None)
+        if match_idx is None:
+            return "the goal checker returned duplicate or unrelated checks instead of matching each success check"
+        used.add(match_idx)
+    if len(used) != len(expected_checks):
+        return "the goal checker did not verify every success check one-to-one"
+    return None
+
+
 class GoalChecker:
     def __init__(self, check_fn: Optional[Callable[[str], str]] = None):
         self.check_fn = check_fn  # prompt -> JSON text, from a separate model call (no tools, fresh context)
@@ -210,19 +265,26 @@ class GoalChecker:
         if parsed is None:
             return GoalVerdict(False, ["the goal checker gave no valid answer, so the result could not be verified"],
                                source="checker answer invalid", unverified=True)
-        expected = len([c for c in (state.brief or {}).get("success_checks", []) if str(c).strip()])
+        expected_checks = [str(c).strip() for c in (state.brief or {}).get("success_checks", []) if str(c).strip()]
         checks = parsed["checks"]
         failed = [c["check"] or "a success check" for c in checks if not c["met"]]
+        needs_user = str(parsed.get("needs_user") or "").strip()
         if parsed["achieved"] is True:
-            if parsed["unmet"] or failed:  # contradictory: "achieved" with unmet requirements is not success
-                unmet = parsed["unmet"] + [f"not met: {f}" for f in failed]
-                return GoalVerdict(False, unmet, parsed["next_steps"], str(parsed.get("needs_user") or ""),
+            if parsed["unmet"] or failed or needs_user or parsed["next_steps"]:
+                # Contradictory: "achieved" alongside unmet checks, next steps or a question for the user
+                unmet = list(parsed["unmet"]) + [f"not met: {f}" for f in failed]
+                if needs_user:
+                    unmet.append(f"needs user clarification: {needs_user}")
+                if parsed["next_steps"] and not unmet:
+                    unmet.append("next steps remain unfinished")
+                return GoalVerdict(False, unmet, parsed["next_steps"], needs_user,
                                    source="checker (contradictory answer)")
-            if len(checks) < max(1, expected) or any(not c["evidence"] for c in checks):
-                return GoalVerdict(False, ["the goal checker did not give evidence for every success check, so the "
+            mismatch = _unmatched_checks(checks, expected_checks)
+            if mismatch or any(not _valid_evidence(c["evidence"]) for c in checks):
+                return GoalVerdict(False, [mismatch or "the goal checker did not give evidence for every success check, so the "
                                            "result could not be verified"], source="checker without evidence",
                                    unverified=True)
             return GoalVerdict(True, source="checker")
         unmet = parsed["unmet"] or [f"not met: {f}" for f in failed] or [
             "the goal checker found the goal not achieved but gave no reason"]
-        return GoalVerdict(False, unmet, parsed["next_steps"], str(parsed.get("needs_user") or ""), source="checker")
+        return GoalVerdict(False, unmet, parsed["next_steps"], needs_user, source="checker")

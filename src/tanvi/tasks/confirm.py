@@ -134,8 +134,10 @@ _NOT_JUST_A_QUESTION = re.compile(
 
 def yes_with_time_question(text: str) -> bool:
     """'Yes, and how long will it take?': an unconditional yes plus a question about duration, nothing else."""
+    if has_local_intent(text or "") or conditions_in(text or ""):
+        return False
     m = _AFFIRM_OPENER.match(text or "")
     if not m:
         return False
     rest = m.group(1)
-    return bool(_TIME_QUESTION.search(rest)) and not _NOT_JUST_A_QUESTION.search(rest) and not conditions_in(rest)
+    return bool(_TIME_QUESTION.search(rest)) and not _NOT_JUST_A_QUESTION.search(rest)

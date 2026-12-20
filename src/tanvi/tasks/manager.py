@@ -318,9 +318,10 @@ class TaskManager:
 
     def _yes_plus_question(self, text: str, req) -> Optional[str]:
         """'Yes, and how long will it take?' -> approve AND answer. Only a plain yes plus a question about
-        duration qualifies; anything else added to the yes ('but can you wait', 'show me the list first')
-        is handled by interpret_reply as not-a-yes."""
+        duration qualifies; privacy preferences ('keep it local') or restrictions go through interpret_reply."""
         if req.kind == "question" or not yes_with_time_question(text):
+            return None
+        if req.kind == "cloud" and has_local_intent(text):
             return None
         if mentioned_operations(text) - _ALLOWED_OPS.get(expected_operation(req), set()):
             return None

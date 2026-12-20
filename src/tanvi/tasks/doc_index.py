@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 from tanvi.tasks.extract import EXTRACTOR_VERSION, Extraction
+from tanvi.tasks.fileops import file_digest
 from tanvi.tasks.storage import task_data_dir
 
 
@@ -55,7 +56,9 @@ class DocumentIndex:
         return self.get(path, int(st.st_size), int(st.st_mtime_ns)) is not None
 
     def lookup(self, path: str, size: int, mtime_ns: int) -> Optional[Tuple[Extraction, str]]:
-        """(extraction, fingerprint or '') for this exact file version, or None."""
+        """(extraction, fingerprint or '') for this exact file version, or None if stale/changed on disk."""
+        import os
+
         with self._lock:
             row = self._conn.execute(
                 "SELECT size, mtime_ns, version, status, reason, pages, method, text, fingerprint FROM docs WHERE path = ?",
@@ -66,6 +69,10 @@ class DocumentIndex:
         r_size, r_mtime, version, status, reason, pages, method, text, fp = row
         if r_size != size or r_mtime != mtime_ns or version != EXTRACTOR_VERSION:
             return None
+        if fp and os.path.isfile(path):
+            actual = file_digest(path)
+            if not actual or actual != fp:
+                return None  # content replaced even though size and timestamp match
         return Extraction(status=status, text=text or "", pages=pages or 0, method=method or "", reason=reason or ""), fp or ""
 
     def get(self, path: str, size: int, mtime_ns: int) -> Optional[Extraction]:

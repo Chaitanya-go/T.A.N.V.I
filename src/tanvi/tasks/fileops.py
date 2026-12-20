@@ -36,6 +36,7 @@ class PlannedItem:
     post_identity: Optional[Tuple[int, int, int, int]] = None
     post_digest: str = ""
     pre_digest: str = ""  # fingerprint of the source, journaled BEFORE the file is touched (crash recovery evidence)
+    expected_digest: str = ""  # content digest bound at planning/approval time
 
 
 _DIGEST_LIMIT = 512 * 1024 * 1024
@@ -64,11 +65,13 @@ class TransferPlan:
     items: List[PlannedItem] = field(default_factory=list)
     conflicts: List[Tuple[str, str]] = field(default_factory=list)  # (src, reason) — not part of the plan
     create_destination: bool = False
+    source_set: str = ""  # classification set id this plan was built from, if any
 
     def digest(self) -> str:
         """What the user approves: kind, destination and each file's exact identity."""
         body = json.dumps(
-            [self.kind, os.path.normcase(self.destination), [(os.path.normcase(i.src), os.path.normcase(i.dest), i.identity) for i in self.items]],
+            [self.kind, os.path.normcase(self.destination),
+             [(os.path.normcase(i.src), os.path.normcase(i.dest), i.identity, i.expected_digest) for i in self.items]],
             sort_keys=True,
         )
         import hashlib
@@ -138,7 +141,7 @@ def plan_transfer(kind: str, sources: Sequence[str], destination: str) -> Transf
             plan.conflicts.append((src, f"a file named '{os.path.basename(src)}' is already there"))
             continue
         seen_dest.add(key)
-        plan.items.append(PlannedItem(src=src, dest=target, identity=get_file_identity(src)))
+        plan.items.append(PlannedItem(src=src, dest=target, identity=get_file_identity(src), expected_digest=file_digest(src)))
     return plan
 
 
@@ -165,7 +168,7 @@ def plan_rename(pairs: Sequence[Tuple[str, str]]) -> TransferPlan:
             plan.conflicts.append((src, f"'{new_name}' already exists"))
             continue
         seen.add(key)
-        plan.items.append(PlannedItem(src=src, dest=target, identity=get_file_identity(src)))
+        plan.items.append(PlannedItem(src=src, dest=target, identity=get_file_identity(src), expected_digest=file_digest(src)))
     return plan
 
 
@@ -254,10 +257,13 @@ class IntegrityError(OSError):
 
 def _verified_temp_copy(src: str, dest: str, expected_digest: str) -> str:
     """Copies src next to dest under a temporary name and checks it against the source's fingerprint.
-    A mismatch removes the temporary copy and raises IntegrityError; the source is never touched."""
+    Fails safely if no fingerprint is available or the copy doesn't match; the source is never touched."""
+    if not expected_digest:
+        raise IntegrityError(f"cannot verify copy of {os.path.basename(src)}: fingerprint unavailable")
     tmp = dest + f".tanvi-{uuid.uuid4().hex[:6]}.part"
     shutil.copy2(src, tmp)
-    if expected_digest and file_digest(tmp) != expected_digest:
+    actual = file_digest(tmp)
+    if not actual or actual != expected_digest:
         try:
             os.remove(tmp)
         except OSError:
@@ -274,14 +280,16 @@ def _move_noreplace(src: str, dest: str, expected_digest: str = ""):
     except OSError as e:
         if os.path.exists(dest) or getattr(e, "winerror", None) != 17:  # 17 = different drive
             raise
-        # Across drives: copy, verify the copy against the source's fingerprint, and only then remove the source
+        # Across drives: verify fingerprint is available, copy and verify BEFORE removing the source
+        expected_digest = expected_digest or file_digest(src)
         tmp = _verified_temp_copy(src, dest, expected_digest)
         try:
             os.rename(tmp, dest)
         except OSError:
             os.remove(tmp)
             raise
-        if expected_digest and file_digest(dest) != expected_digest:
+        actual = file_digest(dest)
+        if not actual or actual != expected_digest:
             os.remove(dest)
             raise IntegrityError(f"copy of {os.path.basename(src)} does not match the original")
         os.remove(src)
@@ -290,6 +298,7 @@ def _move_noreplace(src: str, dest: str, expected_digest: str = ""):
 def _copy_noreplace(src: str, dest: str, expected_digest: str = ""):
     if os.path.exists(dest):
         raise FileExistsError(dest)
+    expected_digest = expected_digest or file_digest(src)
     tmp = _verified_temp_copy(src, dest, expected_digest)
     try:
         os.rename(tmp, dest)
@@ -338,11 +347,15 @@ def execute_plan(plan: TransferPlan, abort_check=None) -> OperationRecord:
         if abort_check and abort_check():
             item.status, item.reason = "skipped", "stopped before this file"
             continue
-        if get_file_identity(item.src) != item.identity:
+        cur_digest = file_digest(item.src)
+        if get_file_identity(item.src) != item.identity or (item.expected_digest and cur_digest != item.expected_digest):
             item.status, item.reason = "skipped", "the file changed or moved after you approved"
             continue
+        if not cur_digest:
+            item.status, item.reason = "failed", "fingerprint verification is unavailable, so the original was not touched"
+            continue
         # Journal the exact file about to be touched, with its fingerprint, before touching it
-        item.status, item.pre_digest = "in_progress", file_digest(item.src)
+        item.status, item.pre_digest = "in_progress", cur_digest
         try:
             _save(record)
         except OSError as e:
@@ -368,7 +381,7 @@ def execute_plan(plan: TransferPlan, abort_check=None) -> OperationRecord:
         size_ok = os.path.isfile(item.dest) and (item.identity is None or os.path.getsize(item.dest) == item.identity[2])
         src_ok = plan.kind == "copy" or not os.path.exists(item.src)
         post_digest = file_digest(item.dest) if size_ok else ""
-        digest_ok = not item.pre_digest or post_digest == item.pre_digest
+        digest_ok = bool(item.pre_digest) and bool(post_digest) and post_digest == item.pre_digest
         if size_ok and src_ok and digest_ok:
             item.status = "done"
             item.post_identity, item.post_digest = get_file_identity(item.dest), post_digest
@@ -407,7 +420,7 @@ def _unchanged_since_operation(item: PlannedItem) -> bool:
     cur = get_file_identity(item.dest)
     if cur is None or tuple(cur) != tuple(item.post_identity):
         return False
-    return not item.post_digest or file_digest(item.dest) == item.post_digest
+    return bool(item.post_digest) and file_digest(item.dest) == item.post_digest
 
 
 def create_folder(path: str) -> Tuple[bool, str, Optional[str]]:
@@ -456,10 +469,19 @@ def undo_operation(op_id: str) -> Tuple[bool, str]:
                 if os.path.exists(item.src):
                     problems.append(f"something new is at the original place of {os.path.basename(item.src)}")
                     continue
+                expected_digest = item.post_digest or file_digest(item.dest)
+                if not expected_digest:
+                    problems.append(f"{os.path.basename(item.dest)} couldn't be verified before moving back, so I left it")
+                    continue
                 os.makedirs(os.path.dirname(item.src), exist_ok=True)
-                _move_noreplace(item.dest, item.src)
+                _move_noreplace(item.dest, item.src, expected_digest)
+                if not os.path.isfile(item.src) or file_digest(item.src) != expected_digest:
+                    problems.append(f"{os.path.basename(item.dest)} verification failed after moving back")
+                    continue
             item.status = "undone"
             restored += 1
+        except IntegrityError:
+            problems.append(f"the restored copy of {os.path.basename(item.dest)} didn't match, so the intact file was kept")
         except OSError as e:
             problems.append(f"{os.path.basename(item.dest)}: {type(e).__name__}")
     if record.created_folder and os.path.isdir(record.destination):
@@ -468,7 +490,8 @@ def undo_operation(op_id: str) -> Tuple[bool, str]:
                 os.rmdir(record.destination)
         except OSError:
             pass
-    record.undone = True
+    if not problems:
+        record.undone = True
     _save(record)
     verb = {"move": "moved back", "copy": "removed copies of", "rename": "restored names of", "create_folder": "removed"}.get(record.kind, "reverted")
     msg = f"Undone: {verb} {restored} file{'s' if restored != 1 else ''}." if record.items else "Undone."
