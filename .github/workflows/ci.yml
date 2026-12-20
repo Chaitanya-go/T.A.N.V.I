@@ -17,6 +17,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.14"
+          cache: pip  # reuse downloaded wheels between runs; refreshed when requirements.txt changes
+          cache-dependency-path: requirements.txt
 
       - name: Install dependencies
         run: |
