@@ -2,9 +2,13 @@
 scripts/task_benchmark.py — Measures the task engine's document intelligence on a synthetic corpus.
 
 Builds ~90 generated documents (nothing of yours is used), reads every one, then runs four unrelated
-tasks with the same code: find resumes, find AI papers, find payment receipts (and total them),
-find exam forms. Prints coverage, precision, recall, how many documents were sent to Gemini,
-how many need review, and time per task.
+tasks with the same code: find resumes, find AI papers, find payment receipts, find exam forms.
+For each it reports, separately:
+  precision        of automatically confirmed matches (N/A when nothing was confirmed)
+  confirmed recall share of true matches confirmed automatically
+  candidate recall share of true matches surfaced at all (confirmed or flagged for review)
+  review / automation rate, documents sent to Gemini, time
+Then the full pipeline for totals: receipts DISCOVERED by classification -> extraction -> compute.
 
     python scripts/task_benchmark.py --mode local    # Local Only (Ollama), nothing leaves the computer
     python scripts/task_benchmark.py --mode hybrid   # local first, uncertain ones to Gemini (default)
@@ -23,8 +27,16 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 
 from tanvi.tasks.analyst import DocInput, DocumentAnalyst, LocalEmbedder, aggregate, gemini_judge, ollama_judge  # noqa: E402
-from tanvi.tasks.benchmark import BENCHMARK_TASKS, build_corpus, score  # noqa: E402
+from tanvi.tasks.benchmark import BENCHMARK_TASKS, build_corpus, fmt, score  # noqa: E402
 from tanvi.tasks.scanner import DocumentScanner  # noqa: E402
+
+
+def _classify(analyst, criteria, docs):
+    res = analyst.classify(criteria, docs)
+    cands = analyst.escalation_candidates(res)
+    if cands["eligible"] and analyst.cloud_available:
+        analyst.escalate(criteria, docs, res, cands["eligible"])
+    return res
 
 
 def main():
@@ -46,6 +58,10 @@ def main():
         cloud = gemini_judge(cfg.llm.api_key, args.gemini_model or cfg.tasks.cloud_judge_model or cfg.llm.model)
     mode = "local" if args.mode == "signals" else args.mode
 
+    def analyst():
+        return DocumentAnalyst(judge=local, cloud_judge=cloud, mode=mode,
+                               embedder=LocalEmbedder() if args.embeddings else None)
+
     work = tempfile.mkdtemp(prefix="tanvi_bench_")
     folder = os.path.join(work, "docs")
     corpus = build_corpus(folder)
@@ -56,39 +72,43 @@ def main():
           f"{c['unreadable']} unreadable, {c['skipped']} skipped | every file accounted for: {report.accounted()} "
           f"| complete: {report.complete()} | {time.time() - t0:.1f}s")
     ok = [r for r in report.records if r.status == "ok"]
-    docs = [DocInput(str(i), r.name, r.text) for i, r in enumerate(ok)]
+    docs = [DocInput(str(i), r.name, r.text, complete="+partial" not in r.method) for i, r in enumerate(ok)]
     names = {d.doc_id: d.name for d in docs}
     print(f"Mode: {args.mode}\n")
-    print(f"{'task':<10} {'precision':>9} {'recall':>7} {'+possible':>10} {'to Gemini':>10} {'review':>7} {'time':>7}  errors")
+    print(f"{'task':<10} {'precision':>9} {'conf.rec':>8} {'cand.rec':>8} {'review':>7} {'auto':>6} {'Gemini':>7} {'time':>7}  errors")
+    discovered = {}
     for task, spec in BENCHMARK_TASKS.items():
-        analyst = DocumentAnalyst(judge=local, cloud_judge=cloud, mode=mode,
-                                  embedder=LocalEmbedder() if args.embeddings else None)
+        a = analyst()
         t = time.time()
-        res = analyst.classify(spec["criteria"], docs)
-        cands = analyst.escalation_candidates(res)
-        if cands["eligible"] and analyst.cloud_available:
-            analyst.escalate(spec["criteria"], docs, res, cands["eligible"])
-        m = {names[k] for k, j in res.items() if j.verdict == "match" and not j.needs_review}
-        p = {names[k] for k, j in res.items() if j.verdict == "possible" or (j.verdict == "match" and j.needs_review)}
-        s = score(m, p, corpus.truth(task))
-        review = sum(1 for j in res.values() if j.needs_review)
+        res = _classify(a, spec["criteria"], docs)
+        confirmed = {names[k] for k, j in res.items() if j.verdict == "match" and not j.needs_review}
+        review = {names[k] for k, j in res.items() if j.needs_review}
+        discovered[task] = confirmed
+        s = score(confirmed, review, corpus.truth(task), total_docs=len(docs))
         errs = (["FP: " + ", ".join(s["false_positives"])] if s["false_positives"] else []) + \
                (["missed: " + ", ".join(s["missed"])] if s["missed"] else [])
-        print(f"{task:<10} {s['precision']:>9.3f} {s['recall']:>7.3f} {s['recall_incl_possible']:>10.3f} "
-              f"{analyst.stats.get('sent_to_cloud', 0):>10} {review:>7} {time.time() - t:>6.1f}s  {' | '.join(errs)}")
-    pay = [d for d in docs if names[d.doc_id] in corpus.truth("payment")]
-    analyst = DocumentAnalyst(judge=local, cloud_judge=cloud, mode=mode)
+        print(f"{task:<10} {fmt(s['precision']):>9} {fmt(s['confirmed_recall']):>8} {fmt(s['candidate_recall']):>8} "
+              f"{fmt(s['review_rate']):>7} {fmt(s['automation_rate']):>6} {a.stats.get('sent_to_cloud', 0):>7} "
+              f"{time.time() - t:>6.1f}s  {' | '.join(errs)}")
+
+    # Full pipeline: receipts found by the classifier (not the answer key) -> extraction -> verified total
+    a = analyst()
     t = time.time()
+    pay = [d for d in docs if names[d.doc_id] in discovered["payment"]]
     fields = [{"name": "amount", "description": "the amount paid"}]
-    ex = analyst.extract("total amount paid", fields, pay)
-    cands = analyst.extraction_candidates(ex)
-    if cands["eligible"] and analyst.cloud_available:
-        analyst.escalate_extract("total amount paid", fields, pay, ex, cands["eligible"])
-    total = aggregate([r.values.get("amount") for r in ex.values() if r.found], "sum")
+    ex = a.extract("total amount paid", fields, pay)
+    cands = a.extraction_candidates(ex)
+    if cands["eligible"] and a.cloud_available:
+        a.escalate_extract("total amount paid", fields, pay, ex, cands["eligible"])
+    verified = [r.values.get("amount") for r in ex.values() if r.found and not r.needs_review]
+    unsure = sum(1 for r in ex.values() if r.needs_review)
+    total = aggregate(verified, "sum")
     truth = round(sum(f.amount for f in corpus.files if f.category == "payment"), 2)
-    print(f"\nExtraction: total paid = {total['result']} (truth {truth}) from {total['numbers_used']} receipts, "
-          f"{analyst.stats.get('sent_to_cloud', 0)} sent to Gemini, in {time.time() - t:.1f}s -> "
-          f"{'EXACT' if total['result'] == truth else 'NOT EXACT'}")
+    result = total["result"]
+    verdict = "N/A (nothing verified)" if result is None else ("EXACT" if result == truth else "NOT EXACT")
+    print(f"\nPipeline total: {result} (truth {truth}) from {total['numbers_used']} verified receipts of "
+          f"{len(pay)} discovered; {unsure} need review; {a.stats.get('sent_to_cloud', 0)} sent to Gemini; "
+          f"{time.time() - t:.1f}s -> {verdict}")
     shutil.rmtree(work, ignore_errors=True)
 
 

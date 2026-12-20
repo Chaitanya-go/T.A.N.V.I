@@ -268,7 +268,7 @@ def test_declining_keeps_everything_local_and_flags_review(folder):
     _wait(lambda: tm.state.status == "awaiting_user")
     tm.route("yes")
     _wait(lambda: tm.state.status == "awaiting_user" and "Gemini" in tm.state.pending_question)
-    assert tm.route("no, keep it local") == "Okay, I won't."
+    assert tm.route("no, keep it local") == "Okay, I'll keep everything on this computer."
     _wait(lambda: not tm.active)
     assert cloud.calls == 0 and tm.state.cloud_declined
     out = planner.tool_results[1][0]["output"]
@@ -292,7 +292,7 @@ def test_local_only_task_never_asks_about_gemini(folder):
 
 def test_planner_never_sees_sensitive_content(folder):
     state = TaskState(goal="g")
-    state.read_grants.append(folder)
+    state.grant_folder(folder)
     tb = TaskToolbox(state, scanner=DocumentScanner(), analyst=DocumentAnalyst(judge=FakeJudge(local_rule), mode="local"))
     tb.execute("scan_documents", {"folders": [folder]})
     out = tb.execute("classify_documents", {"scan_set": "scan_1", **CRIT_ARGS}).output
@@ -306,8 +306,10 @@ def test_planner_never_sees_sensitive_content(folder):
 def test_extraction_hides_sensitive_values_but_compute_still_totals(folder, tmp_path):
     (tmp_path / "Docs" / "salary.txt").write_text("Salary slip. Gross salary. Net pay. Amount Paid: Rs. 1,000.00")
     state = TaskState(goal="g")
-    state.read_grants.append(folder)
-    tb = TaskToolbox(state, scanner=DocumentScanner(), analyst=DocumentAnalyst(judge=FakeJudge(local_rule), mode="local"))
+    state.grant_folder(folder)
+    # A local planner (llm.provider: ollama) may see ordinary values, but never sensitive documents' values
+    tb = TaskToolbox(state, scanner=DocumentScanner(), analyst=DocumentAnalyst(judge=FakeJudge(local_rule), mode="local"),
+                     planner_is_cloud=False)
     tb.execute("scan_documents", {"folders": [folder]})
     out = tb.execute("extract_information", {"from_set": "scan_1", "instruction": "amounts paid", "fields": ["amount: amount paid"]}).output
     assert "values kept on this computer" in out and "1,000.00" not in out

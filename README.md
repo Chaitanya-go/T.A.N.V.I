@@ -30,6 +30,15 @@ T.A.N.V.I. is a Windows-first, voice-driven desktop AI assistant built in Python
   * **Every file accounted for:** each eligible document ends as read, empty, unreadable (with the reason) or skipped (with the reason). A summary that claims "all" while coverage was incomplete is rejected.
   * **Task-scoped approvals:** one approval to read a folder for this task; one approval for the exact list of files to move or rename. Files are identity-checked, never overwritten, verified on disk, journaled and undoable.
   * **Keeps working while you talk:** ask "how much is done?", say pause / continue / cancel, "also include Documents", "what did you find?" or "undo".
+  * **Safety inside tasks:**
+    * Replies are read against what was actually asked. "Yes, keep them local" never sends anything, and "yes, copy them" never approves a move.
+    * Dry-run and the Double-Esc panic switch reach background tasks, and every change is re-checked right before it runs.
+    * Approving one file grants only that file version.
+    * Undo compares a SHA-256 fingerprint, so a changed file is never touched.
+    * The operation journal is written before anything changes, and interrupted operations are recovered at startup.
+    * A summary that claims work the journal doesn't show is rejected. Uncertain or changed files are never moved from a set.
+    * Totals separate verified, uncertain and missing values.
+    * In Local Only mode, or after you decline Gemini, the planner never sees document text or values. `filter_set`, `compute` and `tell_user` answer you locally instead.
   * Measure it with `python scripts/task_benchmark.py --mode local|hybrid|gemini|signals`, which uses a synthetic 90-document corpus with ground truth.
 
 ---

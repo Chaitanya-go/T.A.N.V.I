@@ -45,7 +45,12 @@ class TaskState:
     updated_at: float = field(default_factory=time.time)
     plan: List[str] = field(default_factory=list)
     log: List[Dict[str, Any]] = field(default_factory=list)
-    read_grants: List[str] = field(default_factory=list)  # folders the user allowed this task to read
+    # Read grants, for this task only (never persisted into a new task, never resumed after restart):
+    #   folder grant: {"path", "recursive"}  — documents under that folder
+    #   file grant:   {"path", "identity"}   — exactly that file version, nothing else in its folder
+    read_grants: List[str] = field(default_factory=list)  # folder paths (kept as the "working folders")
+    folder_grants: List[Dict[str, Any]] = field(default_factory=list)
+    file_grants: List[Dict[str, Any]] = field(default_factory=list)
     result_sets: Dict[str, ResultSet] = field(default_factory=dict)
     operations: List[str] = field(default_factory=list)  # journal op ids, newest last
     tainted: bool = False  # untrusted document/web text has entered the planner's context
@@ -99,9 +104,44 @@ class TaskState:
             text += f", about {int(remaining) + 1} seconds left" if remaining < 90 else f", about {int(remaining / 60) + 1} minutes left"
         return text
 
-    def is_read_granted(self, path: str) -> bool:
-        p = os.path.normcase(os.path.abspath(path))
-        return any(p == os.path.normcase(g) or p.startswith(os.path.normcase(g) + os.sep) for g in self.read_grants)
+    @staticmethod
+    def _canon(path: str) -> str:
+        try:
+            return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+        except OSError:
+            return os.path.normcase(os.path.abspath(path))
+
+    def grant_folder(self, path: str, recursive: bool = True):
+        with self._lock:
+            canon = self._canon(path)
+            for g in self.folder_grants:
+                if g["path"] == canon:
+                    g["recursive"] = g["recursive"] or bool(recursive)
+                    break
+            else:
+                self.folder_grants.append({"path": canon, "recursive": bool(recursive)})
+            if path not in self.read_grants:
+                self.read_grants.append(path)
+
+    def grant_file(self, path: str, identity):
+        with self._lock:
+            self.file_grants.append({"path": self._canon(path), "identity": tuple(identity) if identity else None})
+
+    def is_read_granted(self, path: str, identity=None) -> bool:
+        """A folder grant covers files under it (directly, or recursively if granted so); a file grant covers
+        exactly that file version. Nothing is ever widened implicitly."""
+        p = self._canon(path)
+        for g in self.folder_grants:
+            root = g["path"]
+            if p == root:
+                return True
+            if p.startswith(root + os.sep):
+                if g["recursive"] or os.path.dirname(p) == root:
+                    return True
+        for g in self.file_grants:
+            if g["path"] == p and (identity is None or g["identity"] is None or tuple(identity) == g["identity"]):
+                return True
+        return False
 
     def to_json(self) -> Dict[str, Any]:
         with self._lock:
@@ -117,12 +157,40 @@ class TaskState:
                 d[f.name] = val
         return d
 
-    def save(self):
+    def save(self) -> bool:
+        """Checkpoint to disk. Returns False (and logs) on failure instead of hiding it."""
         try:
             path = states_dir() / f"{self.task_id}.json"
             tmp = str(path) + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(self.to_json(), fh, indent=1, default=str)
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp, path)
+            return True
+        except Exception as e:
+            from tanvi.utils.logger import get_logger
+
+            get_logger("TaskState").warning(f"Task checkpoint could not be saved ({type(e).__name__}).")
+            return False
+
+
+def mark_interrupted_tasks() -> int:
+    """At startup: tasks left active by a crash/restart are marked 'interrupted'. They are never resumed
+    automatically and their grants are not reused; a new request needs fresh approval."""
+    count = 0
+    for path in states_dir().glob("*.json"):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if data.get("status") in ACTIVE_STATUSES:
+                data["status"] = "interrupted"
+                data["final_report"] = data.get("final_report") or "Interrupted by a restart before finishing."
+                tmp = str(path) + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(data, fh, indent=1)
+                os.replace(tmp, path)
+                count += 1
         except Exception:
-            pass  # persistence is best-effort; never break the task
+            continue
+    return count

@@ -19,8 +19,10 @@ from tanvi.utils.logger import get_logger
 
 logger = get_logger("Extract")
 
-EXTRACTOR_VERSION = 3  # bump to invalidate cached extractions when extraction changes
+EXTRACTOR_VERSION = 4  # bump to invalidate cached extractions when extraction changes
 MAX_FILE_BYTES = 80 * 1024 * 1024
+DEFAULT_MAX_CHARS = 60000  # whole documents for normal files; long PDFs are sampled across all pages
+PDF_FULL_PAGES = 60  # read every page up to this; beyond it, the first 20 pages + an even sample of the rest
 _TEXT_EXTS = {".txt", ".md", ".csv", ".rtf", ".json", ".log"}
 
 _ocr_lock = threading.Lock()
@@ -32,8 +34,19 @@ class Extraction:
     status: str  # ok | empty | unreadable
     text: str = ""
     pages: int = 0
-    method: str = ""
+    method: str = ""  # ends with "+partial" when only part of the document could be read
     reason: str = ""
+
+    @property
+    def complete(self) -> bool:
+        """False when the document was longer than what was read (coverage must not be overstated)."""
+        return "+partial" not in self.method
+
+
+def _mark(ex: Extraction, partial: bool) -> Extraction:
+    if partial and ex.status == "ok" and "+partial" not in ex.method:
+        ex.method += "+partial"
+    return ex
 
 
 def _clean(text: str) -> str:
@@ -104,8 +117,15 @@ def _extract_pdf(path: str, max_chars: int, max_ocr_pages: int) -> Extraction:
         pages = len(doc)
         if pages == 0:
             return Extraction("empty", reason="the PDF has no pages")
-        parts, total, ocr_done, used_ocr = [], 0, 0, False
-        for idx in range(pages):
+        if pages <= PDF_FULL_PAGES:
+            order = list(range(pages))
+        else:
+            rest = range(20, pages)
+            step = len(rest) / 40.0
+            order = list(range(20)) + sorted({rest[int(i * step)] for i in range(40)})
+        per_page = max(600, max_chars // max(1, len(order)))
+        parts, total, ocr_done, used_ocr, cut = [], 0, 0, False, len(order) < pages
+        for idx in order:
             page = doc[idx]
             txt = _clean(page.get_text("text") or "")
             if len(txt) < 40 and ocr_done < max_ocr_pages:
@@ -118,15 +138,20 @@ def _extract_pdf(path: str, max_chars: int, max_ocr_pages: int) -> Extraction:
                 except Exception as e:
                     logger.debug(f"PDF page render failed: {type(e).__name__}")
             if txt:
-                parts.append(txt)
+                if len(order) > PDF_FULL_PAGES // 2 and len(txt) > per_page:
+                    txt, cut = txt[:per_page], True  # keep room for every sampled page
+                parts.append(f"[page {idx + 1}] {txt}" if len(order) > 1 else txt)
                 total += len(txt)
                 if total >= max_chars:
+                    cut = cut or idx != order[-1]
                     break
-        text = "\n\n".join(parts)[:max_chars]
+        joined = "\n\n".join(parts)
+        cut = cut or len(joined) > max_chars
+        text = joined[:max_chars]
         method = "pdf+ocr" if used_ocr else "pdf"
         if not text.strip():
             return Extraction("empty", pages=pages, method=method, reason="no text found, even with OCR")
-        return Extraction("ok", text=text, pages=pages, method=method)
+        return _mark(Extraction("ok", text=text, pages=pages, method=method), cut)
     except Exception as e:
         return Extraction("unreadable", reason=f"the PDF could not be read ({type(e).__name__})")
     finally:
@@ -236,8 +261,19 @@ def _extract_image(path: str, max_chars: int) -> Extraction:
     return Extraction("ok", text=text, pages=1, method="ocr") if text else Extraction("empty", method="ocr", reason="no text found in the image")
 
 
-def extract_document(path: str, *, max_chars: int = 8000, max_ocr_pages: int = 3) -> Extraction:
-    """Extracts up to max_chars of text from one file, never raising."""
+def extract_document(path: str, *, max_chars: int = DEFAULT_MAX_CHARS, max_ocr_pages: int = 3) -> Extraction:
+    """
+    Extracts up to max_chars of text from one file, never raising. If the document is longer than what
+    was read, the result is marked partial (Extraction.complete is False).
+    """
+    ex = _extract_any(path, max_chars + 1, max_ocr_pages)
+    if ex.status == "ok" and len(ex.text) > max_chars:
+        ex.text = ex.text[:max_chars]
+        _mark(ex, True)
+    return ex
+
+
+def _extract_any(path: str, max_chars: int, max_ocr_pages: int) -> Extraction:
     try:
         size = os.path.getsize(path)
     except OSError as e:

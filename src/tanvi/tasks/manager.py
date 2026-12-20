@@ -20,13 +20,15 @@ from typing import Any, Callable, Optional
 
 from tanvi.actions.call import from_native_call
 from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
-from tanvi.agent.permissions import classify_confirmation
 from tanvi.tasks import fileops
 from tanvi.tasks.analyst import DocumentAnalyst
+from tanvi.tasks.confirm import interpret_reply
 from tanvi.tasks.engine import TaskEngine
 from tanvi.tasks.scanner import DocumentScanner
-from tanvi.tasks.state import TaskState
-from tanvi.tasks.tools import EXCLUDED_DESKTOP_ACTIONS, TASK_TOOL_NAMES, TaskToolbox, ToolOutcome, task_tool_declarations
+from tanvi.tasks.state import TaskState, mark_interrupted_tasks
+from tanvi.tasks.tools import (
+    EXCLUDED_DESKTOP_ACTIONS, TASK_TOOL_NAMES, ApprovalRequest, TaskToolbox, ToolOutcome, task_tool_declarations,
+)
 from tanvi.utils.logger import get_logger
 
 logger = get_logger("TaskManager")
@@ -53,6 +55,8 @@ class TaskManager:
         scanner: Optional[DocumentScanner] = None,
         run_desktop: Optional[Callable[..., Any]] = None,
         include_desktop_tools: bool = True,
+        is_dry_run: Optional[Callable[[], bool]] = None,
+        planner_is_cloud: bool = True,
     ):
         self.llm_factory = llm_factory
         self.notify = notify
@@ -60,10 +64,32 @@ class TaskManager:
         self.scanner = scanner
         self.run_desktop = run_desktop
         self.include_desktop_tools = include_desktop_tools
+        self.is_dry_run = is_dry_run or (lambda: False)
+        self.planner_is_cloud = planner_is_cloud
         self.engine: Optional[TaskEngine] = None
         self.finished_at: float = 0.0
-        self._pending_undo: Optional[tuple] = None  # (op_id, question, expires)
+        self._pending_undo = None  # ApprovalRequest-like (kind 'undo') after a task ended
         self._lock = threading.Lock()
+        # Startup: finish or report operations a crash interrupted; never resume old tasks or their grants
+        self.recovery_note = ""
+        try:
+            notes = fileops.recover_interrupted_operations()
+            interrupted = mark_interrupted_tasks()
+            parts = notes + ([f"{interrupted} task(s) were interrupted by a restart and were not resumed."] if interrupted else [])
+            self.recovery_note = " ".join(parts)
+            if self.recovery_note:
+                logger.warning(f"Recovery at startup: {self.recovery_note}")
+        except Exception as e:
+            logger.warning(f"Startup recovery check failed: {type(e).__name__}")
+
+    def emergency_stop(self):
+        """Panic switch: cancel the running task, drop every pending task approval, stop mid-operation."""
+        self._pending_undo = None
+        eng = self.engine
+        if eng is not None:
+            eng.pending = None
+            eng.cancel()
+            logger.warning("🛑 Task stopped by the panic switch.")
 
     # ── lifecycle ──
     @property
@@ -92,7 +118,9 @@ class TaskManager:
                         "or tell me how to change it.")
             state = TaskState(goal=goal)
             toolbox = TaskToolbox(state, scanner=self.scanner or DocumentScanner(), analyst=self.analyst_factory(),
-                                  desktop_executor=self._desktop_executor(state) if self.run_desktop else None)
+                                  desktop_executor=self._desktop_executor(state) if self.run_desktop else None,
+                                  is_dry_run=self.is_dry_run, planner_is_cloud=self.planner_is_cloud,
+                                  speak=self.notify)
             self.engine = TaskEngine(state, self.llm_factory(), toolbox, self._tool_declarations(),
                                      notify=self.notify, on_finish=self._on_finish)
             self._pending_undo = None
@@ -164,16 +192,21 @@ class TaskManager:
             return None
         eng = self.engine
 
-        if self._pending_undo:
-            op_id, question, expires = self._pending_undo
-            verdict = classify_confirmation(t, context_words=frozenset({"undo", "it", "revert", "go", "do"}))
-            if time.monotonic() < expires and verdict:
+        if self._pending_undo is not None:
+            req = self._pending_undo
+            decision, msg = interpret_reply(t, req)
+            if req.expired() or decision is None:
                 self._pending_undo = None
-                if verdict == "negative":
-                    return "Okay, I'll leave everything as it is."
-                ok, msg = fileops.undo_operation(op_id)
+            elif decision == "conflict":
                 return msg
-            self._pending_undo = None
+            else:
+                self._pending_undo = None
+                if decision == "no":
+                    return "Okay, I'll leave everything as it is."
+                if self.is_dry_run():
+                    return "Dry-run is on, so I didn't undo anything."
+                ok, out = fileops.undo_operation(req.payload)
+                return out
 
         if self.active and eng.pending is not None:
             req = eng.pending
@@ -185,13 +218,15 @@ class TaskManager:
             if req.kind == "question":
                 eng.answer("answer", t)
                 return ""
-            verdict = classify_confirmation(t, context_words=req.context_words, plural_scope=True)
-            if verdict == "affirmative":
+            decision, msg = interpret_reply(t, req)
+            if decision == "yes":
                 eng.answer("yes")
                 return ""
-            if verdict == "negative":
+            if decision == "no":
                 eng.answer("no")
-                return "Okay, I won't."
+                return "Okay, I'll keep everything on this computer." if req.kind == "cloud" else "Okay, I won't."
+            if decision == "conflict":
+                return msg  # the approval stays pending, nothing happens
             if _CANCEL_RE.match(t):
                 eng.cancel()
                 return ""
@@ -225,7 +260,8 @@ class TaskManager:
             rec = fileops.load_operation(undoable[-1])
             n = sum(1 for i in rec.items if i.status == "done")
             q = (f"Undo the last {rec.kind} of {n} file{'s' if n != 1 else ''}?" if rec.items else "Undo creating that folder?")
-            self._pending_undo = (rec.op_id, q, time.monotonic() + 60)
+            self._pending_undo = ApprovalRequest("undo", q, rec.op_id, frozenset({"it", "go", "do", "that"}),
+                                                 tool_name="undo_operation", ttl_seconds=60)
             return q
         if st is not None and _SHOW_RE.search(t):
             return self.findings_text()

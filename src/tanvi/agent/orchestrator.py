@@ -210,6 +210,8 @@ class TanviOrchestrator:
             analyst_factory=self._make_task_analyst,
             scanner=scanner,
             run_desktop=self._task_run_desktop,
+            is_dry_run=self._is_dry_run,
+            planner_is_cloud=(self.config.llm.provider or "").lower() != "ollama",
         )
 
     def _make_task_llm(self) -> LLMClient:
@@ -311,6 +313,9 @@ class TanviOrchestrator:
         """Hardware Double-Esc panic handler: abort speech & active actions."""
         logger.warning("🛑 HARDWARE PANIC (Double-Esc): Aborting active T.A.N.V.I. execution!")
         self._clear_pending_permission("panic")
+        tm = getattr(self, "task_manager", None)
+        if tm is not None:
+            tm.emergency_stop()  # background task stops too, and its pending approvals are dropped
         tts = getattr(self, "tts", None)
         if tts:
             try:

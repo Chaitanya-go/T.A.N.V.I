@@ -348,13 +348,25 @@ class ScriptedPlanner:
         self.tool_results.append(results)
 
 
-def _manager(planner, spoken, analyst=None, run_desktop=None):
+def _content_judge():
+    """Stands in for the local model: judges by content the way a working model would (resume sections,
+    and resume-writing guides / cover letters are not resumes)."""
+    def rule(t):
+        low = t.lower()
+        if "how to write" in low or "dear hiring manager" in low:
+            return "no_match"
+        return "match" if ("education" in low and "experience" in low and "skills" in low) else "no_match"
+    return _fake_judge(rule)
+
+
+def _manager(planner, spoken, analyst=None, run_desktop=None, **kw):
     return TaskManager(
         llm_factory=lambda: planner,
         notify=spoken.append,
-        analyst_factory=lambda: analyst or DocumentAnalyst(judge=None),
+        analyst_factory=lambda: analyst or DocumentAnalyst(judge=_content_judge(), mode="local"),
         scanner=DocumentScanner(),
         run_desktop=run_desktop,
+        **kw,
     )
 
 
@@ -595,7 +607,7 @@ def test_findings_are_reported_on_request(work_copy):
 
 def _toolbox_working_in(folder):
     state = TaskState(goal="g")
-    state.read_grants.append(str(folder))
+    state.grant_folder(str(folder))
     tb = TaskToolbox(state, analyst=DocumentAnalyst())
     return state, tb
 

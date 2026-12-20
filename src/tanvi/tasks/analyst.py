@@ -55,9 +55,20 @@ class Criteria:
     def text(self) -> str:
         return f"{self.label}: {self.description}".strip(": ")
 
-    def cache_key(self) -> str:
-        norm = re.sub(r"\s+", " ", f"{self.label}|{self.description}".lower()).strip()
-        return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24]
+    def cache_key(self, context: str = "") -> str:
+        """Everything that can change a verdict: label, description, both signal lists, plus the caller's
+        context (models, extractor/analyst versions, thresholds)."""
+        norm = json.dumps([
+            re.sub(r"\s+", " ", self.label.lower()).strip(),
+            re.sub(r"\s+", " ", self.description.lower()).strip(),
+            sorted(s.strip().lower() for s in self.positive_signals if s.strip()),
+            sorted(s.strip().lower() for s in self.negative_signals if s.strip()),
+            context,
+        ])
+        return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:32]
+
+
+ANALYST_VERSION = 2
 
 
 @dataclass
@@ -66,6 +77,7 @@ class DocInput:
     name: str
     text: str
     key: str = ""  # stable per document version (path|size|mtime) for the cache; "" = don't cache
+    complete: bool = True  # False if only part of a long document could be read
 
 
 @dataclass
@@ -383,7 +395,7 @@ class DocumentAnalyst:
         In gemini mode, undecided candidates come back as stage 'pending_cloud' (needs consent + escalate()).
         """
         results: Dict[str, Judgement] = {}
-        crit_key = criteria.cache_key()
+        crit_key = criteria.cache_key(self._cache_context())
         pending: List[DocInput] = []
         for d in docs:
             cached = self.cache.get(d.key, crit_key) if self.cache else None
@@ -399,7 +411,7 @@ class DocumentAnalyst:
         label_words = re.findall(r"[a-z]{3,}", criteria.label.lower())
         to_judge, hits = [], {}
         for d in pending:
-            hay = (d.name + "\n" + d.text[:6000]).lower()
+            hay = (d.name + "\n" + d.text).lower()  # the whole extracted text, not just the opening
             pos = _phrase_hits(criteria.positive_signals, hay)
             neg = _phrase_hits(criteria.negative_signals, hay)
             label_hit = bool(_phrase_hits(label_words, hay))
@@ -407,7 +419,11 @@ class DocumentAnalyst:
             sim = sims.get(d.doc_id)
             plausible = bool(pos) or label_hit or (sim is not None and sim >= self.similarity_floor)
             if self.screen_locally and not plausible and (criteria.positive_signals or sims):
-                results[d.doc_id] = Judgement(d.doc_id, "no_match", 0.85, "no sign of the criteria in the text", "screen")
+                if d.complete:
+                    results[d.doc_id] = Judgement(d.doc_id, "no_match", 0.85, "no sign of the criteria in the text", "screen")
+                else:  # insufficient evidence is never a confident negative
+                    results[d.doc_id] = Judgement(d.doc_id, "no_match", 0.6,
+                                                  "no sign in the part that could be read (long document, partly read)", "screen")
                 self._bump("screened_out")
             else:
                 to_judge.append(d)
@@ -420,7 +436,7 @@ class DocumentAnalyst:
                 results[d.doc_id] = j
         elif not use_local_model or self.local_breaker.open:
             for d in to_judge:
-                label_hit = bool(_phrase_hits(label_words, (d.name + "\n" + d.text[:6000]).lower()))
+                label_hit = bool(_phrase_hits(label_words, (d.name + "\n" + d.text).lower()))
                 results[d.doc_id] = self._signal_verdict(d, hits[d.doc_id], self._neg_hits[d.doc_id], label_hit,
                                                          "signals" if not use_local_model else "fallback")
         else:
@@ -435,6 +451,16 @@ class DocumentAnalyst:
                 j.needs_review = True
             self._remember(d, crit_key, j)
         return results
+
+    def _cache_context(self) -> str:
+        from tanvi.tasks.extract import EXTRACTOR_VERSION
+
+        return json.dumps([
+            ANALYST_VERSION, EXTRACTOR_VERSION, self.mode,
+            getattr(self.local_judge, "backend", "none") if self.local_judge else "none",
+            getattr(self.cloud_judge, "backend", "none") if self.cloud_judge else "none",
+            round(self.similarity_floor, 3), bool(self.embedder), CONFIDENT,
+        ])
 
     def _remember(self, d: DocInput, crit_key: str, j: Judgement):
         if (self.cache and d.key and not j.stage.startswith("cache") and j.stage in ("screen", "local", "cloud")
@@ -539,7 +565,7 @@ class DocumentAnalyst:
         batch = [by_id[i] for i in ids if i in by_id and not (results[i].sensitive and not self.allow_sensitive_cloud)]
         hits = {d.doc_id: results[d.doc_id].signals for d in batch}
         self._judge_batches(criteria, batch, hits, results, cloud=True, progress=progress, cancel=cancel, total=len(batch))
-        crit_key = criteria.cache_key()
+        crit_key = criteria.cache_key(self._cache_context())
         for d in batch:
             j = results[d.doc_id]
             if not j.sensitive:
@@ -658,7 +684,7 @@ def aggregate(values: Sequence, op: str) -> dict:
     op = (op or "").lower()
     result: Optional[float]
     if op == "sum":
-        result = round(sum(nums), 2)
+        result = round(sum(nums), 2) if nums else None  # no numbers = unavailable, never a 'total of 0'
     elif op == "count":
         result = float(len(nums))
     elif op in ("min", "max"):

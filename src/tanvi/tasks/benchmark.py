@@ -346,15 +346,29 @@ BENCHMARK_TASKS: Dict[str, dict] = {
 }
 
 
-def score(predicted_match: set, predicted_possible: set, truth: set) -> dict:
-    tp = len(predicted_match & truth)
-    fp = len(predicted_match - truth)
-    fn = len(truth - predicted_match)
-    lenient = predicted_match | predicted_possible
+def score(confirmed: set, needs_review: set, truth: set, total_docs: int = 0) -> dict:
+    """
+    confirmed    = matches decided automatically (no review needed)
+    needs_review = everything flagged for the user's review (any verdict)
+    Precision is None ("N/A") when nothing was confirmed, never a free 100%.
+    """
+    tp = len(confirmed & truth)
+    fp = len(confirmed - truth)
+    candidates = confirmed | needs_review
+    total = total_docs or len(candidates | truth)
     return {
-        "precision": round(tp / (tp + fp), 3) if (tp + fp) else 1.0,
-        "recall": round(tp / (tp + fn), 3) if (tp + fn) else 1.0,
-        "recall_incl_possible": round(len(lenient & truth) / len(truth), 3) if truth else 1.0,
-        "false_positives": sorted(predicted_match - truth),
-        "missed": sorted(truth - predicted_match),
+        "precision": round(tp / (tp + fp), 3) if (tp + fp) else None,
+        "confirmed_recall": round(tp / len(truth), 3) if truth else None,
+        "candidate_recall": round(len(candidates & truth) / len(truth), 3) if truth else None,
+        "review_rate": round(len(needs_review) / total, 3) if total else 0.0,
+        "automation_rate": round(1 - len(needs_review) / total, 3) if total else 1.0,
+        "false_positives": sorted(confirmed - truth),
+        "missed": sorted(truth - candidates),
+        # kept for older callers
+        "recall": round(tp / len(truth), 3) if truth else None,
+        "recall_incl_possible": round(len(candidates & truth) / len(truth), 3) if truth else None,
     }
+
+
+def fmt(value) -> str:
+    return "N/A" if value is None else f"{value:.3f}"

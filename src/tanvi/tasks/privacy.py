@@ -39,7 +39,7 @@ _SENSITIVE_RULES: Sequence[Tuple[str, re.Pattern, "re.Pattern | None"]] = (
 
 def sensitivity_reasons(text: str) -> List[str]:
     """Reasons this document should not leave the computer ([] = nothing sensitive found)."""
-    head = (text or "")[:20000]
+    head = text or ""
     reasons = []
     for reason, kw, value in _SENSITIVE_RULES:
         if kw.search(head) and (value is None or value.search(head)):

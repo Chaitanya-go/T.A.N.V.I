@@ -32,6 +32,28 @@ class PlannedItem:
     identity: Optional[Tuple[int, int, int, int]]
     status: str = "planned"  # planned | done | failed | skipped | undone
     reason: str = ""
+    # What we left on disk, recorded right after the operation: undo only touches a file that still matches
+    post_identity: Optional[Tuple[int, int, int, int]] = None
+    post_digest: str = ""
+
+
+_DIGEST_LIMIT = 512 * 1024 * 1024
+
+
+def file_digest(path: str) -> str:
+    """SHA-256 of the file ('' for very large files, which then rely on identity + mtime)."""
+    import hashlib
+
+    try:
+        if os.path.getsize(path) > _DIGEST_LIMIT:
+            return ""
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return ""
 
 
 @dataclass
@@ -73,6 +95,8 @@ class OperationRecord:
     items: List[PlannedItem]
     created_at: float
     undone: bool = False
+    state: str = "complete"  # in_progress (intent written, not finished) | complete | recovered
+    journal_error: str = ""
 
     def counts(self) -> Dict[str, int]:
         c: Dict[str, int] = {}
@@ -148,11 +172,18 @@ def _journal_path(op_id: str) -> str:
 
 
 def _save(record: OperationRecord):
+    """Durable journal write (fsync + atomic replace). Raises OSError on failure: callers must not hide it."""
     data = asdict(record)
     tmp = _journal_path(record.op_id) + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=1)
+        fh.flush()
+        os.fsync(fh.fileno())
     os.replace(tmp, _journal_path(record.op_id))
+
+
+def _tuple(v):
+    return tuple(v) if v else None
 
 
 def load_operation(op_id: str) -> Optional[OperationRecord]:
@@ -161,8 +192,43 @@ def load_operation(op_id: str) -> Optional[OperationRecord]:
             data = json.load(fh)
     except (OSError, ValueError):
         return None
-    items = [PlannedItem(**{**i, "identity": tuple(i["identity"]) if i.get("identity") else None}) for i in data.pop("items", [])]
+    items = [PlannedItem(**{**i, "identity": _tuple(i.get("identity")), "post_identity": _tuple(i.get("post_identity"))})
+             for i in data.pop("items", [])]
     return OperationRecord(items=items, **data)
+
+
+def recover_interrupted_operations() -> List[str]:
+    """
+    At startup: an operation whose intent was journaled but never completed (crash, power loss, journal
+    write failure) is reconciled with what is actually on disk, so it can be reported and undone.
+    """
+    notes = []
+    for path in journal_dir().glob("*.json"):
+        rec = load_operation(path.stem)
+        if rec is None or rec.state != "in_progress":
+            continue
+        done = 0
+        for item in rec.items:
+            if item.status != "planned":
+                done += item.status == "done"
+                continue
+            landed = os.path.isfile(item.dest)
+            src_gone = not os.path.exists(item.src)
+            if landed and (rec.kind == "copy" or src_gone):
+                item.status, item.reason = "done", "recovered after an interruption"
+                item.post_identity, item.post_digest = get_file_identity(item.dest), file_digest(item.dest)
+                done += 1
+            else:
+                item.status, item.reason = "skipped", "not done before the interruption"
+        rec.state = "recovered"
+        try:
+            _save(rec)
+        except OSError:
+            continue
+        verb = {"move": "moved", "copy": "copied", "rename": "renamed"}.get(rec.kind, rec.kind)
+        notes.append(f"An interrupted {rec.kind} was found: {done} of {len(rec.items)} files had been {verb}; "
+                     f"it is recorded and can be undone (operation {rec.op_id}).")
+    return notes
 
 
 def _move_noreplace(src: str, dest: str):
@@ -192,21 +258,35 @@ def _copy_noreplace(src: str, dest: str):
 
 
 def execute_plan(plan: TransferPlan, abort_check=None) -> OperationRecord:
-    """Executes exactly the planned items, verifying each one. Never overwrites."""
+    """
+    Executes exactly the planned items, verifying each one. Never overwrites.
+    The intent is journaled BEFORE anything changes and each result right after it happens; if the journal
+    can't be written, nothing (more) is changed and the record says why.
+    """
     op_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
-    created_folder = False
+    record = OperationRecord(op_id, plan.kind, plan.destination, False, plan.items, time.time(), state="in_progress")
+    try:
+        _save(record)
+    except OSError as e:
+        for item in plan.items:
+            item.status, item.reason = "skipped", "the operation journal could not be written, so nothing was changed"
+        record.state, record.journal_error = "complete", f"journal write failed ({type(e).__name__})"
+        logger.error(f"🗂️ Journal write failed before {plan.kind}; nothing changed.")
+        return record
     if plan.kind in ("move", "copy") and not os.path.isdir(plan.destination):
         bad = check_destination(plan.destination)
         if bad:
             for item in plan.items:
                 item.status, item.reason = "failed", bad
-            record = OperationRecord(op_id, plan.kind, plan.destination, False, plan.items, time.time())
+            record.state = "complete"
             _save(record)
             return record
         os.makedirs(plan.destination, exist_ok=True)
-        created_folder = True
-    record = OperationRecord(op_id, plan.kind, plan.destination, created_folder, plan.items, time.time())
-    for item in plan.items:
+        record.created_folder = True
+    for idx, item in enumerate(plan.items):
+        if record.journal_error:
+            item.status, item.reason = "skipped", "stopped: the operation journal could not be written"
+            continue
         if abort_check and abort_check():
             item.status, item.reason = "skipped", "stopped before this file"
             continue
@@ -229,12 +309,34 @@ def execute_plan(plan: TransferPlan, abort_check=None) -> OperationRecord:
         src_ok = plan.kind == "copy" or not os.path.exists(item.src)
         if size_ok and src_ok:
             item.status = "done"
+            item.post_identity, item.post_digest = get_file_identity(item.dest), file_digest(item.dest)
         else:
             item.status, item.reason = "failed", "verification failed after the operation"
-    _save(record)
+        try:
+            _save(record)
+        except OSError as e:
+            record.journal_error = f"journal write failed after {idx + 1} file(s) ({type(e).__name__})"
+            logger.error(f"🗂️ {record.journal_error}; stopping {plan.kind}.")
+    if not record.journal_error:
+        record.state = "complete"
+        try:
+            _save(record)
+        except OSError as e:
+            record.journal_error = f"final journal write failed ({type(e).__name__})"
     c = record.counts()
-    logger.info(f"🗂️ {plan.kind} op={op_id}: {c}")
+    logger.info(f"🗂️ {plan.kind} op={op_id}: {c}{' (journal problem)' if record.journal_error else ''}")
     return record
+
+
+def _unchanged_since_operation(item: PlannedItem) -> bool:
+    """True only if the file we left is byte-for-byte what is there now (identity, mtime, size and digest)."""
+    if item.post_identity is None:
+        # Older journal entries: fall back to the original size check
+        return item.identity is None or os.path.getsize(item.dest) == item.identity[2]
+    cur = get_file_identity(item.dest)
+    if cur is None or tuple(cur) != tuple(item.post_identity):
+        return False
+    return not item.post_digest or file_digest(item.dest) == item.post_digest
 
 
 def create_folder(path: str) -> Tuple[bool, str, Optional[str]]:
@@ -270,7 +372,7 @@ def undo_operation(op_id: str) -> Tuple[bool, str]:
         if not os.path.isfile(item.dest):
             problems.append(f"{os.path.basename(item.dest)} is no longer where I put it")
             continue
-        if item.identity and os.path.getsize(item.dest) != item.identity[2]:
+        if not _unchanged_since_operation(item):
             problems.append(f"{os.path.basename(item.dest)} was changed since, so I left it")
             continue
         try:
