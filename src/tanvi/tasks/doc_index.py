@@ -25,7 +25,28 @@ class DocumentIndex:
             " path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, version INTEGER,"
             " status TEXT, reason TEXT, pages INTEGER, method TEXT, text TEXT, extracted_at REAL)"
         )
+        self._conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value REAL)")
         self._conn.commit()
+
+    def get_meta(self, key: str) -> Optional[float]:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return float(row[0]) if row else None
+
+    def set_meta(self, key: str, value: float):
+        with self._lock:
+            self._conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, float(value)))
+            self._conn.commit()
+
+    def is_cached(self, path: str) -> bool:
+        """True if an unchanged copy of this file's text is already stored (it won't need reading again)."""
+        import os
+
+        try:
+            st = os.stat(path)
+        except OSError:
+            return False
+        return self.get(path, int(st.st_size), int(st.st_mtime_ns)) is not None
 
     def get(self, path: str, size: int, mtime_ns: int) -> Optional[Extraction]:
         with self._lock:

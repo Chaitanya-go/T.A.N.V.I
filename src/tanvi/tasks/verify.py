@@ -40,6 +40,9 @@ Rules:
   summary says so honestly (then put it under 'unmet' with the reason and set achieved=false unless the user
   must decide, in which case set needs_user).
 - If part of the scope was never examined (e.g. candidates not scanned), the goal is not achieved yet.
+- Uncertain items ("needs review") do NOT block success once the summary tells the user about them, or once
+  the user declined acting on them (see 'declined' in the evidence). Never ask for an uncertain item to be
+  acted on again after the user declined it; respecting that decision is part of achieving the goal.
 - next_steps must be concrete actions with the available tools, not advice to the user.
 - needs_user: a short question only if progress truly requires the user's decision; otherwise "".
 Reply with JSON only: {{"achieved": true|false, "unmet": ["..."], "next_steps": ["..."], "needs_user": ""}}"""
@@ -52,6 +55,7 @@ class GoalVerdict:
     next_steps: List[str] = field(default_factory=list)
     needs_user: str = ""
     source: str = "deterministic"
+    unverified: bool = False  # the check itself could not be done: never treated as success
 
 
 def evidence_record(state, toolbox, limit: int = 60) -> str:
@@ -98,7 +102,8 @@ def deterministic_problems(state, toolbox, summary: str) -> List[str]:
         assessment = toolbox.assessment()
         for note in assessment["notes"]:
             if "need your review" in note and "review" not in (summary or "").lower():
-                problems.append(f"{note}, but the summary doesn't tell the user")
+                problems.append(f"{note}, but the summary doesn't tell the user; do NOT move or change them — "
+                                "mention them in the finish_task summary as needing the user's review")
     return problems
 
 
@@ -107,6 +112,7 @@ def _looks_like_file_goal(brief: dict) -> bool:
 
 
 def _parse(raw: str) -> Optional[dict]:
+    """Strict: a JSON object whose 'achieved' is a real boolean and whose lists hold strings. Anything else: None."""
     raw = (raw or "").strip()
     m = re.search(r"\{.*\}", raw, re.DOTALL)
     if not m:
@@ -115,7 +121,18 @@ def _parse(raw: str) -> Optional[dict]:
         obj = json.loads(m.group(0))
     except ValueError:
         return None
-    return obj if isinstance(obj, dict) and "achieved" in obj else None
+    if not isinstance(obj, dict) or not isinstance(obj.get("achieved"), bool):
+        return None  # "false", "yes", 1, null ... are not answers
+    for key in ("unmet", "next_steps"):
+        val = obj.get(key, [])
+        if val is None:
+            val = []
+        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+            return None
+        obj[key] = [x.strip() for x in val if x.strip()]
+    if not isinstance(obj.get("needs_user", ""), (str, type(None))):
+        return None
+    return obj
 
 
 class GoalChecker:
@@ -134,10 +151,13 @@ class GoalChecker:
         try:
             parsed = _parse(self.check_fn(prompt))
         except Exception as e:
-            logger.warning(f"Goal checker unavailable ({type(e).__name__}); using record checks only.")
-            parsed = None
+            logger.warning(f"Goal checker unavailable ({type(e).__name__}).")
+            return GoalVerdict(False, ["the goal checker was unavailable, so the result could not be verified"],
+                               source="checker unavailable", unverified=True)
         if parsed is None:
-            return GoalVerdict(True, source="deterministic (checker gave no answer)")
-        as_list = lambda v: [str(x) for x in v] if isinstance(v, list) else ([str(v)] if v else [])
-        return GoalVerdict(bool(parsed.get("achieved")), as_list(parsed.get("unmet")), as_list(parsed.get("next_steps")),
-                           str(parsed.get("needs_user") or ""), source="checker")
+            return GoalVerdict(False, ["the goal checker gave no valid answer, so the result could not be verified"],
+                               source="checker answer invalid", unverified=True)
+        if parsed["achieved"] is True:
+            return GoalVerdict(True, source="checker")
+        unmet = parsed["unmet"] or ["the goal checker found the goal not achieved but gave no reason"]
+        return GoalVerdict(False, unmet, parsed["next_steps"], str(parsed.get("needs_user") or ""), source="checker")

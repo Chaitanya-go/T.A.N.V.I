@@ -71,6 +71,7 @@ Rules:
 """
 
 MAX_STEPS = 40
+UNVERIFIED = "\x00unverified"  # goal check could not be performed: finish, but never as a success
 MAX_SECONDS = 30 * 60
 REPEAT_LIMIT = 3
 
@@ -225,6 +226,8 @@ class TaskEngine:
                     feedback = self._goal_check(text)
                     if feedback is None:
                         return self._finalize()
+                    if feedback == UNVERIFIED:
+                        return self._finalize(unverified=True)
                     if feedback == "":
                         return self._finalize(unmet=True)
                     prompt = feedback
@@ -235,7 +238,7 @@ class TaskEngine:
                           "with a short summary; if you need the user, call ask_user.")
                 continue
             nudged = False
-            results, finished, unmet_final = [], False, False
+            results, finished, unmet_final, unverified_final = [], False, False, False
             for call in calls:
                 name = str(call.get("name", ""))
                 args = call.get("args") if isinstance(call.get("args"), dict) else {}
@@ -266,6 +269,8 @@ class TaskEngine:
                     feedback = self._goal_check(self.state.final_report)
                     if feedback is None:
                         finished = True
+                    elif feedback == UNVERIFIED:
+                        finished, unverified_final = True, True
                     elif feedback == "":
                         finished, unmet_final = True, True
                     else:  # the goal is not met yet: back to work with exactly what's missing
@@ -281,10 +286,10 @@ class TaskEngine:
                 self._save_warned = True
                 self.notify("Heads up: I can't save progress checkpoints for this task, so it can't be recovered "
                             "if TANVI restarts. I'll keep going.")
-            if finished:
-                return self._finalize(unmet=unmet_final)
-            if self.cancel_event.is_set():
+            if self.cancel_event.is_set():  # cancel wins, even after a successful goal check
                 return self._finish_cancelled()
+            if finished:
+                return self._finalize(unmet=unmet_final, unverified=unverified_final)
 
     def _goal_check(self, summary: str) -> Optional[str]:
         """
@@ -300,6 +305,9 @@ class TaskEngine:
                   + f" ({verdict.source})", verdict.achieved)
         if verdict.achieved:
             return None
+        if verdict.unverified:
+            self._last_unmet = verdict.unmet
+            return UNVERIFIED
         st.verify_rounds += 1
         self._last_unmet = verdict.unmet
         if st.verify_rounds > MAX_VERIFY_ROUNDS:
@@ -363,7 +371,8 @@ class TaskEngine:
             self.notify("Okay, on it.")
             return self.toolbox.resume(req)  # re-checks cancel / dry-run / expiry right before executing
         st.record(req.tool_name, f"declined: {req.question}", False)
-        return ToolOutcome(f"The user declined: {req.question} Do not do it; adapt or finish.", ok=False)
+        return ToolOutcome(f"The user declined: {req.question} Do not do it and do not ask about it again; "
+                           "report it in your summary as left for the user, then continue or finish.", ok=False)
 
     def _await_desktop(self, question: str) -> ToolOutcome:
         st = self.state
@@ -398,12 +407,17 @@ class TaskEngine:
         st.final_report = msg
         self.notify(msg)
 
-    def _finalize(self, blocked_reason: str = "", unmet: bool = False):
+    def _finalize(self, blocked_reason: str = "", unmet: bool = False, unverified: bool = False):
         st = self.state
+        if self.cancel_event.is_set():  # re-checked immediately before finalising
+            return self._finish_cancelled()
         if blocked_reason:
             st.blocker = st.blocker or blocked_reason
         report = (st.final_report or st.blocker or "I finished the task.").strip()
-        if unmet and self._last_unmet:
+        if unverified:
+            report = ("I did the work but couldn't verify the result: " + (self._last_unmet[0] if self._last_unmet else
+                      "the goal check failed") + ". Please check it yourself.")
+        elif unmet and self._last_unmet:
             # The goal check never confirmed success: don't repeat the planner's claim as if it were true
             report = "I couldn't confirm that this is done. Still missing: " + "; ".join(
                 u.split(";")[0] for u in self._last_unmet[:3]) + "."
@@ -430,7 +444,9 @@ class TaskEngine:
             report = report.rstrip(".") + ". " + "; ".join(extras).capitalize() + "."
         st.final_report = report
         st.updated_at = time.time()
-        if st.blocker and not blocked_reason:
+        if unverified:
+            st.status = "unverified"  # never reported as a success
+        elif st.blocker and not blocked_reason:
             st.status = "blocked"  # the planner itself reported it could not achieve the goal
         elif blocked_reason:
             st.status = "failed"

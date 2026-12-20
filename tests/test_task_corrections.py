@@ -324,9 +324,9 @@ def test_journal_failure_mid_batch_stops_and_is_recovered_at_startup(tmp_path, m
     assert [i.status for i in rec.items][2:] == ["skipped", "skipped"]  # nothing more after the failure
     monkeypatch.setattr(fileops, "_save", real_save)
     notes = fileops.recover_interrupted_operations()
-    assert any("interrupted move" in n and "2 of 4" in n for n in notes)
+    assert any("interrupted move" in n and "1 of 4" in n for n in notes)  # proven by its journaled fingerprint
     recovered = fileops.load_operation(rec.op_id)
-    assert recovered.state == "recovered" and sum(i.status == "done" for i in recovered.items) == 2
+    assert recovered.state == "recovered" and sum(i.status == "done" for i in recovered.items) == 1
     assert fileops.undo_operation(rec.op_id)[0] and all(s.exists() for s in srcs)
 
 

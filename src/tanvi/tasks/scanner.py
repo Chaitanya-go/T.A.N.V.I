@@ -156,7 +156,13 @@ class DocumentScanner:
                 except OSError:
                     pass
             costs[rec.path] = (file_cost(rec.path), cached)
-        estimator = ThroughputEstimator(sum(0.0 if c else u for u, c in costs.values()))
+        calibrated = None
+        if self.index is not None:
+            try:
+                calibrated = self.index.get_meta("units_per_second")
+            except Exception:
+                calibrated = None
+        estimator = ThroughputEstimator(sum(0.0 if c else u for u, c in costs.values()), calibrated)
         self.last_estimator = estimator
 
         def _work(rec: DocRecord) -> bool:
@@ -197,6 +203,13 @@ class DocumentScanner:
         for rec in todo:
             if rec.status == "pending":
                 rec.status, rec.reason = "skipped", "cancelled"
+        rate = estimator.measured_rate()
+        if rate and self.index is not None:  # calibrate future estimates with this computer's measured speed
+            try:
+                prev = self.index.get_meta("units_per_second")
+                self.index.set_meta("units_per_second", rate if prev is None else 0.7 * prev + 0.3 * rate)
+            except Exception:
+                pass
         report.cancelled = bool(cancel is not None and cancel.is_set())
         report.elapsed = time.monotonic() - started
         c = report.counts()

@@ -52,17 +52,19 @@ def format_duration(seconds: float) -> str:
     return f"about {minutes / 60:.1f} hours"
 
 
-def pre_estimate(paths: Iterable[str], cached: Iterable[str] = ()) -> float:
-    """Seconds, before anything runs (used in the approval question)."""
+def pre_estimate(paths: Iterable[str], cached: Iterable[str] = (), units_per_second: Optional[float] = None) -> float:
+    """Seconds, before anything runs (used in the approval question). Cached files cost nothing; the rate is
+    the speed measured on this computer when known, else a conservative default."""
     cached = set(cached)
     units = sum(file_cost(p, cached=p in cached) for p in paths)
-    return units / DEFAULT_UNITS_PER_SECOND
+    return units / max(0.05, units_per_second or DEFAULT_UNITS_PER_SECOND)
 
 
 class ThroughputEstimator:
     """Tracks remaining work units and measured speed on uncached files."""
 
-    def __init__(self, total_units: float):
+    def __init__(self, total_units: float, default_rate: Optional[float] = None):
+        self.default_rate = default_rate or DEFAULT_UNITS_PER_SECOND
         self._lock = threading.Lock()
         self.remaining = float(total_units)
         self.observed_units = 0.0
@@ -89,5 +91,13 @@ class ThroughputEstimator:
             if elapsed >= MIN_OBSERVED_SECONDS and self.observed_units >= MIN_OBSERVED_UNITS:
                 rate = self.observed_units / elapsed
             else:
-                rate = DEFAULT_UNITS_PER_SECOND
+                rate = self.default_rate
             return self.remaining / max(rate, 0.05)
+
+    def measured_rate(self) -> Optional[float]:
+        """Units per second actually achieved on uncached files (None if too little was measured)."""
+        with self._lock:
+            if self._first_real is None or self.observed_units < MIN_OBSERVED_UNITS:
+                return None
+            elapsed = time.monotonic() - self.started
+            return self.observed_units / elapsed if elapsed >= MIN_OBSERVED_SECONDS / 2 else None

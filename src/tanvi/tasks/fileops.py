@@ -35,6 +35,7 @@ class PlannedItem:
     # What we left on disk, recorded right after the operation: undo only touches a file that still matches
     post_identity: Optional[Tuple[int, int, int, int]] = None
     post_digest: str = ""
+    pre_digest: str = ""  # fingerprint of the source, journaled BEFORE the file is touched (crash recovery evidence)
 
 
 _DIGEST_LIMIT = 512 * 1024 * 1024
@@ -80,7 +81,8 @@ class TransferPlan:
         names = ", ".join(os.path.basename(i.src) for i in self.items[:max_names])
         more = f" and {n - max_names} more" if n > max_names else ""
         if self.kind == "rename":
-            return f"{verb} {n} file{'s' if n != 1 else ''}: {names}{more}"
+            pairs = ", ".join(f"{os.path.basename(i.src)} to {os.path.basename(i.dest)}" for i in self.items[:max_names])
+            return f"{verb} {n} file{'s' if n != 1 else ''}: {pairs}{more}"
         where = display_path(self.destination)
         create = " (I'll create that folder)" if self.create_destination else ""
         return f"{verb} {n} file{'s' if n != 1 else ''} into {where}{create}: {names}{more}"
@@ -208,26 +210,41 @@ def recover_interrupted_operations() -> List[str]:
         if rec is None or rec.state != "in_progress":
             continue
         done = 0
+        uncertain = 0
         for item in rec.items:
-            if item.status != "planned":
+            if item.status not in ("planned", "in_progress"):
                 done += item.status == "done"
+                continue
+            if item.status == "planned":  # never started
+                item.status, item.reason = "skipped", "not started before the interruption"
                 continue
             landed = os.path.isfile(item.dest)
             src_gone = not os.path.exists(item.src)
-            if landed and (rec.kind == "copy" or src_gone):
-                item.status, item.reason = "done", "recovered after an interruption"
+            size_ok = landed and item.identity is not None and os.path.getsize(item.dest) == item.identity[2]
+            digest_ok = landed and bool(item.pre_digest) and file_digest(item.dest) == item.pre_digest
+            if digest_ok and size_ok and (rec.kind == "copy" or src_gone):
+                item.status, item.reason = "done", "recovered after an interruption (fingerprint matches)"
                 item.post_identity, item.post_digest = get_file_identity(item.dest), file_digest(item.dest)
                 done += 1
+            elif landed:
+                # Something is there, but nothing proves it is the file we were moving: never touch it
+                item.status = "uncertain"
+                item.reason = "a file is at the destination but it can't be confirmed as the one being moved"
+                uncertain += 1
             else:
-                item.status, item.reason = "skipped", "not done before the interruption"
+                item.status, item.reason = "skipped", "not completed before the interruption"
         rec.state = "recovered"
         try:
             _save(rec)
         except OSError:
             continue
         verb = {"move": "moved", "copy": "copied", "rename": "renamed"}.get(rec.kind, rec.kind)
-        notes.append(f"An interrupted {rec.kind} was found: {done} of {len(rec.items)} files had been {verb}; "
-                     f"it is recorded and can be undone (operation {rec.op_id}).")
+        note = (f"An interrupted {rec.kind} was found: {done} of {len(rec.items)} files had been {verb} "
+                f"(verified by fingerprint; those can be undone, operation {rec.op_id}).")
+        if uncertain:
+            note += (f" {uncertain} file(s) at the destination couldn't be confirmed, so I won't undo them "
+                     "automatically; please check them.")
+        notes.append(note)
     return notes
 
 
@@ -292,6 +309,14 @@ def execute_plan(plan: TransferPlan, abort_check=None) -> OperationRecord:
             continue
         if get_file_identity(item.src) != item.identity:
             item.status, item.reason = "skipped", "the file changed or moved after you approved"
+            continue
+        # Journal the exact file about to be touched, with its fingerprint, before touching it
+        item.status, item.pre_digest = "in_progress", file_digest(item.src)
+        try:
+            _save(record)
+        except OSError as e:
+            item.status, item.reason = "skipped", "the operation journal could not be written, so it was not touched"
+            record.journal_error = f"journal write failed before file {idx + 1} ({type(e).__name__})"
             continue
         try:
             if plan.kind == "copy":
@@ -367,6 +392,9 @@ def undo_operation(op_id: str) -> Tuple[bool, str]:
         return False, "That operation was already undone."
     restored, problems = 0, []
     for item in record.items:
+        if item.status == "uncertain":
+            problems.append(f"{os.path.basename(item.dest)} couldn't be confirmed after an interruption, so I left it")
+            continue
         if item.status != "done":
             continue
         if not os.path.isfile(item.dest):

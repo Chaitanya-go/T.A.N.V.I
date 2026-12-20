@@ -104,11 +104,16 @@ def test_survey_skips_datasets_models_code_and_programs(messy):
     for c in cand:
         low = c.lower()
         assert not low.endswith((".exe", ".msi", ".zip", ".mp4", ".mp3", ".pth", ".dat", ".js"))
-        assert not low.startswith(("train_data", "checkpoints", "my_app"))
+        assert not low.startswith(("train_data", "checkpoints"))
+    # the only file kept from the code project is the name-matching outlier, ranked at the bottom
+    assert [c for c in cand if c.lower().startswith("my_app")] == [os.path.join("my_app", "certificate_template.pdf")]
+    tpl = next(c for c in res.candidates if c["path"].endswith("certificate_template.pdf"))
+    top_docs = [c["rank"] for c in res.candidates if c["depth"] == 0 and c["kind"] == "document"]
+    assert tpl["rank"] < min(top_docs) and "code project" in tpl["why"]
     kinds = {col.kind: col.excluded for col in res.collections}
     assert kinds == {"code project": True, "photo library": False, "model folder": True, "dataset": True}
     assert res.excluded["in a dataset"] == 500 and res.excluded["in a model folder"] == 5
-    assert len(res.candidates) <= 45 and res.total_files == info["total"]  # ~600 files -> ~40 worth reading
+    assert len(res.candidates) <= 46 and res.total_files == info["total"]  # ~600 files -> ~40 worth reading
 
 
 def test_survey_ranks_named_matches_first_and_photo_library_last(messy):
@@ -147,7 +152,7 @@ def test_read_approval_uses_the_survey_and_grants_only_that_selection(messy):
     tb.execute("survey_folders", {"folders": [folder]})
     req = tb.execute("scan_documents", {"from_set": "candidates_1", "kinds": ["document"]}).approval
     assert req is not None
-    assert re.search(r"May I read the 7 documents in .*Downloads that could be relevant", req.question)
+    assert re.search(r"May I read the 8 documents in .*Downloads that could be relevant", req.question)
     assert "skip 4 folders" in req.question and "It should take" in req.question and req.estimate_text
 
 
@@ -284,7 +289,7 @@ def test_goal_check_sends_the_planner_back_until_every_candidate_is_examined(mes
     spoken = []
     tm = _brief_manager(planner, spoken)
     tm.start_task("sort all my certificates into one folder named certificates in downloads")
-    for _ in range(3):  # read documents, move 4, (images use the same folder grant), move 3
+    for _ in range(4):  # read documents, move 4, read images (a separate, exact approval), move 3
         _wait(lambda: tm.state.status == "awaiting_user" or not tm.active, timeout=120)
         if not tm.active:
             break
@@ -335,11 +340,12 @@ def test_checker_sees_evidence_not_just_the_claim():
     assert tm.state.status == "done"
 
 
-def test_checker_outage_falls_back_to_record_checks():
+def test_checker_outage_is_reported_as_unverified():
     def down(prompt):
         raise ConnectionError("offline")
     planner = ScriptedPlanner([[("define_task", CERT_BRIEF)], [("finish_task", {"summary": "Checked; nothing to move."})]])
     tm = TaskManager(llm_factory=lambda: planner, notify=lambda _t: None, goal_checker_factory=lambda: GoalChecker(down))
     tm.start_task("x")
     _wait(lambda: not tm.active)
-    assert tm.state.status == "done"
+    assert tm.state.status == "unverified"  # an outage is never reported as success
+    assert tm.state.final_report.startswith("I did the work but couldn't verify the result")

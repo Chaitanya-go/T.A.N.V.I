@@ -22,7 +22,7 @@ from tanvi.actions.call import from_native_call
 from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
 from tanvi.tasks import fileops
 from tanvi.tasks.analyst import DocumentAnalyst
-from tanvi.tasks.confirm import interpret_reply
+from tanvi.tasks.confirm import conditions_in, interpret_reply
 from tanvi.tasks.engine import TaskEngine
 from tanvi.tasks.scanner import DocumentScanner
 from tanvi.tasks.state import TaskState, mark_interrupted_tasks
@@ -224,7 +224,7 @@ class TaskManager:
             decision, msg = interpret_reply(t, req)
             if req.expired() or decision is None:
                 self._pending_undo = None
-            elif decision == "conflict":
+            elif decision in ("conflict", "condition"):
                 return msg
             else:
                 self._pending_undo = None
@@ -237,21 +237,22 @@ class TaskManager:
 
         if self.active and eng.pending is not None:
             req = eng.pending
+            if _CANCEL_RE.match(t):  # cancelling the task always wins over answering the approval
+                eng.cancel()
+                return STOP_ACK
             combined = self._yes_plus_question(t, req)
             if combined is not None:
                 return combined
-            if _PLAN_RE.search(t) and req.kind != "question":
-                return f"{self.plan_text()} First I need your answer: {req.question}"
-            if _STATUS_RE.search(t) and req.kind != "question":
-                est = f" {req.estimate_text}" if getattr(req, "estimate_text", "") else ""
-                return f"I'm waiting for your answer: {req.question}{est}"
-            if _CANCEL_RE.match(t) and req.kind == "question":
-                eng.cancel()
-                return STOP_ACK
             if req.kind == "question":
                 eng.answer("answer", t)
                 return ""
+            # The whole utterance is interpreted first: a restriction or refusal is never lost to a question
             decision, msg = interpret_reply(t, req)
+            if decision is None and _PLAN_RE.search(t):
+                return f"{self.plan_text()} First I need your answer: {req.question}"
+            if decision is None and _STATUS_RE.search(t):
+                est = f" {req.estimate_text}" if getattr(req, "estimate_text", "") else ""
+                return f"I'm waiting for your answer: {req.question}{est}"
             if decision == "yes":
                 eng.answer("yes")
                 return ""
@@ -260,9 +261,9 @@ class TaskManager:
                 return "Okay, I'll keep everything on this computer." if req.kind == "cloud" else "Okay, I won't."
             if decision == "conflict":
                 return msg  # the approval stays pending, nothing happens
-            if _CANCEL_RE.match(t):
-                eng.cancel()
-                return STOP_ACK
+            if decision == "condition":
+                eng.add_user_update(f"While approving, the user added a condition: {t}")
+                return msg  # deferred: nothing runs until the user settles it
             return None  # something else: the assistant answers it; the question stays pending
 
         if self.active:
@@ -315,6 +316,8 @@ class TaskManager:
         rest = m.group(2).strip()
         if not rest or not (_STATUS_RE.search(rest) or "?" in rest or _PLAN_RE.search(rest)):
             return None
+        if conditions_in(text):
+            return None  # the full utterance carries a restriction: handled (deferred) by interpret_reply
         decision, msg = interpret_reply(m.group(1), req)
         rest_conflict, conflict_msg = interpret_reply(rest.rstrip("?"), req)
         if rest_conflict in ("conflict", "no"):

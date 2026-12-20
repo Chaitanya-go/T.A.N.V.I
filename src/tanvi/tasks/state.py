@@ -53,6 +53,8 @@ class TaskState:
     read_grants: List[str] = field(default_factory=list)  # folder paths (kept as the "working folders")
     folder_grants: List[Dict[str, Any]] = field(default_factory=list)
     file_grants: List[Dict[str, Any]] = field(default_factory=list)
+    work_roots: List[str] = field(default_factory=list)  # folders the task works in (no permission implied)
+    cloud_doc_consent: List[str] = field(default_factory=list)  # documents whose text the user let reach the cloud planner
     result_sets: Dict[str, ResultSet] = field(default_factory=dict)
     operations: List[str] = field(default_factory=list)  # journal op ids, newest last
     tainted: bool = False  # untrusted document/web text has entered the planner's context

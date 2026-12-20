@@ -19,7 +19,7 @@ from tanvi.utils.logger import get_logger
 
 logger = get_logger("Extract")
 
-EXTRACTOR_VERSION = 4  # bump to invalidate cached extractions when extraction changes
+EXTRACTOR_VERSION = 5  # bump to invalidate cached extractions when extraction changes
 MAX_FILE_BYTES = 80 * 1024 * 1024
 DEFAULT_MAX_CHARS = 60000  # whole documents for normal files; long PDFs are sampled across all pages
 PDF_FULL_PAGES = 60  # read every page up to this; beyond it, the first 20 pages + an even sample of the rest
@@ -56,8 +56,9 @@ def _clean(text: str) -> str:
     return text.strip()
 
 
-def _ocr_image_bytes(png_bytes: bytes) -> str:
-    """RapidOCR is loaded once and is not thread-safe, so calls are serialized."""
+def _ocr_image_bytes(png_bytes: bytes) -> Optional[str]:
+    """RapidOCR is loaded once and is not thread-safe, so calls are serialized.
+    Returns the text ("" = OCR ran and found none) or None when OCR failed or is unavailable."""
     global _ocr_engine
     with _ocr_lock:
         if _ocr_engine is None:
@@ -70,12 +71,12 @@ def _ocr_image_bytes(png_bytes: bytes) -> str:
                 logger.warning(f"RapidOCR unavailable: {type(e).__name__}")
                 _ocr_engine = False
         if not _ocr_engine:
-            return ""
+            return None
         try:
             res, _ = _ocr_engine(png_bytes)
         except Exception as e:
             logger.debug(f"OCR failed: {type(e).__name__}")
-            return ""
+            return None
     return "\n".join(line[1] for line in (res or []) if len(line) > 1)
 
 
@@ -125,18 +126,26 @@ def _extract_pdf(path: str, max_chars: int, max_ocr_pages: int) -> Extraction:
             order = list(range(20)) + sorted({rest[int(i * step)] for i in range(40)})
         per_page = max(600, max_chars // max(1, len(order)))
         parts, total, ocr_done, used_ocr, cut = [], 0, 0, False, len(order) < pages
+        ocr_failed = ocr_skipped = 0
         for idx in order:
             page = doc[idx]
             txt = _clean(page.get_text("text") or "")
-            if len(txt) < 40 and ocr_done < max_ocr_pages:
-                try:
-                    pix = page.get_pixmap(dpi=150)
-                    ocr_txt = _clean(unglue_ocr(_ocr_image_bytes(pix.tobytes("png"))))
+            if len(txt) < 40:
+                if ocr_done >= max_ocr_pages:
+                    ocr_skipped += 1  # a scanned page left un-OCR'd: the document is only partly read
+                else:
                     ocr_done += 1
-                    if len(ocr_txt) > len(txt):
-                        txt, used_ocr = ocr_txt, True
-                except Exception as e:
-                    logger.debug(f"PDF page render failed: {type(e).__name__}")
+                    try:
+                        raw = _ocr_image_bytes(page.get_pixmap(dpi=150).tobytes("png"))
+                    except Exception as e:
+                        logger.debug(f"PDF page render failed: {type(e).__name__}")
+                        raw = None
+                    if raw is None:
+                        ocr_failed += 1
+                    else:
+                        ocr_txt = _clean(unglue_ocr(raw))
+                        if len(ocr_txt) > len(txt):
+                            txt, used_ocr = ocr_txt, True
             if txt:
                 if len(order) > PDF_FULL_PAGES // 2 and len(txt) > per_page:
                     txt, cut = txt[:per_page], True  # keep room for every sampled page
@@ -146,10 +155,16 @@ def _extract_pdf(path: str, max_chars: int, max_ocr_pages: int) -> Extraction:
                     cut = cut or idx != order[-1]
                     break
         joined = "\n\n".join(parts)
-        cut = cut or len(joined) > max_chars
+        cut = cut or len(joined) > max_chars or ocr_skipped > 0 or ocr_failed > 0
         text = joined[:max_chars]
         method = "pdf+ocr" if used_ocr else "pdf"
         if not text.strip():
+            if ocr_failed and not used_ocr:
+                return Extraction("unreadable", pages=pages, method=method,
+                                  reason=f"OCR failed on {ocr_failed} scanned page(s), so its text couldn't be read")
+            if ocr_skipped:
+                return Extraction("unreadable", pages=pages, method=method,
+                                  reason=f"{ocr_skipped} scanned page(s) were beyond the OCR page limit")
             return Extraction("empty", pages=pages, method=method, reason="no text found, even with OCR")
         return _mark(Extraction("ok", text=text, pages=pages, method=method), cut)
     except Exception as e:
@@ -257,7 +272,10 @@ def _extract_image(path: str, max_chars: int) -> Extraction:
         return Extraction("unreadable", reason=f"the image could not be opened ({type(e).__name__})")
     if not ocr_available():
         return Extraction("unreadable", reason="OCR is not installed, so images can't be read")
-    text = _clean(unglue_ocr(_ocr_image_bytes(data)))[:max_chars]
+    raw = _ocr_image_bytes(data)
+    if raw is None:
+        return Extraction("unreadable", method="ocr", reason="OCR failed on this image")
+    text = _clean(unglue_ocr(raw))[:max_chars]
     return Extraction("ok", text=text, pages=1, method="ocr") if text else Extraction("empty", method="ocr", reason="no text found in the image")
 
 

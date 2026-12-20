@@ -80,49 +80,68 @@ class SurveyResult:
 
 
 def _is_dataset(files: List[str]) -> Optional[str]:
-    """Reason a folder's own files form a dataset, or None."""
-    n = len(files)
+    """
+    Reason a folder's own NON-document files form a dataset, or None. Documents (PDF, Word, ...) are never
+    treated as dataset material: 150 numbered exam-form PDFs are still personal documents.
+    """
+    media = [f for f in files if kind_of(f) != "document"]
+    n = len(media)
     if n < DATASET_MIN_FILES:
         return None
-    exts = Counter(os.path.splitext(f)[1].lower() for f in files)
+    exts = Counter(os.path.splitext(f)[1].lower() for f in media)
     ext, cnt = exts.most_common(1)[0]
     share = cnt / n
-    kinds = Counter(kind_of(f) for f in files)
+    kinds = Counter(kind_of(f) for f in media)
     data_share = (kinds["data"] + kinds["model"]) / n
-    names = [os.path.splitext(os.path.basename(f))[0] for f in files]
+    names = [os.path.splitext(os.path.basename(f))[0] for f in media]
     numbered = sum(1 for s in names if _NUMBERED_RE.match(s)) / n
     camera = sum(1 for s in names if _CAMERA_RE.match(s)) / n
     if camera >= 0.5:
         return None  # a phone/camera roll is personal, not a dataset
     if data_share >= 0.5:
         return f"{n} data files ({ext} mostly) — looks like a training/data set"
-    if share >= 0.8 and (kind_of("x" + ext) in ("image", "data") and (numbered >= 0.6 or ext in (".bmp", ".tif", ".tiff"))):
+    if share >= 0.8 and kind_of("x" + ext) in ("image", "data") and (numbered >= 0.6 or ext in (".bmp", ".tif", ".tiff")):
         return f"{cnt} numbered {ext} files — looks like a dataset, not personal documents"
-    if share >= 0.9 and numbered >= 0.8:
-        return f"{cnt} numbered {ext} files — looks like generated data"
     return None
 
 
+def _is_pattern_member(path: str) -> bool:
+    """A file that follows a dataset's naming pattern (numbered frames/shards)."""
+    return bool(_NUMBERED_RE.match(os.path.splitext(os.path.basename(path))[0]))
+
+
 def survey(roots: Sequence[str], extensions: Sequence[str], target_words: Sequence[str] = (),
-           recursive: bool = True, cached: Sequence[str] = ()) -> SurveyResult:
+           recursive: bool = True, cached: Sequence[str] = (), units_per_second: Optional[float] = None) -> SurveyResult:
+    """
+    Exclusions are decided file by file. A folder that looks like a dataset, model store or code project
+    excludes the files that fit that pattern, but keeps plausible outliers in the forms the task needs:
+    documents in data/model folders, images that don't follow the folder's numbering, and files in code
+    projects whose names match the target. Size only affects ranking (tiny or huge files rank low).
+    """
     exts = tuple(e.lower() for e in extensions)
+    tw = [w.lower() for w in target_words if w]
     res = SurveyResult(roots=list(roots))
     dir_files: Dict[str, List[str]] = defaultdict(list)
-    excluded_dirs: Dict[str, Tuple[str, str]] = {}  # dir -> (kind, reason)
+    dir_context: Dict[str, Tuple[str, str]] = {}  # dir -> (collection kind, reason)
     photo_dirs = set()
 
+    def _name_hit(path: str) -> bool:
+        name = os.path.basename(path).lower()
+        return bool(tw) and any(w in name for w in tw)
+
     for root in roots:
+        project_root = None
         for dirpath, dirnames, filenames in os.walk(root):
+            if project_root and not (os.path.normcase(dirpath) + os.sep).startswith(os.path.normcase(project_root) + os.sep):
+                project_root = None
             low = {d.lower() for d in dirnames} | {f.lower() for f in filenames}
             marker = sorted(low & PROJECT_MARKERS)
-            if marker and os.path.normcase(dirpath) != os.path.normcase(root):
+            if marker and project_root is None and os.path.normcase(dirpath) != os.path.normcase(root):
+                project_root = dirpath
                 n = sum(len(fs) for _, _, fs in os.walk(dirpath))
-                excluded_dirs[dirpath] = ("code project", f"code project ({marker[0]}), {n} files")
                 res.collections.append(Collection(dirpath, "code project", n, f"contains {marker[0]}"))
-                res.total_files += n
-                res.excluded[f"inside code projects"] = res.excluded.get("inside code projects", 0) + n
-                dirnames[:] = []
-                continue
+            if project_root:
+                dir_context[dirpath] = ("code project", "inside a code project")
             dirnames[:] = [d for d in dirnames if d.lower() not in _SKIP_WALK and not d.startswith(".")
                            and d.lower() not in ("node_modules", "venv", ".venv", "__pycache__")]
             for f in filenames:
@@ -130,16 +149,18 @@ def survey(roots: Sequence[str], extensions: Sequence[str], target_words: Sequen
             if not recursive:
                 dirnames[:] = []
 
-    # Classify folders by their own files
     for d, files in dir_files.items():
+        if d in dir_context:
+            continue
         kinds = Counter(kind_of(f) for f in files)
-        if kinds["model"] >= 1 and (kinds["model"] + kinds["data"]) >= 0.5 * len(files):
-            excluded_dirs[d] = ("model folder", f"{kinds['model']} model/checkpoint files")
+        non_docs = len(files) - kinds["document"]
+        if kinds["model"] >= 1 and non_docs and (kinds["model"] + kinds["data"]) >= 0.5 * non_docs:
+            dir_context[d] = ("model folder", f"{kinds['model']} model/checkpoint files")
             res.collections.append(Collection(d, "model folder", len(files), f"{kinds['model']} model files"))
             continue
         reason = _is_dataset(files)
         if reason:
-            excluded_dirs[d] = ("dataset", reason)
+            dir_context[d] = ("dataset", reason)
             res.collections.append(Collection(d, "dataset", len(files), reason))
             continue
         names = [os.path.basename(f) for f in files if kind_of(f) == "image"]
@@ -147,10 +168,12 @@ def survey(roots: Sequence[str], extensions: Sequence[str], target_words: Sequen
             photo_dirs.add(d)
             res.collections.append(Collection(d, "photo library", len(names), "camera/phone photos", excluded=False))
 
-    tw = [w.lower() for w in target_words if w]
+    def _count(reason: str):
+        res.excluded[reason] = res.excluded.get(reason, 0) + 1
+
     root_norm = [os.path.normcase(os.path.abspath(r)) for r in roots]
     for d, files in dir_files.items():
-        excl = excluded_dirs.get(d)
+        ctx = dir_context.get(d)
         depth = min((os.path.normcase(os.path.abspath(d))[len(r):].count(os.sep) for r in root_norm
                      if os.path.normcase(os.path.abspath(d)).startswith(r)), default=0)
         for f in files:
@@ -158,32 +181,42 @@ def survey(roots: Sequence[str], extensions: Sequence[str], target_words: Sequen
             k = kind_of(f)
             res.by_kind[k] += 1
             ext = os.path.splitext(f)[1].lower()
-            if excl:
-                key = f"in a {excl[0]}"
-                res.excluded[key] = res.excluded.get(key, 0) + 1
-                continue
             if ext not in exts:
-                key = f"not a form this task needs ({k})"
-                res.excluded[key] = res.excluded.get(key, 0) + 1
+                _count(f"in a {ctx[0]}" if ctx else f"not a form this task needs ({k})")
                 continue
+            rank, why = 0.0, []
+            if ctx:
+                kind = ctx[0]
+                outlier = (
+                    (kind == "code project" and _name_hit(f))
+                    or (kind in ("dataset", "model folder") and (k == "document" or not _is_pattern_member(f)))
+                )
+                if not outlier:
+                    _count(f"in a {kind}")
+                    continue
+                rank -= 3
+                why.append(f"inside a {kind} (kept: doesn't fit its pattern)")
             if is_sensitive_file(f):
-                res.excluded["may contain secrets"] = res.excluded.get("may contain secrets", 0) + 1
+                _count("may contain secrets")
                 continue
             try:
                 size = os.path.getsize(f)
             except OSError:
-                res.excluded["could not be opened"] = res.excluded.get("could not be opened", 0) + 1
+                _count("could not be opened")
+                continue
+            if size == 0:
+                _count("empty file (0 bytes)")
                 continue
             lo, hi = SIZE_LIMITS.get("image" if ext in IMAGE_EXTENSIONS else "document")
-            if size < lo or size > hi:
-                why = "too small to be a document (icon/thumbnail)" if size < lo else "too large for this kind of document"
-                res.excluded[why] = res.excluded.get(why, 0) + 1
-                continue
-            name = os.path.basename(f).lower()
-            rank, why = 0.0, []
-            if tw and any(w in name for w in tw):
+            if size < lo:
+                rank -= 2
+                why.append("very small (maybe an icon)")
+            elif size > hi:
+                rank -= 1
+                why.append("very large")
+            if _name_hit(f):
                 rank += 5
-                why.append("name matches")
+                why.insert(0, "name matches")
             if depth == 0:
                 rank += 2
             rank -= 0.5 * depth
@@ -195,8 +228,26 @@ def survey(roots: Sequence[str], extensions: Sequence[str], target_words: Sequen
             res.candidates.append({"path": f, "kind": "image" if ext in IMAGE_EXTENSIONS else "document",
                                    "rank": round(rank, 2), "why": ", ".join(why), "depth": depth, "size": size})
     res.candidates.sort(key=lambda c: (-c["rank"], c["depth"], c["path"].lower()))
-    res.estimate_seconds = pre_estimate([c["path"] for c in res.candidates], cached)
+    res.estimate_seconds = pre_estimate([c["path"] for c in res.candidates], cached, units_per_second)
     return res
+
+
+def select_paths(paths: Sequence[str], roots: Sequence[str], extensions: Sequence[str],
+                 target_words: Sequence[str] = ()) -> Tuple[List[str], Dict[str, int]]:
+    """
+    The same task-aware selection policy for ANY route (direct folder scans, find_files sets):
+    returns (allowed paths in the given order, exclusion reasons with counts).
+    """
+    res = survey(roots, extensions, target_words, recursive=True)
+    allowed = {os.path.normcase(c["path"]) for c in res.candidates}
+    keep = [p for p in paths if os.path.normcase(os.path.abspath(p)) in allowed]
+    dropped: Dict[str, int] = {}
+    for p in paths:
+        if os.path.normcase(os.path.abspath(p)) not in allowed:
+            k = kind_of(p)
+            reason = "not a form this task needs" if os.path.splitext(p)[1].lower() not in extensions else "excluded by the survey policy"
+            dropped[f"{reason} ({k})"] = dropped.get(f"{reason} ({k})", 0) + 1
+    return keep, dropped
 
 
 def describe(res: SurveyResult) -> List[str]:

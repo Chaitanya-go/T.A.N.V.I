@@ -307,9 +307,18 @@ class TaskToolbox:
         if req.kind not in ("question",) and req.expired():
             return ToolOutcome("That approval expired before it could be used; nothing was done.", ok=False)
         if req.kind == "read":
-            if req.payload.get("paths") is not None and not req.payload.get("folder_grant"):  # exactly those versions
+            if req.payload.get("paths") is not None:  # exactly the files shown, in the version shown
+                approved = req.payload.get("identities") or {}
+                keep, changed = [], []
                 for p in req.payload["paths"]:
-                    self.state.grant_file(p, get_file_identity(p))
+                    ident = get_file_identity(p)
+                    if p in approved and ident != approved[p]:
+                        changed.append(p)
+                        continue
+                    self.state.grant_file(p, ident)
+                    keep.append(p)
+                req.payload["paths"] = keep
+                req.payload["changed_after_approval"] = changed
             else:
                 for root in req.payload["roots"]:
                     self.state.grant_folder(root, recursive=req.payload.get("recursive", True))
@@ -354,7 +363,8 @@ class TaskToolbox:
         else:
             q = (f"I'm not sure about {n} of the {total} documents. May I send short excerpts of "
                  f"{'those' if n != 1 else 'that one'} to Gemini to {what}?")
-        q += " I remove emails, phone numbers, and ID, card and account numbers first, and file names aren't sent."
+        q += (" I remove emails, phone numbers, and ID, card and account numbers first, and file names aren't sent."
+              " If you say yes, this covers short excerpts for the rest of this task.")
         if kept:
             q += f" {kept} other{'s' if kept != 1 else ''} look{'s' if kept == 1 else ''} sensitive, so {'they stay' if kept != 1 else 'it stays'} on your computer."
         return ToolOutcome("", approval=ApprovalRequest(
@@ -368,7 +378,7 @@ class TaskToolbox:
             payload["cloud_note"] = "Dry-run or stop: nothing was sent to Gemini; uncertain documents stay marked for review."
             return payload["finish"]()
         if consented and payload["op"] == "read":
-            self.state.cloud_consent = True
+            self.state.cloud_doc_consent.append(self.state._canon(payload["path"]))  # this document only
             return self._t_read_document(payload["path"])
         if not consented and payload["op"] == "read":
             self.state.cloud_declined = True
@@ -461,8 +471,11 @@ class TaskToolbox:
         if not roots:
             return ToolOutcome("No usable folder. " + " ".join(errors), ok=False)
         brief = self.brief or TaskBrief(objective="(no brief)")
-        cached = [p for p in self._keys]
-        res = survey_mod.survey(roots, brief.extensions(), brief.target_words(), recursive=bool(recursive), cached=cached)
+        res = survey_mod.survey(roots, brief.extensions(), brief.target_words(), recursive=bool(recursive))
+        res.estimate_seconds = self._estimate([c["path"] for c in res.candidates])
+        for r in roots:
+            if r not in self.state.work_roots:
+                self.state.work_roots.append(r)
         sid = self.state.new_set_id("candidates")
         self.state.add_set(ResultSet(sid, "candidates", f"candidates in {', '.join(map(display_path, roots))}",
                                      [dict(c) for c in res.candidates],
@@ -482,6 +495,20 @@ class TaskToolbox:
         self.state.record("survey_folders", lines[0])
         return ToolOutcome("\n".join(lines))
 
+    def _estimate(self, paths) -> float:
+        """Seconds to read these files: already-read, unchanged files (this task or earlier ones) cost nothing;
+        the speed is the one measured on this computer when known."""
+        index = getattr(self.scanner, "index", None)
+        cached = set(self._keys)
+        rate = None
+        if index is not None:
+            try:
+                cached |= {p for p in paths if index.is_cached(p)}
+                rate = index.get_meta("units_per_second")
+            except Exception:
+                pass
+        return pre_estimate(paths, cached, rate)
+
     def _t_ask_user(self, question: str = "") -> ToolOutcome:
         q = (question or "").strip() or "How should I continue?"
         return ToolOutcome("", approval=ApprovalRequest("question", q, tool_name="ask_user"))
@@ -499,6 +526,26 @@ class TaskToolbox:
             if n:
                 counts[rec.kind] = counts.get(rec.kind, 0) + n
         return counts
+
+    def _op_counts(self, kinds) -> set:
+        """Per-operation completed counts ('moved 7 certificates and 1 template' = two operations)."""
+        out = set()
+        for op_id in self.state.operations:
+            rec = fileops.load_operation(op_id)
+            if rec is not None and not rec.undone and rec.kind in kinds:
+                out.add(sum(1 for i in rec.items if i.status == "done"))
+        return out
+
+    def _uncertain_paths(self) -> Dict[str, str]:
+        """Files any classification of this task left uncertain (needs review / not a confirmed match)."""
+        out = {}
+        for rs in self.state.result_sets.values():
+            if rs.kind != "classification":
+                continue
+            for it in rs.items:
+                if it.get("needs_review") or it.get("verdict") == "possible":
+                    out[os.path.normcase(it["path"])] = rs.meta.get("label", "a match")
+        return out
 
     def unsupported_claims(self, summary: str) -> List[str]:
         """Success claims in the summary that the operation journal / task log does not back up."""
@@ -523,7 +570,8 @@ class TaskToolbox:
                 continue
             window = low[max(0, m.start() - 40):m.end() + 40]
             nums = [int(n) for n in re.findall(r"\b(\d{1,6})\b", window)]
-            if nums and kinds != ("create_folder",) and not any(n == total or n == done.get(k, -1) for n in nums for k in kinds):
+            allowed = {total} | {done.get(k, -1) for k in kinds} | self._op_counts(kinds)
+            if nums and kinds != ("create_folder",) and not any(n in allowed for n in nums):
                 problems.append(f"'{verb}' with {nums} but the journal shows {total}")
         return problems
 
@@ -628,11 +676,27 @@ class TaskToolbox:
             roots, errors = self._resolve_folders(folders)
             if not roots:
                 return ToolOutcome("No usable folder. " + " ".join(errors), ok=False)
+        policy_dropped: Dict[str, int] = {}
+        if brief is not None and survey_meta is None:
+            # Same task-aware selection as survey_folders, whatever route was used (folders or a find_files set):
+            # datasets, model folders, code projects and wrong forms are never queued
+            if paths is None:
+                res = survey_mod.survey(roots, extensions, brief.target_words(), recursive=bool(recursive))
+                paths = [c["path"] for c in res.candidates]
+                policy_dropped = dict(res.excluded)
+                survey_meta = {"roots": roots, "recursive": bool(recursive), "excluded": dict(res.excluded),
+                               "collections": [(c.path, c.kind, c.files, c.excluded) for c in res.collections]}
+                for r in roots:
+                    if r not in self.state.work_roots:
+                        self.state.work_roots.append(r)
+            else:
+                paths, policy_dropped = survey_mod.select_paths(paths, roots, extensions, brief.target_words())
         payload = {"roots": roots, "paths": paths, "include_images": include_images, "recursive": bool(recursive),
-                   "errors": errors, "extensions": extensions}
+                   "errors": errors, "extensions": extensions, "policy_dropped": policy_dropped}
         if survey_meta is not None and paths is not None:
-            # A survey already chose the candidates: one folder-level approval covers exactly that selection
-            ungranted = [r for r in roots if not self._folder_granted(r, bool(recursive))]
+            # A survey chose the candidates: the approval covers exactly those files (each bound to its version),
+            # never the folders, so excluded files next to them stay unreadable
+            ungranted = [p for p in paths if not self.state.is_read_granted(p, get_file_identity(p))]
             if not ungranted:
                 return self._run_scan(payload)
             docs = sum(1 for p in paths if os.path.splitext(p)[1].lower() not in IMAGE_EXTENSIONS)
@@ -641,7 +705,7 @@ class TaskToolbox:
             groups = [c for c in survey_meta.get("collections", []) if c[3]]
             where = ", ".join(display_path(r) for r in roots)
             what = f"{docs} documents" + (f" and {imgs} images" if imgs else "")
-            eta = format_duration(pre_estimate(paths, self._keys))
+            eta = format_duration(self._estimate(paths))
             q = f"May I read the {what} in {where} that could be relevant? I read them here on your computer."
             if groups:
                 q += (f" I'll skip {len(groups)} folder{'s' if len(groups) != 1 else ''} that look like datasets, "
@@ -650,8 +714,9 @@ class TaskToolbox:
             elif skipped:
                 q += f" I'll skip {skipped} files that can't be what you're looking for."
             q += f" It should take {eta}."
+            payload["identities"] = {p: get_file_identity(p) for p in paths}
             return ToolOutcome("", approval=ApprovalRequest(
-                "read", q, {**payload, "folder_grant": True},
+                "read", q, payload,
                 frozenset({"read", "scan", "check", "them", "all", "documents", "files", "it", "go"}),
                 tool_name="scan_documents", estimate_text=f"Reading them should take {eta}."))
         if paths is not None:  # specific files: each needs its own grant (a folder grant may cover them)
@@ -669,6 +734,8 @@ class TaskToolbox:
         kinds = "documents and images" if include_images else "documents"
         q = (f"May I read the {count} {kinds} in {where}? I read them here on your computer to check their contents, "
              f"and I won't change anything.")
+        if paths is not None:
+            payload["identities"] = {p: get_file_identity(p) for p in paths}
         return ToolOutcome("", approval=ApprovalRequest(
             "read", q, payload, frozenset({"read", "scan", "check", "them", "all", "documents", "files", "it", "go"}),
             tool_name="scan_documents"))
@@ -712,6 +779,12 @@ class TaskToolbox:
         lines = [f"{sid}: {c['eligible']} eligible documents. Read {c['readable']}, empty {c['empty']}, "
                  f"unreadable {c['unreadable']}, skipped {c['skipped']}. Every file accounted for: {report.accounted()}. "
                  f"Coverage complete: {report.complete()}" + (f" (NOT complete: {', '.join(incomplete)})" if incomplete else "") + "."]
+        if payload.get("policy_dropped"):
+            lines.append("Not queued under this task's selection policy: " + "; ".join(
+                f"{n} {why}" for why, n in sorted(payload["policy_dropped"].items(), key=lambda kv: -kv[1])[:6]) + ".")
+        if payload.get("changed_after_approval"):
+            lines.append(f"{len(payload['changed_after_approval'])} file(s) changed after the user approved, so they were "
+                         "not read: " + ", ".join(os.path.basename(p) for p in payload["changed_after_approval"][:8]))
         if report.excluded:
             kinds = {}
             for _p, why in report.excluded:
@@ -1015,8 +1088,9 @@ class TaskToolbox:
             return ToolOutcome(
                 f"{os.path.basename(full)} looks like {sensitive[0]}, so its text stays on this computer and is not shown "
                 "to you. Use classify_documents / extract_information (processed locally) or tell the user to open it.", ok=False)
-        if not self._content_visible():
-            # The planner is a cloud model: document text may only reach it with the user's Gemini consent
+        if self.planner_is_cloud and self.state._canon(full) not in self.state.cloud_doc_consent:
+            # The planner is a cloud model: a document's text reaches it only with consent for THAT document
+            # (task-wide consent for short classification excerpts does not cover whole documents)
             if self.analyst.mode == "local" or self.state.cloud_declined:
                 self.state.record("read_document", f"{os.path.basename(full)} kept local (no cloud consent)", False)
                 return ToolOutcome(
@@ -1025,8 +1099,8 @@ class TaskToolbox:
                     "Use classify_documents, extract_information, filter_set, compute and tell_user instead.", ok=False)
             if self._stopped() or self.is_dry_run():
                 return ToolOutcome("Dry-run or stop: document text was not sent anywhere.", ok=False)
-            q = (f"To answer this I'd need to send a short excerpt of {os.path.basename(full)} to Gemini. "
-                 "I remove emails, phone numbers, and ID, card and account numbers first. Is that okay?")
+            q = (f"To answer this I'd need to send the text of {os.path.basename(full)} to Gemini, just this one "
+                 "document. I remove emails, phone numbers, and ID, card and account numbers first. Is that okay?")
             payload = {"op": "read", "path": full, "finish": lambda: ToolOutcome("Nothing was sent.", ok=False)}
             return ToolOutcome("", approval=ApprovalRequest(
                 "cloud", q, payload, frozenset({"send", "it", "go", "ok", "that", "fine"}), tool_name="read_document"))
@@ -1038,7 +1112,10 @@ class TaskToolbox:
 
     # ── changing files ──
     def _working_folders(self) -> List[str]:
-        return list(self.state.read_grants)
+        """Where this task works (for resolving relative destinations). Location only: grants no permission."""
+        out = list(self.state.read_grants)
+        out += [r for r in self.state.work_roots if r not in out]
+        return out
 
     def _is_inside_working(self, path: str) -> bool:
         p = os.path.normcase(os.path.realpath(path))
@@ -1111,10 +1188,10 @@ class TaskToolbox:
                         continue
                     picked.append(it["path"])
                 paths_ = picked
-            elif rs.kind == "scan":
-                paths_ = [it["path"] for it in rs.items if it.get("status") != "skipped"]
             else:
-                paths_ = rs.paths()
+                # Sorting by meaning needs a verdict: raw survey / scan / file-list sets are never moved wholesale
+                return [], [("", f"{rs.set_id} is a {rs.kind} set, not confirmed matches: run classify_documents and "
+                                 "move its matches, or ask_user which files to move and pass their paths")]
         else:
             paths_ = [p for p in (self._resolve_path(x) for x in _str_list(paths)) if p]
         fresh = []
@@ -1153,6 +1230,13 @@ class TaskToolbox:
         if blocked:
             return blocked
         q = plan.describe() + "?"
+        unsure = self._uncertain_paths()
+        flagged = [i for i in plan.items if os.path.normcase(i.src) in unsure]
+        if flagged:
+            names = ", ".join(os.path.basename(i.src) for i in flagged[:4])
+            q += (f" Careful: I'm NOT sure {'these are' if len(flagged) > 1 else 'this is'} "
+                  f"{unsure[os.path.normcase(flagged[0].src)]}: {names}. Only say yes if you want "
+                  f"{'them' if len(flagged) > 1 else 'it'} moved anyway.")
         if outside:
             q = f"Note, this is outside the folder you asked about. {q}"
         if plan.conflicts:
