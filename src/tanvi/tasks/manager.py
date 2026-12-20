@@ -22,7 +22,8 @@ from tanvi.actions.call import from_native_call
 from tanvi.actions.registry import GLOBAL_ACTION_REGISTRY
 from tanvi.tasks import fileops
 from tanvi.tasks.analyst import DocumentAnalyst
-from tanvi.tasks.confirm import conditions_in, interpret_reply
+from tanvi.tasks.confirm import (_ALLOWED_OPS, expected_operation, interpret_reply, mentioned_operations,
+                                  yes_with_time_question)
 from tanvi.tasks.engine import TaskEngine
 from tanvi.tasks.scanner import DocumentScanner
 from tanvi.tasks.state import TaskState, mark_interrupted_tasks
@@ -74,7 +75,9 @@ class TaskManager:
         planner_is_cloud: bool = True,
         goal_checker_factory: Optional[Callable[[], Any]] = None,
         require_brief: bool = True,
+        memory=None,
     ):
+        self.memory = memory  # TaskMemory: what was learned in earlier tasks (local only); None = off
         self.goal_checker_factory = goal_checker_factory
         self.require_brief = require_brief
         self.llm_factory = llm_factory
@@ -146,7 +149,7 @@ class TaskManager:
             toolbox = TaskToolbox(state, scanner=self.scanner or DocumentScanner(), analyst=self.analyst_factory(),
                                   desktop_executor=self._desktop_executor(state) if self.run_desktop else None,
                                   is_dry_run=self.is_dry_run, planner_is_cloud=self.planner_is_cloud,
-                                  speak=self.notify, require_brief=self.require_brief)
+                                  speak=self.notify, require_brief=self.require_brief, memory=self.memory)
             checker = self.goal_checker_factory() if self.goal_checker_factory else None
             self.engine = TaskEngine(state, self.llm_factory(), toolbox, self._tool_declarations(),
                                      notify=self.notify, on_finish=self._on_finish, goal_checker=checker)
@@ -224,8 +227,10 @@ class TaskManager:
             decision, msg = interpret_reply(t, req)
             if req.expired() or decision is None:
                 self._pending_undo = None
-            elif decision in ("conflict", "condition"):
+            elif decision == "conflict":
                 return msg
+            elif decision == "condition":
+                return f"{msg} Say yes to undo exactly as I asked, or no."
             else:
                 self._pending_undo = None
                 if decision == "no":
@@ -234,6 +239,10 @@ class TaskManager:
                     return "Dry-run is on, so I didn't undo anything."
                 ok, out = fileops.undo_operation(req.payload)
                 return out
+
+        if self.active:
+            with eng.state._lock:  # the user's own words: a correction is only remembered if they said it
+                eng.state.user_said.append(t)
 
         if self.active and eng.pending is not None:
             req = eng.pending
@@ -257,13 +266,14 @@ class TaskManager:
                 eng.answer("yes")
                 return ""
             if decision == "no":
-                eng.answer("no")
+                eng.answer("no", t)
                 return "Okay, I'll keep everything on this computer." if req.kind == "cloud" else "Okay, I won't."
-            if decision == "conflict":
-                return msg  # the approval stays pending, nothing happens
-            if decision == "condition":
-                eng.add_user_update(f"While approving, the user added a condition: {t}")
-                return msg  # deferred: nothing runs until the user settles it
+            if decision in ("conflict", "condition"):
+                # Not an unconditional yes: the request is withdrawn (a later "yes" can't run the old version) and
+                # the planner gets the user's exact words to rework it before asking again
+                eng.withdraw(t)
+                base = msg if decision == "condition" else "That isn't what I asked, so I haven't done anything."
+                return f"{base} I'll take that into account and ask again if it's still needed."
             return None  # something else: the assistant answers it; the question stays pending
 
         if self.active:
@@ -306,31 +316,17 @@ class TaskManager:
             return "Continuing."
         return None
 
-    _YES_THEN_Q = re.compile(r"^\s*(yes|yeah|yep|sure|ok|okay|go ahead|do it|alright)\b[\s,.!]*(?:and|but)?\s*(.+)$", re.IGNORECASE)
-
     def _yes_plus_question(self, text: str, req) -> Optional[str]:
-        """'Yes, and how long will it take?' -> approve AND answer, instead of ignoring the yes."""
-        m = self._YES_THEN_Q.match(text)
-        if not m or req.kind == "question":
+        """'Yes, and how long will it take?' -> approve AND answer. Only a plain yes plus a question about
+        duration qualifies; anything else added to the yes ('but can you wait', 'show me the list first')
+        is handled by interpret_reply as not-a-yes."""
+        if req.kind == "question" or not yes_with_time_question(text):
             return None
-        rest = m.group(2).strip()
-        if not rest or not (_STATUS_RE.search(rest) or "?" in rest or _PLAN_RE.search(rest)):
-            return None
-        if conditions_in(text):
-            return None  # the full utterance carries a restriction: handled (deferred) by interpret_reply
-        decision, msg = interpret_reply(m.group(1), req)
-        rest_conflict, conflict_msg = interpret_reply(rest.rstrip("?"), req)
-        if rest_conflict in ("conflict", "no"):
-            return conflict_msg or None  # "yes, but keep it local?" etc. is not a yes
-        if decision != "yes":
+        if mentioned_operations(text) - _ALLOWED_OPS.get(expected_operation(req), set()):
             return None
         self.engine.answer("yes")
-        if _STATUS_RE.search(rest):
-            est = getattr(req, "estimate_text", "")
-            return f"Okay, starting now. {est}".strip() if est else "Okay, starting now. I'll tell you how long once I've measured the first files."
-        if _PLAN_RE.search(rest):
-            return "Okay. " + self.plan_text()
-        return "Okay, starting now."
+        est = getattr(req, "estimate_text", "")
+        return f"Okay, starting now. {est}".strip() if est else "Okay, starting now. I'll tell you how long once I've measured the first files."
 
     def plan_text(self) -> str:
         st = self.state

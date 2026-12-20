@@ -10,6 +10,7 @@ import datetime
 import inspect
 import random
 import re
+import threading
 import time
 from typing import Any, Callable, List, Optional
 
@@ -44,6 +45,7 @@ from tanvi.tasks.analyst import ClassificationCache, DocumentAnalyst, LocalEmbed
 from tanvi.tasks.doc_index import DocumentIndex
 from tanvi.tasks.engine import TASK_SYSTEM_PROMPT
 from tanvi.tasks.manager import TaskManager
+from tanvi.tasks.memory import TaskMemory, run_maintenance
 from tanvi.tasks.scanner import DocumentScanner
 from tanvi.tasks.verify import GoalChecker
 from tanvi.ui.hud import TanviHUD
@@ -205,6 +207,13 @@ class TanviOrchestrator:
         except Exception as e:
             logger.warning(f"Document cache unavailable ({type(e).__name__}); scanning without it.")
             scanner = DocumentScanner()
+        memory = None
+        if getattr(self.config.tasks, "memory", True):
+            try:
+                memory = TaskMemory()
+            except Exception as e:
+                logger.warning(f"Task memory unavailable ({type(e).__name__}); tasks won't remember between runs.")
+        self._start_task_maintenance(memory, scanner.index)
         return TaskManager(
             llm_factory=self._make_task_llm,
             notify=self._task_notify,
@@ -214,7 +223,21 @@ class TanviOrchestrator:
             is_dry_run=self._is_dry_run,
             planner_is_cloud=(self.config.llm.provider or "").lower() != "ollama",
             goal_checker_factory=self._make_goal_checker,
+            memory=memory,
         )
+
+    @staticmethod
+    def _start_task_maintenance(memory, index):
+        """Prunes outdated local knowledge (at most once a day) without delaying startup."""
+        def _run():
+            try:
+                cache = ClassificationCache()
+            except Exception:
+                cache = None
+            pruned = run_maintenance(memory, index, cache)
+            if any(pruned.values()):
+                logger.info(f"🧹 Task memory upkeep: {pruned}")
+        threading.Thread(target=_run, name="TaskMemoryUpkeep", daemon=True).start()
 
     def _make_goal_checker(self) -> GoalChecker:
         """A separate model call (fresh context, no tools) that judges completion from the evidence."""

@@ -17,7 +17,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 from tanvi.tasks.state import TaskState
-from tanvi.tasks.tools import ApprovalRequest, TaskToolbox, ToolOutcome
+from tanvi.tasks.tools import TASK_TOOL_NAMES, ApprovalRequest, TaskToolbox, ToolOutcome
 from tanvi.tasks.verify import MAX_VERIFY_ROUNDS, GoalChecker
 from tanvi.utils.logger import get_logger
 
@@ -59,6 +59,10 @@ Rules:
 - Results marked [needs review] (verdict 'possible', low confidence, or a model was unavailable) are
   uncertain. Never act on them as if confirmed: report them as "needs your review", or ask_user.
   You may read_document one to decide it yourself when that is cheap.
+- Memory: TANVI remembers, on this computer, the user's corrections and the filings they approved, by file
+  content. Results marked "remembered" are already decided. When the user corrects or confirms what a file
+  is (even inside a yes/no answer), call remember_correction with their exact words. If they ask to forget,
+  use forget_memory. Use the same classify label for the same kind of thing across tasks.
 - Gemini consent is asked by the tools themselves; never ask the user about it again yourself.
 - Values or text may be "kept on this computer" (privacy). Then use filter_set to narrow results, compute
   for totals, and tell_user to give the user the actual values; never guess hidden values.
@@ -104,6 +108,7 @@ class TaskEngine:
         self.resume_event.set()
         self.pending: Optional[ApprovalRequest] = None
         self.awaiting_desktop = False
+        self._declined: set = set()  # signatures of approvals the user said no to: never asked again
         self._answers: "queue.Queue[tuple]" = queue.Queue()
         self._thread: Optional[threading.Thread] = None
         self._eta_announced: set = set()
@@ -144,12 +149,18 @@ class TaskEngine:
         """kind: yes | no | answer (free text for ask_user)."""
         self._answers.put((kind, text))
 
+    def withdraw(self, text: str):
+        """The user answered an approval with something other than a plain yes or no (a condition, a
+        different operation, a request): the request is withdrawn and their words go to the planner."""
+        self._answers.put(("withdrawn", text))
+
     def deliver_desktop_result(self, result: Optional[dict]):
         self._answers.put(("desktop", result))
 
     def add_user_update(self, text: str):
         with self.state._lock:
             self.state.user_updates.append(text)
+            self.state.user_said.append(text)
 
     # ── loop ──
     def _on_progress(self):
@@ -260,8 +271,14 @@ class TaskEngine:
                         return self._finalize(blocked_reason="I kept trying the same step without progress")
                 else:
                     outcome = self.toolbox.execute(name, args)
-                    if outcome.approval is not None:
+                    chained = 0
+                    while outcome.approval is not None and chained < 4:
+                        # One step can need several approvals in a row (read locally, then send to Gemini):
+                        # each is asked and answered; the step's result is the last one's
+                        chained += 1
                         outcome = self._await_approval(outcome.approval)
+                    if outcome.approval is not None:
+                        outcome = ToolOutcome("Stopped: too many approvals for one step; nothing more was done.", ok=False)
                     elif outcome.desktop_pending:
                         outcome = self._await_desktop(outcome.output)
                 results.append(self._result(call, outcome))
@@ -342,8 +359,24 @@ class TaskEngine:
                 if time.monotonic() > deadline:
                     return ("timeout", "")
 
+    @staticmethod
+    def _approval_signature(req: ApprovalRequest) -> str:
+        p = req.payload
+        if hasattr(p, "digest"):
+            key = p.digest()
+        elif isinstance(p, dict):
+            key = json.dumps({k: p.get(k) for k in ("path", "paths", "roots", "op") if k in p}, sort_keys=True, default=str)
+        else:
+            key = str(p)
+        return f"{req.kind}|{key}"
+
     def _await_approval(self, req: ApprovalRequest) -> ToolOutcome:
         st = self.state
+        sig = self._approval_signature(req)
+        if req.kind not in ("question", "cloud") and sig in self._declined:
+            st.record(req.tool_name, "not asked again (declined earlier)", False)
+            return ToolOutcome("Not asked: the user already declined exactly this earlier in the task. Do not ask for it "
+                               "again; report it as left for the user.", ok=False)
         while not self._answers.empty():  # drop stale answers
             self._answers.get_nowait()
         self.pending = req
@@ -356,6 +389,14 @@ class TaskEngine:
         st.status, st.pending_question = "running", ""
         if kind == "cancel":
             return ToolOutcome("The user cancelled the task.", ok=False)
+        if kind == "withdrawn":
+            st.record(req.tool_name, f"not approved (user added: {text})", False)
+            if req.kind == "cloud":  # nothing is sent; results come back marked for review, consent can be asked again
+                return self.toolbox.resume(req, "withdrawn")
+            return ToolOutcome(
+                f'Not approved, nothing was done: instead of a plain yes the user said "{text}". This request is '
+                "withdrawn. Take their words into account (a restriction, a timing, or something to show or answer "
+                "first), then ask again with an updated request only if it is still needed.", ok=False)
         if req.kind == "cloud" and kind != "yes":
             # No consent (declined or no answer): nothing leaves the computer; local results come back marked for review
             st.record(req.tool_name, "kept documents local", True)
@@ -364,15 +405,20 @@ class TaskEngine:
             st.record(req.tool_name, "no answer to approval", False)
             return ToolOutcome("The user did not answer in time; nothing was done. Ask again only if still needed.", ok=False)
         if req.kind == "question":
+            with st._lock:
+                st.user_said.append(text)
             return self.toolbox.resume(req, text)
         if kind == "yes":
             if self.cancel_event.is_set():  # panic between the answer and execution
                 return ToolOutcome("The task was stopped before this could run; nothing was done.", ok=False)
             self.notify("Okay, on it.")
-            return self.toolbox.resume(req)  # re-checks cancel / dry-run / expiry right before executing
+            return self.toolbox.resume(req, "yes")  # re-checks cancel / dry-run / expiry right before executing
+        self._declined.add(sig)
         st.record(req.tool_name, f"declined: {req.question}", False)
-        return ToolOutcome(f"The user declined: {req.question} Do not do it and do not ask about it again; "
-                           "report it in your summary as left for the user, then continue or finish.", ok=False)
+        said = f' Their exact words: "{text.strip()}".' if (text or "").strip() else ""
+        return ToolOutcome(f"The user declined: {req.question}{said} Do not do it and do not ask about it again; "
+                           "report it in your summary as left for the user, then continue or finish. If their words "
+                           "correct a decision about a file, call remember_correction with them.", ok=False)
 
     def _await_desktop(self, question: str) -> ToolOutcome:
         st = self.state
@@ -415,8 +461,13 @@ class TaskEngine:
             st.blocker = st.blocker or blocked_reason
         report = (st.final_report or st.blocker or "I finished the task.").strip()
         if unverified:
-            report = ("I did the work but couldn't verify the result: " + (self._last_unmet[0] if self._last_unmet else
-                      "the goal check failed") + ". Please check it yourself.")
+            why = self._last_unmet[0] if self._last_unmet else "the goal check failed"
+            changed = bool(self.toolbox._done_counts()) or any(
+                e.get("ok") and e.get("tool") not in TASK_TOOL_NAMES and e.get("tool") != "dry_run" for e in st.log)
+            if changed:
+                report = f"I did the work but couldn't verify the result: {why}. Please check it yourself."
+            else:
+                report = f"I couldn't verify the result ({why}), and I didn't change anything."
         elif unmet and self._last_unmet:
             # The goal check never confirmed success: don't repeat the planner's claim as if it were true
             report = "I couldn't confirm that this is done. Still missing: " + "; ".join(

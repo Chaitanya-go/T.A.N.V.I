@@ -15,9 +15,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
+from tanvi.actions.write_paths import get_file_identity
 from tanvi.tasks.doc_index import DocumentIndex
 from tanvi.tasks.extract import Extraction, extract_document
 from tanvi.tasks.estimate import ThroughputEstimator, file_cost
+from tanvi.tasks.fileops import file_digest
 from tanvi.tasks.scope import DOCUMENT_EXTENSIONS, IMAGE_EXTENSIONS, is_sensitive_file, walk_files
 from tanvi.utils.logger import get_logger
 
@@ -34,6 +36,7 @@ class DocRecord:
     pages: int = 0
     method: str = ""
     text: str = ""
+    fingerprint: str = ""  # SHA-256 of the content ('' when there is no index or the file is very large)
 
     @property
     def name(self) -> str:
@@ -43,6 +46,10 @@ class DocRecord:
         out: Dict[str, object] = {"name": self.name, "path": self.path, "status": self.status}
         if self.reason:
             out["reason"] = self.reason
+        if self.status == "ok":
+            out["version"] = [self.size, self.mtime_ns]  # the exact version whose text was read
+            if "+partial" in (self.method or ""):
+                out["partial"] = True
         return out
 
 
@@ -72,11 +79,18 @@ class ScanReport:
         c = self.counts()
         return c["readable"] + c["empty"] + c["unreadable"] + c["skipped"] == c["eligible"]
 
+    def partly_read(self) -> List["DocRecord"]:
+        return [r for r in self.records if r.status == "ok" and "+partial" in (r.method or "")]
+
+    def changed(self) -> List["DocRecord"]:
+        return [r for r in self.by_status("skipped") if r.reason.startswith("changed")]
+
     def complete(self) -> bool:
-        """True only when every eligible file was actually examined (nothing cut by limits or cancel)."""
+        """True only when every eligible file was examined in full (nothing cut by limits, cancel or a file
+        changing after approval, and no document only partly read or partly OCR'd)."""
         return self.accounted() and not self.truncated and not self.cancelled and not self.denied_roots and not any(
             r.reason in ("cancelled", "file limit reached") for r in self.by_status("skipped")
-        )
+        ) and not self.changed() and not self.partly_read()
 
 
 ProgressFn = Callable[[int, int], None]
@@ -88,24 +102,53 @@ class DocumentScanner:
         self.workers = max(1, int(workers))
         self.extractor = extractor
 
-    def _extract_one(self, rec: DocRecord) -> bool:
-        """Fills rec in place. Returns True if the result came from the cache."""
+    def _extract_one(self, rec: DocRecord, expected=None) -> bool:
+        """Fills rec in place. Returns True if the result came from the cache (this path, or the same content
+        read earlier under another path). With `expected` (the file identity the user approved), a file that
+        differs from it, before or during reading, is not read."""
+        if expected is not None and get_file_identity(rec.path) != tuple(expected):
+            rec.status, rec.reason = "skipped", "changed after you approved reading it"
+            return False
         try:
             st = os.stat(rec.path)
             rec.size, rec.mtime_ns = int(st.st_size), int(st.st_mtime_ns)
         except OSError as e:
             rec.status, rec.reason = "unreadable", f"the file is missing or locked ({type(e).__name__})"
             return False
-        cached = self.index.get(rec.path, rec.size, rec.mtime_ns) if self.index else None
-        ex: Extraction = cached or self.extractor(rec.path)
+        ex: Optional[Extraction] = None
+        fp, store = "", False
+        if self.index is not None:
+            try:
+                hit = self.index.lookup(rec.path, rec.size, rec.mtime_ns)
+                if hit is not None:
+                    ex, fp = hit
+                    if not fp:  # entry from before fingerprints
+                        fp = file_digest(rec.path)
+                        if fp:
+                            self.index.set_fingerprint(rec.path, fp)
+                else:
+                    fp = file_digest(rec.path)
+                    ex = self.index.get_by_fingerprint(fp)
+                    store = True
+            except Exception as e:  # cache problems must never fail a scan
+                logger.debug(f"Index read skipped: {type(e).__name__}")
+                ex, store = None, True
+        cached = ex is not None
+        if ex is None:
+            ex = self.extractor(rec.path)
+        now = get_file_identity(rec.path)
+        if now is None or (now[2], now[3]) != (rec.size, rec.mtime_ns) or (expected is not None and now != tuple(expected)):
+            rec.status, rec.reason = "skipped", "changed while it was being read"
+            return False
         rec.status = ex.status if ex.status in ("ok", "empty", "unreadable") else "unreadable"
         rec.reason, rec.pages, rec.method, rec.text = ex.reason, ex.pages, ex.method, ex.text
-        if cached is None and self.index is not None:
+        rec.fingerprint = fp
+        if store and self.index is not None:
             try:
-                self.index.put(rec.path, rec.size, rec.mtime_ns, ex)
+                self.index.put(rec.path, rec.size, rec.mtime_ns, ex, fp)
             except Exception as e:  # cache problems must never fail a scan
                 logger.debug(f"Index write skipped: {type(e).__name__}")
-        return cached is not None
+        return cached
 
     def scan(
         self,
@@ -118,6 +161,7 @@ class DocumentScanner:
         paths: Optional[Sequence[str]] = None,
         progress: Optional[ProgressFn] = None,
         cancel: Optional[threading.Event] = None,
+        expected: Optional[Dict[str, tuple]] = None,
     ) -> ScanReport:
         started = time.monotonic()
         report = ScanReport(roots=list(roots))
@@ -165,11 +209,13 @@ class DocumentScanner:
         estimator = ThroughputEstimator(sum(0.0 if c else u for u, c in costs.values()), calibrated)
         self.last_estimator = estimator
 
+        approved = {os.path.abspath(p): v for p, v in (expected or {}).items() if v is not None}
+
         def _work(rec: DocRecord) -> bool:
             if cancel is not None and cancel.is_set():
                 rec.status, rec.reason = "skipped", "cancelled"
                 return False
-            return self._extract_one(rec)
+            return self._extract_one(rec, approved.get(rec.path))
 
         pool = ThreadPoolExecutor(max_workers=self.workers)
         try:

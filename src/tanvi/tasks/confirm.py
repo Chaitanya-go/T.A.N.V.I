@@ -6,7 +6,8 @@ A "yes" only counts when nothing in the same sentence contradicts what was asked
   - "Yes, copy them" to a MOVE request                  -> conflict (a different operation is never consent)
   - "Yes, move them" to a MOVE request                  -> yes
   - "No, keep it here"                                  -> no
-Unclear replies return None and change nothing.
+  - "Yes, but can you wait a minute?"                   -> condition (a yes with anything added is not a yes)
+Only a plain, unconditional yes approves. Unclear replies return None and change nothing.
 """
 
 import re
@@ -60,7 +61,10 @@ def has_local_intent(text: str) -> bool:
 
 _CONDITION_PATTERNS = (
     ("timing", r"\b(?:later|tomorrow|tonight|this\s+evening|not\s+now|after\s+(?:lunch|dinner|that|this|i\b|\d)|"
-               r"in\s+(?:a|an|\d+)\s+(?:minute|hour|day|second)s?|wait\s+(?:until|till|for)|once\s+i|when\s+i|first\s+(?:let|i)\b)"),
+               r"in\s+(?:a|an|\d+)\s+(?:minute|hour|day|second|week)s?|wait(?:\s+(?:until|till|for|a|an|one))?\b|"
+               r"hold\s+on|next\s+(?:week|month|time|day|year)|on\s+(?:mon|tues|wednes|thurs|fri|satur|sun)day|"
+               r"in\s+a\s+(?:bit|while|moment)|once\s+i|when\s+i|first\s+(?:let|i)\b)"),
+    ("order", r"\b(?:first|before\s+(?:you|that|moving|reading|doing|sending))\b"),
     ("quantity", r"\b(?:only|first\s+\d+|some\s+of|half\s+of|a\s+few|one\s+of|two\s+of|three\s+of|\d+\s+of\s+them|"
                  r"just\s+(?:the|those|these|one|two|three|\d+))\b"),
     ("scope", r"\b(?:except|excluding|but\s+not|apart\s+from|other\s+than|instead|rather\s+than|skip|leave\s+out|not\s+the)\b"),
@@ -94,8 +98,7 @@ def interpret_reply(text: str, req) -> Tuple[Optional[str], str]:
     conds = conditions_in(t)
     if conds:
         said = ", ".join(f"'{c[1]}'" for c in conds[:3])
-        return "condition", (f"I haven't started, because you added a condition ({said}). I'll take that into account. "
-                             f"Say yes to go ahead exactly as I asked: {req.question} Or tell me what to change.")
+        return "condition", f"I haven't started, because you added a condition ({said})."
     allowed = _ALLOWED_OPS.get(op, set())
     conflicting = mentioned_operations(t) - allowed
     if conflicting:
@@ -110,4 +113,29 @@ def interpret_reply(text: str, req) -> Tuple[Optional[str], str]:
         return "yes", ""
     if verdict == "negative":
         return "no", ""
+    m = _AFFIRM_OPENER.match(t)
+    if m and m.group(1).strip(" ,.!"):
+        # A yes with something added ("yes, but can you show me the list?") is not an unconditional yes
+        extra = m.group(1).strip(" ,.!?")
+        return "condition", f"I haven't started, because you added something to your yes ('{extra[:60]}')."
     return None, ""
+
+
+_AFFIRM_OPENER = re.compile(
+    r"^\s*(?:yes|yeah|yep|yup|sure|ok(?:ay)?|alright|all\s+right|fine|go\s+ahead|do\s+it|of\s+course|"
+    r"absolutely|please\s+do)\b(.*)$", re.IGNORECASE | re.DOTALL)
+
+_TIME_QUESTION = re.compile(r"\b(?:how\s+long|how\s+much\s+time|eta|when\s+will\s+(?:it|you|this)\s+(?:be\s+)?(?:done|finish))",
+                            re.IGNORECASE)
+_NOT_JUST_A_QUESTION = re.compile(
+    r"\b(?:but|wait|first|show|list|later|next|instead|before|hold|stop|pause|change|don'?t|not|only|except|"
+    r"skip|send|move|copy|delete|rename|undo|let\s+me|check\s+with|after)\b", re.IGNORECASE)
+
+
+def yes_with_time_question(text: str) -> bool:
+    """'Yes, and how long will it take?': an unconditional yes plus a question about duration, nothing else."""
+    m = _AFFIRM_OPENER.match(text or "")
+    if not m:
+        return False
+    rest = m.group(1)
+    return bool(_TIME_QUESTION.search(rest)) and not _NOT_JUST_A_QUESTION.search(rest) and not conditions_in(rest)

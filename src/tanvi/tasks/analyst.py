@@ -301,8 +301,20 @@ class ClassificationCache:
             )
             self._conn.commit()
 
+    def prune(self, max_age_days: float = 180, now: Optional[float] = None) -> Dict[str, int]:
+        """Model verdicts age out, so documents are judged again by today's models and criteria."""
+        now = time.time() if now is None else now
+        with self._lock:
+            n = self._conn.execute("DELETE FROM verdicts WHERE created < ?", (now - max_age_days * 86400,)).rowcount
+            self._conn.commit()
+        return {"old_verdicts": n or 0}
 
-def doc_cache_key(path: str, size: int, mtime_ns: int) -> str:
+
+def doc_cache_key(path: str, size: int, mtime_ns: int, fingerprint: str = "") -> str:
+    """Identifies one version of a document. With a content fingerprint the key follows the content, so a
+    verdict survives moves and renames and stops applying when the content changes."""
+    if fingerprint:
+        return f"sha256:{fingerprint}"
     return f"{os.path.normcase(os.path.abspath(path))}|{size}|{mtime_ns}"
 
 

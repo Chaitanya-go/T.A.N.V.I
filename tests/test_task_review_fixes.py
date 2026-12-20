@@ -29,8 +29,8 @@ from tanvi.tasks.state import TaskState
 from tanvi.tasks.survey import survey
 from tanvi.tasks.tools import ApprovalRequest, TaskToolbox
 from tanvi.tasks.verify import GoalChecker
+from tests.test_task_engine import approving_checker, approving_goal_checker, ScriptedPlanner, _wait
 from tests.test_hybrid_documents import FakeJudge, RESUME, UNSURE, cloud_rule, local_rule
-from tests.test_task_engine import ScriptedPlanner, _wait
 from tests.test_task_intelligence import CERT_BRIEF, CERT_CRIT, cert_judge
 
 
@@ -45,7 +45,8 @@ def _prod(planner, spoken=None, analyst=None, **kw):
     """A TaskManager exactly as production builds it: brief required (the default)."""
     return TaskManager(llm_factory=lambda: planner, notify=(spoken if spoken is not None else []).append,
                        scanner=kw.pop("scanner", DocumentScanner()),
-                       analyst_factory=lambda: analyst or DocumentAnalyst(judge=cert_judge(), mode="local"), **kw)
+                       analyst_factory=lambda: analyst or DocumentAnalyst(judge=cert_judge(), mode="local"),
+                       **{"goal_checker_factory": approving_goal_checker, **kw})
 
 
 def _toolbox(analyst=None, **kw):
@@ -86,12 +87,12 @@ def test_yes_with_condition_and_question_defers_and_tells_the_planner(messy):
     _wait(lambda: tm.state.status == "awaiting_user")
     reply = tm.route("Yes, but only the PDFs, and how long will it take?")
     assert reply.startswith("I haven't started") and "only" in reply
-    time.sleep(0.3)
-    assert tm.state.status == "awaiting_user" and not any(rs.kind == "scan" for rs in tm.state.result_sets.values())
-    assert any("only the PDFs" in u for u in tm.state.user_updates)
-    tm.route("yes")
     _wait(lambda: not tm.active)
-    assert any(rs.kind == "scan" for rs in tm.state.result_sets.values())
+    # The approval was withdrawn, not left pending: nothing was read, and the planner got the user's words
+    assert not any(rs.kind == "scan" for rs in tm.state.result_sets.values())
+    outputs = [r["output"] for batch in planner.tool_results for r in batch]
+    assert any("Not approved" in o and "only the PDFs" in o and "withdrawn" in o for o in outputs)
+    assert tm.route("yes") is None  # a later yes has nothing left to run
 
 
 # ───────────────────────────── P0-2 exact read grants ─────────────────────────────
@@ -182,7 +183,7 @@ def test_negative_verdict_without_reasons_still_counts_as_not_achieved():
 
 
 def test_only_a_real_true_completes():
-    tm, _ = _run_with_checker('{"achieved": true, "unmet": [], "next_steps": [], "needs_user": ""}')
+    tm, _ = _run_with_checker(approving_checker)
     assert tm.state.status == "done"
 
 

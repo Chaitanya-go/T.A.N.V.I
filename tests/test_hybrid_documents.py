@@ -219,11 +219,18 @@ def folder(tmp_path):
     return str(d)
 
 
+def _approving_goal_checker():
+    from tests.test_task_engine import approving_goal_checker
+
+    return approving_goal_checker()
+
+
 def _run(folder, steps, local, cloud, mode="hybrid"):
     planner = ScriptedPlanner(steps)
     spoken = []
     tm = TaskManager(llm_factory=lambda: planner, notify=spoken.append, scanner=DocumentScanner(),
-                     analyst_factory=lambda: DocumentAnalyst(judge=local, cloud_judge=cloud, mode=mode), require_brief=False)
+                     analyst_factory=lambda: DocumentAnalyst(judge=local, cloud_judge=cloud, mode=mode), require_brief=False,
+                     goal_checker_factory=_approving_goal_checker)
     return tm, planner, spoken
 
 

@@ -60,6 +60,13 @@ By default, T.A.N.V.I. uses a hybrid cloud + local architecture for speed on CPU
   * Documents that look sensitive (ID cards, bank or card details, passwords, medical, salary or tax records) never go to Gemini unless `tasks.cloud_allow_sensitive: true`.
   * The task planner (a cloud model when `llm.provider` is `gemini`) gets file names, counts and redacted reasons. It never gets sensitive documents' contents or values; totals are computed locally.
   * If a model is offline, TANVI keeps going and marks the affected documents "needs review" instead of guessing.
+
+  **What TANVI remembers between tasks** (`tasks.memory`, on by default, stored only in `data/tasks/`):
+  * Files are recognised by a fingerprint of their content (SHA-256). A moved, renamed or copied document is not read or judged again, and a changed one always is.
+  * Your corrections ("the template isn't a certificate", "the workshop one counts too") are remembered for later tasks. TANVI records one only when it quotes words you actually said during the task, and it tells you aloud what it will remember. Documents you approved filing as a confirmed match are remembered too; uncertain ones are not.
+  * Repeating a task shows what is new or changed in a folder since TANVI last looked, so already-read files cost nothing.
+  * Outdated knowledge lapses: a file's facts stop applying when its content changes. Once a day, TANVI drops cached text (older than 30 days) of files that no longer exist, model verdicts older than six months and approvals older than a year. Your own corrections stay until you say "forget what you learned about certificates" (or "forget everything").
+  * Memory holds fingerprints, labels, file locations and your words, never document text, and none of it is sent anywhere.
 * **Local Persistence (`data/`):** Vector memories (`data/memory.db`), rotating diagnostics (`data/logs/tanvi.log`), and conversation logs (`data/chat_history.jsonl`) are stored locally. Conversation logging and retention days are configurable in `settings.yaml` under `privacy.persist_chat_history` and `privacy.chat_history_retention_days`.
 
 ---

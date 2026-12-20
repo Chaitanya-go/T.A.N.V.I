@@ -52,6 +52,7 @@ tasks:
   cloud_judge_model: ""     # Gemini model (default tasks.model, then llm.model)
   cloud_allow_sensitive: false  # documents that look like IDs, bank/card details, medical or salary records stay local
   use_embeddings: true      # local FastEmbed similarity for screening
+  memory: true              # remember (locally) your corrections, approved filings and already-seen files between tasks
 
 llm:
   provider: "gemini"  # Options: "gemini" | "ollama"

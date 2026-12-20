@@ -54,7 +54,9 @@ class TaskState:
     folder_grants: List[Dict[str, Any]] = field(default_factory=list)
     file_grants: List[Dict[str, Any]] = field(default_factory=list)
     work_roots: List[str] = field(default_factory=list)  # folders the task works in (no permission implied)
-    cloud_doc_consent: List[str] = field(default_factory=list)  # documents whose text the user let reach the cloud planner
+    # Documents whose text the user let reach the cloud planner: {"path", "identity"} — exactly that version,
+    # and void as soon as the user declines sending anything in this task
+    cloud_doc_consent: List[Dict[str, Any]] = field(default_factory=list)
     result_sets: Dict[str, ResultSet] = field(default_factory=dict)
     operations: List[str] = field(default_factory=list)  # journal op ids, newest last
     tainted: bool = False  # untrusted document/web text has entered the planner's context
@@ -62,6 +64,7 @@ class TaskState:
     cloud_declined: bool = False  # user said keep everything local: never ask again in this task
     progress: Dict[str, Any] = field(default_factory=dict)  # phase, done, total, started
     user_updates: List[str] = field(default_factory=list)
+    user_said: List[str] = field(default_factory=list)  # everything the user said during the task (corrections are checked against it)
     pending_question: str = ""
     final_report: str = ""
     blocker: str = ""
@@ -142,6 +145,18 @@ class TaskState:
     def grant_file(self, path: str, identity):
         with self._lock:
             self.file_grants.append({"path": self._canon(path), "identity": tuple(identity) if identity else None})
+
+    def grant_cloud_doc(self, path: str, identity):
+        with self._lock:
+            self.cloud_doc_consent.append({"path": self._canon(path), "identity": list(identity) if identity else None})
+
+    def cloud_doc_allowed(self, path: str, identity) -> bool:
+        """Consent covers this exact document version only; any refusal in this task revokes every grant."""
+        if self.cloud_declined or identity is None:
+            return False
+        p = self._canon(path)
+        return any(isinstance(g, dict) and g.get("path") == p and g.get("identity") is not None
+                   and tuple(g["identity"]) == tuple(identity) for g in self.cloud_doc_consent)
 
     def is_read_granted(self, path: str, identity=None) -> bool:
         """A folder grant covers files under it (directly, or recursively if granted so); a file grant covers

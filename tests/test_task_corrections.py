@@ -24,8 +24,8 @@ from tanvi.tasks.scanner import DocumentScanner
 from tanvi.tasks.state import TaskState, mark_interrupted_tasks
 from tanvi.tasks.storage import states_dir
 from tanvi.tasks.tools import ApprovalRequest, TaskToolbox
+from tests.test_task_engine import approving_goal_checker, ScriptedPlanner, _wait
 from tests.test_hybrid_documents import CV, CRIT_ARGS, FakeJudge, RESUME, UNSURE, BANK, cloud_rule, local_rule
-from tests.test_task_engine import ScriptedPlanner, _wait
 
 
 def _plan(kind):
@@ -79,7 +79,8 @@ def docs_dir(tmp_path):
 
 def _manager(planner, spoken, analyst, **kw):
     return TaskManager(llm_factory=lambda: planner, notify=spoken.append, scanner=DocumentScanner(),
-                       analyst_factory=lambda: analyst, **{"require_brief": False, **kw})
+                       analyst_factory=lambda: analyst,
+                       **{"require_brief": False, "goal_checker_factory": approving_goal_checker, **kw})
 
 
 def test_yes_keep_them_local_does_not_send_anything(docs_dir):
@@ -98,7 +99,7 @@ def test_yes_keep_them_local_does_not_send_anything(docs_dir):
     assert cloud.calls == 0 and tm.state.cloud_declined and not tm.state.cloud_consent
 
 
-def test_yes_copy_them_during_a_move_moves_nothing_and_keeps_asking(docs_dir):
+def test_yes_copy_them_during_a_move_moves_nothing_and_withdraws_the_request(docs_dir):
     planner = ScriptedPlanner([[("move_files", {"paths": [os.path.join(docs_dir, "cv.txt")], "destination": os.path.join(docs_dir, "out")})],
                                [("finish_task", {"summary": "done", "blocked": True})]])
     spoken = []
@@ -108,12 +109,12 @@ def test_yes_copy_them_during_a_move_moves_nothing_and_keeps_asking(docs_dir):
     tm.state.grant_folder(docs_dir)
     _wait(lambda: tm.state.status == "awaiting_user")
     reply = tm.route("Yes, copy them.")
-    assert reply.startswith("That doesn't match what I asked")
-    time.sleep(0.3)
-    assert tm.state.status == "awaiting_user" and os.path.exists(os.path.join(docs_dir, "cv.txt"))
-    tm.route("yes, move it")
+    assert reply.startswith("That isn't what I asked, so I haven't done anything")
     _wait(lambda: not tm.active)
-    assert os.path.exists(os.path.join(docs_dir, "out", "cv.txt")) and not os.path.exists(os.path.join(docs_dir, "cv.txt"))
+    outputs = [r["output"] for batch in planner.tool_results for r in batch]
+    assert any("Not approved" in o and "Yes, copy them." in o for o in outputs)  # the planner reworks it
+    assert os.path.exists(os.path.join(docs_dir, "cv.txt")) and not os.path.exists(os.path.join(docs_dir, "out"))
+    assert tm.route("yes, move it") is None  # the old request can no longer be approved
 
 
 # ───────────────────────────── 2. dry-run and panic reach background tasks ─────────────────────────────
@@ -454,7 +455,7 @@ def test_file_changed_after_classification_is_not_moved(tmp_path):
     out = tb.execute("move_files", {"set_id": "classify_2", "destination": "resume"})
     plan = out.approval.payload
     assert "sure.txt" not in [os.path.basename(i.src) for i in plan.items]
-    assert any("changed since it was checked" in r for _, r in plan.conflicts)
+    assert any("changed since it was" in r for _, r in plan.conflicts)
 
 
 # ───────────────────────────── 11. honest totals ─────────────────────────────

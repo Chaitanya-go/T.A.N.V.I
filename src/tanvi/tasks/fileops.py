@@ -248,7 +248,25 @@ def recover_interrupted_operations() -> List[str]:
     return notes
 
 
-def _move_noreplace(src: str, dest: str):
+class IntegrityError(OSError):
+    """The copy on disk is not byte-for-byte the original."""
+
+
+def _verified_temp_copy(src: str, dest: str, expected_digest: str) -> str:
+    """Copies src next to dest under a temporary name and checks it against the source's fingerprint.
+    A mismatch removes the temporary copy and raises IntegrityError; the source is never touched."""
+    tmp = dest + f".tanvi-{uuid.uuid4().hex[:6]}.part"
+    shutil.copy2(src, tmp)
+    if expected_digest and file_digest(tmp) != expected_digest:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise IntegrityError(f"copy of {os.path.basename(src)} does not match the original")
+    return tmp
+
+
+def _move_noreplace(src: str, dest: str, expected_digest: str = ""):
     if os.path.exists(dest):
         raise FileExistsError(dest)
     try:
@@ -256,22 +274,35 @@ def _move_noreplace(src: str, dest: str):
     except OSError as e:
         if os.path.exists(dest) or getattr(e, "winerror", None) != 17:  # 17 = different drive
             raise
-        tmp = dest + f".tanvi-{uuid.uuid4().hex[:6]}.part"
-        shutil.copy2(src, tmp)
-        os.rename(tmp, dest)
+        # Across drives: copy, verify the copy against the source's fingerprint, and only then remove the source
+        tmp = _verified_temp_copy(src, dest, expected_digest)
+        try:
+            os.rename(tmp, dest)
+        except OSError:
+            os.remove(tmp)
+            raise
+        if expected_digest and file_digest(dest) != expected_digest:
+            os.remove(dest)
+            raise IntegrityError(f"copy of {os.path.basename(src)} does not match the original")
         os.remove(src)
 
 
-def _copy_noreplace(src: str, dest: str):
+def _copy_noreplace(src: str, dest: str, expected_digest: str = ""):
     if os.path.exists(dest):
         raise FileExistsError(dest)
-    tmp = dest + f".tanvi-{uuid.uuid4().hex[:6]}.part"
-    shutil.copy2(src, tmp)
+    tmp = _verified_temp_copy(src, dest, expected_digest)
     try:
         os.rename(tmp, dest)
     except OSError:
         os.remove(tmp)
         raise
+
+
+def _save_quietly(record: "OperationRecord"):
+    try:
+        _save(record)
+    except OSError:
+        pass
 
 
 def execute_plan(plan: TransferPlan, abort_check=None) -> OperationRecord:
@@ -320,21 +351,36 @@ def execute_plan(plan: TransferPlan, abort_check=None) -> OperationRecord:
             continue
         try:
             if plan.kind == "copy":
-                _copy_noreplace(item.src, item.dest)
+                _copy_noreplace(item.src, item.dest, item.pre_digest)
             else:
-                _move_noreplace(item.src, item.dest)
+                _move_noreplace(item.src, item.dest, item.pre_digest)
         except FileExistsError:
             item.status, item.reason = "failed", "a file with that name appeared in the destination"
+            continue
+        except IntegrityError:
+            item.status, item.reason = "failed", "the copy didn't match the original, so it was discarded; the original is untouched"
+            _save_quietly(record)
             continue
         except OSError as e:
             item.status, item.reason = "failed", f"Windows refused ({type(e).__name__}); the file may be open"
             continue
-        # Verify on disk
+        # Verify on disk: size, and content against the fingerprint taken before anything was touched
         size_ok = os.path.isfile(item.dest) and (item.identity is None or os.path.getsize(item.dest) == item.identity[2])
         src_ok = plan.kind == "copy" or not os.path.exists(item.src)
-        if size_ok and src_ok:
+        post_digest = file_digest(item.dest) if size_ok else ""
+        digest_ok = not item.pre_digest or post_digest == item.pre_digest
+        if size_ok and src_ok and digest_ok:
             item.status = "done"
-            item.post_identity, item.post_digest = get_file_identity(item.dest), file_digest(item.dest)
+            item.post_identity, item.post_digest = get_file_identity(item.dest), post_digest
+        elif size_ok and not digest_ok and plan.kind == "copy":
+            try:  # our copy is wrong and the original is intact: remove the bad copy
+                os.remove(item.dest)
+                item.status, item.reason = "failed", "the copy didn't match the original, so it was removed; the original is untouched"
+            except OSError:
+                item.status, item.reason = "failed", "the copy doesn't match the original (could not remove it)"
+        elif size_ok and not digest_ok:
+            item.status, item.reason = "failed", ("the moved file doesn't match the original's fingerprint; it was left "
+                                                  "at the destination for you to check")
         else:
             item.status, item.reason = "failed", "verification failed after the operation"
         try:

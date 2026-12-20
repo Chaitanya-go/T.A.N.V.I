@@ -70,7 +70,7 @@ class SurveyResult:
     total_files: int = 0
     by_kind: Counter = field(default_factory=Counter)
     collections: List[Collection] = field(default_factory=list)
-    candidates: List[Dict] = field(default_factory=list)  # {path, kind, rank, why, depth, size}
+    candidates: List[Dict] = field(default_factory=list)  # {path, kind, rank, why, depth, size, mtime_ns}
     excluded: Dict[str, int] = field(default_factory=dict)  # reason -> count
     estimate_seconds: float = 0.0
 
@@ -200,7 +200,8 @@ def survey(roots: Sequence[str], extensions: Sequence[str], target_words: Sequen
                 _count("may contain secrets")
                 continue
             try:
-                size = os.path.getsize(f)
+                st = os.stat(f)
+                size, mtime_ns = int(st.st_size), int(st.st_mtime_ns)
             except OSError:
                 _count("could not be opened")
                 continue
@@ -226,7 +227,8 @@ def survey(roots: Sequence[str], extensions: Sequence[str], target_words: Sequen
                 rank -= 2
                 why.append("photo library")
             res.candidates.append({"path": f, "kind": "image" if ext in IMAGE_EXTENSIONS else "document",
-                                   "rank": round(rank, 2), "why": ", ".join(why), "depth": depth, "size": size})
+                                   "rank": round(rank, 2), "why": ", ".join(why), "depth": depth, "size": size,
+                                   "mtime_ns": mtime_ns})
     res.candidates.sort(key=lambda c: (-c["rank"], c["depth"], c["path"].lower()))
     res.estimate_seconds = pre_estimate([c["path"] for c in res.candidates], cached, units_per_second)
     return res

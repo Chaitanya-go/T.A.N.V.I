@@ -4,6 +4,7 @@ task-scoped approvals, interruption routing and verified reporting. Offline: scr
 judges, temp folders (tests/conftest.py keeps task data out of data/tasks).
 """
 
+import re
 import json
 import os
 import shutil
@@ -359,6 +360,24 @@ def _content_judge():
     return _fake_judge(rule)
 
 
+def approving_checker(prompt):
+    """A goal-checker model that finds the evidence sufficient: one met check, with evidence, per success check."""
+    m = re.search(r"TASK BRIEF: (.*?)\nPLANNER", prompt, re.DOTALL)
+    try:
+        checks = json.loads(m.group(1)).get("success_checks", []) if m else []
+    except ValueError:
+        checks = []
+    checks = checks or ["the user's goal"]
+    return json.dumps({"checks": [{"check": c, "met": True, "evidence": "shown by the task records"} for c in checks],
+                       "achieved": True, "unmet": [], "next_steps": [], "needs_user": ""})
+
+
+def approving_goal_checker():
+    from tanvi.tasks.verify import GoalChecker
+
+    return GoalChecker(approving_checker)
+
+
 def _manager(planner, spoken, analyst=None, run_desktop=None, **kw):
     return TaskManager(
         llm_factory=lambda: planner,
@@ -366,7 +385,7 @@ def _manager(planner, spoken, analyst=None, run_desktop=None, **kw):
         analyst_factory=lambda: analyst or DocumentAnalyst(judge=_content_judge(), mode="local"),
         scanner=DocumentScanner(),
         run_desktop=run_desktop,
-        **{"require_brief": False, **kw},
+        **{"require_brief": False, "goal_checker_factory": approving_goal_checker, **kw},
     )
 
 

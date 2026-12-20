@@ -43,9 +43,14 @@ Rules:
 - Uncertain items ("needs review") do NOT block success once the summary tells the user about them, or once
   the user declined acting on them (see 'declined' in the evidence). Never ask for an uncertain item to be
   acted on again after the user declined it; respecting that decision is part of achieving the goal.
+- Partly read documents, files skipped or changed after approval, and incomplete scans are NOT full coverage.
+- For EVERY success check in the brief, give one entry in "checks": met=true only with concrete evidence
+  quoted from the EVIDENCE above (a set id, a count, an operation record); otherwise met=false.
+- achieved=true only if every check is met; then "unmet" must be empty.
 - next_steps must be concrete actions with the available tools, not advice to the user.
 - needs_user: a short question only if progress truly requires the user's decision; otherwise "".
-Reply with JSON only: {{"achieved": true|false, "unmet": ["..."], "next_steps": ["..."], "needs_user": ""}}"""
+Reply with JSON only: {{"checks": [{{"check": "...", "met": true|false, "evidence": "..."}}], "achieved": true|false,
+"unmet": ["..."], "next_steps": ["..."], "needs_user": ""}}"""
 
 
 @dataclass
@@ -65,10 +70,21 @@ def evidence_record(state, toolbox, limit: int = 60) -> str:
     for rs in state.result_sets.values():
         meta = rs.meta or {}
         if rs.kind == "scan":
-            lines.append(f"set {rs.set_id} (scan): counts={meta.get('counts')} complete={meta.get('complete')}")
+            line = f"set {rs.set_id} (scan): counts={meta.get('counts')} complete={meta.get('complete')}"
+            if not meta.get("complete", True):
+                line += f" (NOT complete: {meta.get('incomplete_reason') or 'unknown'})"
+            if meta.get("partly_read"):
+                line += f"; {meta['partly_read']} documents only partly read (long, or OCR incomplete)"
+            if meta.get("changed_after_approval"):
+                line += f"; {meta['changed_after_approval']} files changed after approval and were not read"
+            if meta.get("skipped_reasons"):
+                line += f"; skipped: {meta['skipped_reasons']}"
+            lines.append(line)
         elif rs.kind == "classification":
+            stale = sum(1 for it in rs.items if it.get("stale"))
             lines.append(f"set {rs.set_id} (classification '{meta.get('label')}'): counts={meta.get('counts')} "
-                         f"needs_review={meta.get('needs_review')}")
+                         f"needs_review={meta.get('needs_review')} not_judged={meta.get('not_judged') or {}}"
+                         + (f" outdated_verdicts={stale} (files changed since)" if stale else ""))
         elif rs.kind == "candidates":
             lines.append(f"set {rs.set_id} (survey candidates): {len(rs.items)} candidates of "
                          f"{meta.get('total_files')} files; excluded={meta.get('excluded')}")
@@ -98,6 +114,16 @@ def deterministic_problems(state, toolbox, summary: str) -> List[str]:
                                 f"scan them (scan_documents from_set='{rs.set_id}') or explain why they can't be relevant")
             elif not scanned and state.brief and _looks_like_file_goal(state.brief):
                 problems.append(f"no candidates from {rs.set_id} were examined at all")
+    if state.brief and _changes_files(state.brief) and not _dry_run(state):
+        confirmed = sum((rs.meta or {}).get("counts", {}).get("match", 0)
+                        for rs in state.result_sets.values() if rs.kind == "classification")
+        done = toolbox._done_counts() if toolbox is not None else {}
+        declined = any(not e.get("ok") and str(e.get("summary", "")).startswith(("declined", "not asked again"))
+                       for e in state.log)
+        in_place = any(e.get("ok") and str(e.get("summary", "")).startswith("nothing to do") for e in state.log)
+        if confirmed and not any(done.get(k) for k in ("move", "copy", "rename")) and not declined and not in_place:
+            problems.append(f"the goal changes files and {confirmed} confirmed match(es) were found, but no file "
+                            "operation was completed; carry it out (the user approves the exact list) or explain why not")
     if toolbox is not None:
         assessment = toolbox.assessment()
         for note in assessment["notes"]:
@@ -109,6 +135,20 @@ def deterministic_problems(state, toolbox, summary: str) -> List[str]:
 
 def _looks_like_file_goal(brief: dict) -> bool:
     return bool(brief.get("likely_forms"))
+
+
+_CHANGE_RE = re.compile(r"\b(?:move|moved|moving|copy|copied|rename|renamed|organi[sz]e|sort|put\s+(?:all\s+)?\w*\s*(?:\w+\s+)?(?:in|into))\b")
+
+
+def _changes_files(brief: dict) -> bool:
+    """The deliverable requires files to be moved, copied or renamed (not just found or reported)."""
+    text = " ".join([str(brief.get("objective", "")), str(brief.get("deliverable", ""))]
+                    + [str(x) for x in brief.get("success_checks", []) or []]).lower()
+    return bool(_CHANGE_RE.search(text)) and _looks_like_file_goal(brief)
+
+
+def _dry_run(state) -> bool:
+    return any(e.get("tool") == "dry_run" for e in state.log)
 
 
 def _parse(raw: str) -> Optional[dict]:
@@ -132,6 +172,18 @@ def _parse(raw: str) -> Optional[dict]:
         obj[key] = [x.strip() for x in val if x.strip()]
     if not isinstance(obj.get("needs_user", ""), (str, type(None))):
         return None
+    checks = obj.get("checks", [])
+    if checks is None:
+        checks = []
+    if not isinstance(checks, list):
+        return None
+    clean = []
+    for c in checks:
+        if not isinstance(c, dict) or not isinstance(c.get("met"), bool):
+            return None
+        clean.append({"check": str(c.get("check") or "").strip(), "met": c["met"],
+                      "evidence": str(c.get("evidence") or "").strip()})
+    obj["checks"] = clean
     return obj
 
 
@@ -143,8 +195,9 @@ class GoalChecker:
         problems = deterministic_problems(state, toolbox, summary)
         if problems:
             return GoalVerdict(False, problems, [p.split(";")[-1].strip() for p in problems], source="deterministic")
-        if self.check_fn is None:
-            return GoalVerdict(True, source="deterministic")
+        if self.check_fn is None:  # nothing can confirm the success checks: never reported as success
+            return GoalVerdict(False, ["no goal checker was available, so the result could not be verified"],
+                               source="no checker", unverified=True)
         prompt = CHECKER_PROMPT.format(
             goal=state.goal, brief=json.dumps(state.brief or {}, ensure_ascii=False)[:2500],
             summary=(summary or "")[:800], evidence=evidence_record(state, toolbox)[:9000])
@@ -157,7 +210,19 @@ class GoalChecker:
         if parsed is None:
             return GoalVerdict(False, ["the goal checker gave no valid answer, so the result could not be verified"],
                                source="checker answer invalid", unverified=True)
+        expected = len([c for c in (state.brief or {}).get("success_checks", []) if str(c).strip()])
+        checks = parsed["checks"]
+        failed = [c["check"] or "a success check" for c in checks if not c["met"]]
         if parsed["achieved"] is True:
+            if parsed["unmet"] or failed:  # contradictory: "achieved" with unmet requirements is not success
+                unmet = parsed["unmet"] + [f"not met: {f}" for f in failed]
+                return GoalVerdict(False, unmet, parsed["next_steps"], str(parsed.get("needs_user") or ""),
+                                   source="checker (contradictory answer)")
+            if len(checks) < max(1, expected) or any(not c["evidence"] for c in checks):
+                return GoalVerdict(False, ["the goal checker did not give evidence for every success check, so the "
+                                           "result could not be verified"], source="checker without evidence",
+                                   unverified=True)
             return GoalVerdict(True, source="checker")
-        unmet = parsed["unmet"] or ["the goal checker found the goal not achieved but gave no reason"]
+        unmet = parsed["unmet"] or [f"not met: {f}" for f in failed] or [
+            "the goal checker found the goal not achieved but gave no reason"]
         return GoalVerdict(False, unmet, parsed["next_steps"], str(parsed.get("needs_user") or ""), source="checker")

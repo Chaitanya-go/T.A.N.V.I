@@ -99,6 +99,9 @@ class TasksConfig(BaseModel):
     cloud_judge_model: str = ""  # Gemini model (default tasks.model, then llm.model)
     cloud_allow_sensitive: bool = False  # documents that look sensitive (IDs, bank, medical...) stay local
     use_embeddings: bool = True
+    # Remember, on this computer only, what was learned between tasks: the user's corrections, filings they
+    # approved, and which files were already seen (so repeated tasks focus on new or changed files).
+    memory: bool = True
 
 
 class TanviConfig(BaseModel):

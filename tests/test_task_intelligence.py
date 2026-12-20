@@ -24,7 +24,7 @@ from tanvi.tasks.state import TaskState
 from tanvi.tasks.survey import survey
 from tanvi.tasks.tools import TaskToolbox
 from tanvi.tasks.verify import GoalChecker
-from tests.test_task_engine import ScriptedPlanner, _wait
+from tests.test_task_engine import approving_checker, approving_goal_checker, ScriptedPlanner, _wait
 
 
 CERT_BRIEF = dict(
@@ -221,7 +221,8 @@ def test_cancel_drops_queued_work_immediately(tmp_path):
 
 def _brief_manager(planner, spoken, **kw):
     return TaskManager(llm_factory=lambda: planner, notify=spoken.append, scanner=DocumentScanner(),
-                       analyst_factory=lambda: DocumentAnalyst(judge=cert_judge(), mode="local"), **kw)
+                       analyst_factory=lambda: DocumentAnalyst(judge=cert_judge(), mode="local"),
+                       **{"goal_checker_factory": approving_goal_checker, **kw})
 
 
 def test_yes_and_how_long_approves_and_answers(messy):
@@ -331,7 +332,7 @@ def test_checker_sees_evidence_not_just_the_claim():
 
     def checker(prompt):
         seen["prompt"] = prompt
-        return json.dumps({"achieved": True, "unmet": [], "next_steps": [], "needs_user": ""})
+        return approving_checker(prompt)
     planner = ScriptedPlanner([[("define_task", CERT_BRIEF)], [("finish_task", {"summary": "Nothing needed doing."})]])
     tm = TaskManager(llm_factory=lambda: planner, notify=lambda _t: None, goal_checker_factory=lambda: GoalChecker(checker))
     tm.start_task("x")
@@ -348,4 +349,5 @@ def test_checker_outage_is_reported_as_unverified():
     tm.start_task("x")
     _wait(lambda: not tm.active)
     assert tm.state.status == "unverified"  # an outage is never reported as success
-    assert tm.state.final_report.startswith("I did the work but couldn't verify the result")
+    # nothing was changed, so TANVI doesn't claim it "did the work"
+    assert tm.state.final_report.startswith("I couldn't verify the result") and "didn't change anything" in tm.state.final_report
